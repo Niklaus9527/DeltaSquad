@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+PROFILE="backend"
+WITH_ARCH_RULES=0
+PROJECT_DIR=""
+
+usage() {
+  cat <<'EOF'
+Usage: deltasquad init [options] [project_dir]
+       dsq init        [options] [project_dir]
+
+Create an optional project-level .deltasquad.env file in a repository or
+multi-repo workspace to activate universal rule packs and declare private
+project conventions.
+
+Options:
+      --profile <names>   Comma-separated rule pack(s): backend | frontend | algorithm (default: backend)
+      --with-arch-rules   Also scaffold a starter ARCHITECTURE_RULES.md template in the workspace
+  -h, --help              Show this help message
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile)
+      if [ $# -lt 2 ]; then echo "❌ --profile requires a value" >&2; exit 1; fi
+      PROFILE="$2"; shift 2
+      ;;
+    --with-arch-rules)
+      WITH_ARCH_RULES=1; shift
+      ;;
+    -h|--help)
+      usage; exit 0
+      ;;
+    -*)
+      echo "❌ Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      PROJECT_DIR="$1"; shift
+      ;;
+  esac
+done
+
+# Validate each comma-separated profile exists under rules/<name>.md
+IFS=',' read -r -a _profiles <<< "$PROFILE"
+for _p in "${_profiles[@]}"; do
+  _p="$(printf '%s' "$_p" | tr -d '[:space:]')"
+  case "$_p" in
+    ''|*[!a-zA-Z0-9_-]*) echo "Invalid rule profile: $_p" >&2; exit 1 ;;
+  esac
+  if [ -z "$_p" ] || [ ! -f "$ROOT_DIR/rules/${_p}.md" ]; then
+    echo "❌ Unknown rule profile: '$_p' (available: backend, frontend, algorithm)" >&2
+    exit 1
+  fi
+done
+
+PROJECT_DIR="${PROJECT_DIR:-$(pwd)}"
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+WORKSPACE_MODE="$(ds_detect_workspace_mode "$PROJECT_DIR")"
+
+CONVENTIONS="README.md"
+if [ "$WITH_ARCH_RULES" -eq 1 ]; then
+  ARCH_TARGET="$PROJECT_DIR/ARCHITECTURE_RULES.md"
+  if [ -f "$ARCH_TARGET" ]; then
+    echo "ℹ️  $ARCH_TARGET already exists. No changes made."
+  else
+    cp "$ROOT_DIR/templates/project/ARCHITECTURE_RULES.md.example" "$ARCH_TARGET"
+    echo "✅ Created $ARCH_TARGET (customize with your private domain boundaries & red lines)"
+  fi
+  CONVENTIONS="ARCHITECTURE_RULES.md,README.md"
+fi
+
+TARGET="$PROJECT_DIR/.deltasquad.env"
+if [ -f "$TARGET" ]; then
+  echo "ℹ️  $TARGET already exists. No changes made."
+  exit 0
+fi
+
+PROFILE_ESC="$(ds_escape_sed "$PROFILE")"
+CONVENTIONS_ESC="$(ds_escape_sed "$CONVENTIONS")"
+sed \
+  -e "s|__PROFILE__|$PROFILE_ESC|g" \
+  -e "s|__CONVENTIONS__|$CONVENTIONS_ESC|g" \
+  "$ROOT_DIR/templates/project/deltasquad.env.tmpl" > "$TARGET"
+
+echo "✅ Created $TARGET (mode=$WORKSPACE_MODE, profile=$PROFILE)"
+echo "👉 Edit DELTASQUAD_TEST_CMD / DELTASQUAD_LINT_CMD / DELTASQUAD_CONVENTIONS to match this workspace."
+echo 'Project .deltasquad.env controls rules/tests; tool-level deltasquad.env or active.env selects CLIs/models.'

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'EOF'
+DeltaSquad — Δ Iron-Triangle Multi-Agent Engineering Workflow (Pluggable CLIs)
+
+Usage:
+  deltasquad <command> [options]
+  dsq        <command> [options]   (short alias)
+
+Commands:
+  start   [--reset] [--no-panes] [--session <slug>] [--lead-cli <cli>] [--lead-model <id>]
+          [--coder-cli <cli>] [--coder-model <id>]
+          [--reviewer-cli <cli>] [--reviewer-model <id>] [dir]
+          Launch (or attach to) coder/reviewer background workers and enter Tech Lead
+          Works in single-git repos, multi-git workspaces, and non-git folders
+  status  [--session <slug>] [dir] Show gates, project config, and live workers
+  stop    [--session <slug>] [dir] Stop and clean up background coder and reviewer workers in herdr-core (hc)
+  doctor  Check local environment, active CLI adapters, Herdr hooks, and configs
+  init    [--profile <backend|frontend|algorithm>] [--with-arch-rules] [dir]
+          Create .deltasquad.env (and optional private ARCHITECTURE_RULES.md)
+  models  Show active role CLI adapters, models, available adapters, and lookup tips
+  version Print DeltaSquad version
+  help    Show this help message
+EOF
+}
+
+show_models() {
+  local active_file
+  active_file="$(ds_active_config_path)"
+  ds_load_active_config "$ROOT_DIR"
+
+  if [ -f "$active_file" ]; then
+    echo "Δ Active DeltaSquad Configuration ($active_file):"
+  else
+    echo "Δ Tool-level fallback configuration (deltasquad.env + optional deltasquad.local.env):"
+  fi
+
+  echo "  Tech Lead : [$LEAD_CLI] $LEAD_MODEL"
+  echo "  Coder     : [$CODER_CLI] $CODER_MODEL"
+  echo "  Reviewer  : [$REVIEWER_CLI] $REVIEWER_MODEL"
+  echo ""
+  echo "Available CLI adapters: $(ds_list_adapters "$ROOT_DIR")"
+  echo "Presets directory     : $ROOT_DIR/presets/"
+  echo ""
+  echo "How to list live model IDs:"
+  local f
+  for f in "$ROOT_DIR"/adapters/*.sh; do
+    [ -f "$f" ] || continue
+    ds_load_adapter "$ROOT_DIR" "$(basename "$f" .sh)"
+    printf "  %-34s : %s\n" "$(adapter_display_name)" "$(adapter_models_hint)"
+  done
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  start)   exec "$BIN_DIR/deltasquad-start" "$@" ;;
+  status)  exec "$BIN_DIR/deltasquad-status" "$@" ;;
+  stop)    exec "$BIN_DIR/deltasquad-stop" "$@" ;;
+  doctor)  exec "$BIN_DIR/deltasquad-doctor" "$@" ;;
+  init)    exec "$BIN_DIR/deltasquad-init" "$@" ;;
+  models)  show_models ;;
+  version|--version|-v|-V) echo "deltasquad $VERSION" ;;
+  help|--help|-h) usage ;;
+  *)
+    echo "❌ Unknown command: $cmd" >&2
+    echo "" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

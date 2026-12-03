@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+ds_parse_worker_args "$@"
+ds_load_active_config "$ROOT_DIR"
+echo "Workspace: $PROJECT_DIR"
+echo "Mode: $(ds_detect_workspace_mode "$PROJECT_DIR")"
+echo "Tool config: $(ds_active_config_path) (fallback: deltasquad.env + deltasquad.local.env)"
+printf 'Roles: lead=[%s] %s; coder=[%s] %s; reviewer=[%s] %s\n' \
+  "$LEAD_CLI" "$LEAD_MODEL" "$CODER_CLI" "$CODER_MODEL" "$REVIEWER_CLI" "$REVIEWER_MODEL"
+if [ -f "$PROJECT_DIR/.deltasquad.env" ]; then
+  echo 'Project config: .deltasquad.env (rules, verification, conventions)'
+  # Display only known project keys, without executing project shell code.
+  grep -E '^[[:space:]]*DELTASQUAD_(PROFILE|TEST_CMD|LINT_CMD|CONVENTIONS)=' "$PROJECT_DIR/.deltasquad.env" || true
+else
+  echo 'Project config: none (optional .deltasquad.env)'
+fi
+for artifact in 01-requirements.md 02-design.md 03-review.md; do
+  if [ -s "$PROJECT_DIR/.workflow/$artifact" ]; then
+    echo "[x] $artifact present"
+  else
+    echo "[ ] $artifact missing or empty"
+  fi
+done
+echo 'Artifact presence does not imply human gate approval.'
+rounds=0
+verdict=UNKNOWN
+review="$PROJECT_DIR/.workflow/03-review.md"
+if [ -f "$review" ]; then
+  rounds="$(grep -Ec '^##[[:space:]]+Round[[:space:]]+[0-9]+' "$review" || true)"
+  # Read the structured Verdict section, not incidental mentions in findings.
+  verdict="$(awk '
+    BEGIN { verdict = "UNKNOWN" }
+    /^##[[:space:]]+Round[[:space:]]+[0-9]+/ { verdict = "UNKNOWN"; in_verdict = 0 }
+    /^###[[:space:]]+Verdict[[:space:]]*$/ { in_verdict = 1; next }
+    /^#/ { in_verdict = 0 }
+    in_verdict {
+      line = $0
+      gsub(/[`*[:space:]]/, "", line)
+      if (line == "APPROVE" || line == "REQUEST_CHANGES") verdict = line
+    }
+    END { print verdict }
+  ' "$review")"
+fi
+echo "Review rounds: $rounds"
+echo "Verdict: $verdict"
+for worker in "$CODER_WORKER" "$REVIEWER_WORKER"; do
+  if ! command -v hc >/dev/null 2>&1; then
+    echo "Worker $worker: unavailable (hc missing)"
+  elif live="$(hc get "$worker" 2>&1)"; then
+    echo "Worker $worker: live"
+    printf '%s\n' "$live"
+  else
+    echo "Worker $worker: not running or hc unavailable"
+  fi
+done
+
+SESSION="${CODER_WORKER#coder}"
+SESSION="${SESSION#-}"
+record="$(ds_herdr_record_path "$PROJECT_DIR" "$SESSION")"
+if [ -e "$record" ] || [ -L "$record" ]; then
+  echo 'Herdr sidebar: private ownership record'
+  echo "  Record: $record"
+  if ds_herdr_load_record "$PROJECT_DIR" "$SESSION"; then
+    echo "  Socket: $HERDR_SOCKET_PATH"
+    echo "  Workspace: $DS_PANES_WORKSPACE_ID; session: $DS_PANES_SESSION"
+    echo "  Lead: tab=$DS_PANES_LEAD_TAB_ID pane=$DS_PANES_LEAD_PANE_ID terminal=$DS_PANES_LEAD_TERMINAL_ID"
+    for role in coder reviewer; do
+      if [ "$role" = coder ]; then tab="$DS_PANES_CODER_TAB_ID"; pane="$DS_PANES_CODER_PANE_ID"; terminal="$DS_PANES_CODER_TERMINAL_ID"
+      else tab="$DS_PANES_REVIEWER_TAB_ID"; pane="$DS_PANES_REVIEWER_PANE_ID"; terminal="$DS_PANES_REVIEWER_TERMINAL_ID"; fi
+      result=0
+      ds_herdr_tab_exists "$DS_PANES_WORKSPACE_ID" "$tab" "$pane" "$(ds_worker_name "$role" "$SESSION")" "$terminal" "$DS_PANES_HERDR_SOCKET_PATH_HEX" || result="$?"
+      case "$result" in 0) live=mounted ;; 1) live=closed ;; *) live='unavailable or ownership unverified; record retained' ;; esac
+      echo "  $role: tab=$tab pane=$pane terminal=$terminal ($live)"
+    done
+  else
+    echo '  Invalid private ownership record (preserved; no UI mutations)'
+  fi
+fi
+if [ -e "$PROJECT_DIR/.workflow/.herdr-panes" ] || [ -L "$PROJECT_DIR/.workflow/.herdr-panes" ]; then
+  echo 'Ignored workspace .workflow/.herdr-panes (not an ownership authority).'
+fi

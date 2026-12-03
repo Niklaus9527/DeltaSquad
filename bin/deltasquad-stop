@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+ds_parse_worker_args "$@"
+if ! command -v hc >/dev/null 2>&1; then
+  echo "'hc' (herdr-core) not found in PATH." >&2
+  exit 1
+fi
+
+SESSION="${CODER_WORKER#coder}"
+SESSION="${SESSION#-}"
+ds_herdr_unmount_sidebar "$PROJECT_DIR" "$SESSION"
+ds_stop_worker "$CODER_WORKER" 0
+ds_stop_worker "$REVIEWER_WORKER" 0
+echo 'DeltaSquad background workers stopped.'

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  cat <<'EOF'
+Usage: deltasquad doctor
+
+Inspect local OS, Git/Herdr/hc binaries, active CLI adapters, Herdr state
+hooks, rendered DeltaSquad role configs, and PATH setup.
+EOF
+  exit 0
+fi
+
+ds_load_active_config "$ROOT_DIR"
+
+PASS=0
+WARN=0
+FAIL=0
+
+ok()   { echo "  ✅ $*"; PASS=$((PASS + 1)); }
+warn() { echo "  ⚠️  $*"; WARN=$((WARN + 1)); }
+fail() { echo "  ❌ $*"; FAIL=$((FAIL + 1)); }
+
+echo "Δ DeltaSquad Environment Doctor"
+echo "OS: $(uname -s) ($(uname -m))"
+echo "Configured Roles:"
+echo "  Lead     : [$LEAD_CLI] $LEAD_MODEL"
+echo "  Coder    : [$CODER_CLI] $CODER_MODEL"
+echo "  Reviewer : [$REVIEWER_CLI] $REVIEWER_MODEL"
+echo ""
+
+echo "1. Core Runtime Binaries"
+if command -v git >/dev/null 2>&1; then
+  ok "git found ($(git --version))"
+else
+  fail "git missing — install Git first"
+fi
+
+if command -v herdr >/dev/null 2>&1; then
+  ok "herdr found ($(herdr --version 2>/dev/null || echo 'installed'))"
+else
+  warn "herdr missing — optional TUI for sidebar tabs & remote attach; hc alone is sufficient for plain terminals"
+fi
+
+if command -v hc >/dev/null 2>&1; then
+  ok "hc (herdr-core) found ($(hc --version 2>/dev/null || echo 'installed'))"
+else
+  fail "hc missing — install: curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
+fi
+
+echo ""
+echo "2. Active Pluggable CLI Adapters"
+UNIQUE_CLIS=()
+for c in "$LEAD_CLI" "$CODER_CLI" "$REVIEWER_CLI"; do
+  found=0
+  if [ "${#UNIQUE_CLIS[@]}" -gt 0 ]; then
+    for existing in "${UNIQUE_CLIS[@]}"; do
+      if [ "$existing" = "$c" ]; then found=1; break; fi
+    done
+  fi
+  if [ "$found" -eq 0 ]; then
+    UNIQUE_CLIS+=("$c")
+  fi
+done
+
+for cli in "${UNIQUE_CLIS[@]}"; do
+  if ! ds_load_adapter "$ROOT_DIR" "$cli" 2>/dev/null; then
+    fail "Adapter '$cli' not found in $ROOT_DIR/adapters/"
+    continue
+  fi
+  if adapter_check_binary; then
+    ver="$(adapter_version)"
+    ok "$(adapter_display_name) found ($ver)"
+  else
+    fail "$(adapter_display_name) missing — install: $(adapter_install_hint)"
+  fi
+done
+
+echo ""
+echo "3. Herdr Agent State Integrations"
+if command -v herdr >/dev/null 2>&1; then
+  status_out="$(herdr integration status 2>/dev/null || true)"
+  checked_any=0
+  for cli in "${UNIQUE_CLIS[@]}"; do
+    ds_load_adapter "$ROOT_DIR" "$cli" 2>/dev/null || continue
+    hook_name="$(adapter_herdr_integration)"
+    if [ -n "$hook_name" ]; then
+      checked_any=1
+      hook_line="$(echo "$status_out" | grep -Ei "^${hook_name}[[:space:]]*:" | head -n 1 || true)"
+      if [ -n "$hook_line" ] && ! echo "$hook_line" | grep -qi "not installed"; then
+        ok "herdr integration '$hook_name' installed ($hook_line)"
+      else
+        warn "herdr integration '$hook_name' not installed — run: herdr integration install $hook_name"
+      fi
+    fi
+  done
+  if [ "$checked_any" -eq 0 ]; then
+    ok "No extra Herdr hooks required for selected adapters"
+  fi
+else
+  warn "skipped (herdr not installed)"
+fi
+
+echo ""
+echo "4. Tool-level DeltaSquad config (project .deltasquad.env only controls rules/tests)"
+active_file="$(ds_active_config_path)"
+if [ -f "$active_file" ]; then
+  ok "Active config found ($active_file)"
+else
+  fail "Active config missing ($active_file) — run: ./scripts/setup.sh"
+fi
+
+for resource in roles rules templates/workflow; do
+  if [ -L "$HOME/.config/deltasquad/$resource" ] && [ -d "$HOME/.config/deltasquad/$resource" ]; then
+    ok "$resource linked ($HOME/.config/deltasquad/$resource)"
+  else
+    fail "$resource missing or broken — run ./scripts/setup.sh"
+  fi
+done
+if [ -f .deltasquad.env ]; then
+  ok 'Project-level .deltasquad.env detected (rules/tests/conventions)'
+else
+  echo '  Optional project-level .deltasquad.env absent; use dsq init if needed.'
+fi
+
+check_role_cfg() {
+  local role="$1"
+  local cli="$2"
+  ds_load_adapter "$ROOT_DIR" "$cli" 2>/dev/null || { fail "Invalid adapter: $cli"; return 0; }
+  if adapter_check_role_config "$role"; then
+    ok "Role '$role' config ready (adapter: $cli)"
+  else
+    fail "Role '$role' config missing for adapter '$cli' — run: ./scripts/setup.sh"
+  fi
+}
+
+check_role_cfg "lead" "$LEAD_CLI"
+check_role_cfg "coder" "$CODER_CLI"
+check_role_cfg "reviewer" "$REVIEWER_CLI"
+
+echo ""
+if ds_load_adapter "$ROOT_DIR" "$REVIEWER_CLI"; then
+  isolation="$(adapter_reviewer_isolation)"
+  echo "Reviewer isolation: $isolation"
+  if [ "$isolation" != hard ]; then
+    warn 'Reviewer isolation is not hard; CLI policy/prompt enforcement can be bypassed.'
+  fi
+fi
+
+echo "5. PATH Check"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*)
+    ok "$HOME/.local/bin is in PATH"
+    ;;
+  *)
+    warn "$HOME/.local/bin is NOT in PATH — add: export PATH=\"\$HOME/.local/bin:\$PATH\""
+    ;;
+esac
+
+echo ""
+echo "Summary: $PASS passed, $WARN warning(s), $FAIL failed."
+if [ "$FAIL" -gt 0 ]; then
+  exit 1
+fi
