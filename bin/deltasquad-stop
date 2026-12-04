@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd -P "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+ds_parse_workspace_args "$@"
+if ! command -v hc >/dev/null 2>&1; then
+  echo "'hc' (herdr-core) not found in PATH." >&2
+  exit 1
+fi
+
+# Read metadata only after acquiring the same lock as start/activation/GC.
+stop_workspace_locked() {
+  ds_resolve_workers "$PROJECT_DIR" || return 1
+  ds_herdr_unmount_sidebar "$PROJECT_DIR" || return 1
+  ds_stop_worker "$BUILDER_WORKER" 0 || return "$?"
+  ds_stop_worker "$AUDITOR_WORKER" 0
+}
+ds_with_run_lock "$PROJECT_DIR" stop_workspace_locked
+echo '✓ Workspace workers stopped.'

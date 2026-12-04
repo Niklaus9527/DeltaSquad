@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck-and-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install ShellCheck if missing
+        shell: bash
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            if [ "${{ runner.os }}" = macOS ]; then
+              brew install shellcheck
+            else
+              sudo apt-get update
+              sudo apt-get install -y shellcheck
+            fi
+          fi
+      - name: Strict ShellCheck
+        run: shellcheck bin/deltasquad* scripts/*.sh adapters/*.sh lib/*.sh tests/*.sh
+      - name: Full smoke suite (T1–T15, system Bash)
+        run: /bin/bash ./tests/smoke.sh

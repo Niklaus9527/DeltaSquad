@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap symlink resolution before sourcing lib/common.sh
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT_DIR="$(cd -P "$BIN_DIR/.." && pwd)"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/lib/common.sh"
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<'EOF'
+DeltaSquad — α Lead · β Builder · γ Auditor → Δ DeltaSquad
+
+Usage: dsq <command> [options]
+Full alias: deltasquad
+
+Commands:
+  start    [--new [name] | --resume [target]] [--no-panes] [dir]
+           Continue a task or restart workers on a new/resumed run
+           Role flags: --<role>-cli <cli>, --<role>-model <id>
+  stop     [dir]                          Stop workspace workers and viewers
+  status   [dir]                          Show artifacts, timing and workers
+  runs     [dir]                          List archives, verdicts and duration
+  gc       [--keep N] [--dry-run] [dir]    Prune archives (default keep: 20)
+  mark     <stage> <start|done> [note]     Append a UTC stage timestamp
+  init     [--with-arch-rules] [dir]      Scaffold optional project conventions
+  doctor                                 Check runtime and adapter readiness
+  models                                 Show adapters and model lookup tips
+  version                                Print version
+  help                                   Show help
+EOF
+}
+
+show_models() {
+  local active_file
+  active_file="$(ds_active_config_path)"
+  ds_load_active_config "$ROOT_DIR"
+
+  if [ -f "$active_file" ]; then
+    echo "Δ Active DeltaSquad Configuration ($active_file):"
+  else
+    echo "Δ Tool-level fallback configuration (deltasquad.env):"
+  fi
+
+  echo "  α Lead : [$LEAD_CLI] $LEAD_MODEL"
+  echo "  β Builder : [$BUILDER_CLI] $BUILDER_MODEL"
+  echo "  γ Auditor : [$AUDITOR_CLI] $AUDITOR_MODEL"
+  echo ""
+  echo "Available CLI adapters: $(ds_list_adapters "$ROOT_DIR")"
+  echo "Presets directory     : $ROOT_DIR/presets/"
+  echo ""
+  echo "How to list live model IDs:"
+  local f
+  for f in "$ROOT_DIR"/adapters/*.sh; do
+    [ -f "$f" ] || continue
+    ds_load_adapter "$ROOT_DIR" "$(basename "$f" .sh)"
+    printf "  %-34s : %s\n" "$(adapter_display_name)" "$(adapter_models_hint)"
+  done
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  start)   exec "$BIN_DIR/deltasquad-start" "$@" ;;
+  runs)    exec "$BIN_DIR/deltasquad-runs" "$@" ;;
+  gc)      exec "$BIN_DIR/deltasquad-gc" "$@" ;;
+  status)  exec "$BIN_DIR/deltasquad-status" "$@" ;;
+  stop)    exec "$BIN_DIR/deltasquad-stop" "$@" ;;
+  doctor)  exec "$BIN_DIR/deltasquad-doctor" "$@" ;;
+  init)    exec "$BIN_DIR/deltasquad-init" "$@" ;;
+  mark)
+    if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then echo 'Usage: dsq mark <stage> <start|done> [note]'; exit 0; fi
+    [ "$#" -ge 2 ] && [ "$#" -le 3 ] || { echo 'Usage: dsq mark <stage> <start|done> [note]' >&2; exit 1; }
+    ds_mark_stage "$(ds_canonical_dir .)" "$1" "$2" "${3:-}" ;;
+  models)  show_models ;;
+  version|--version|-v|-V) echo "dsq $VERSION" ;;
+  help|--help|-h) usage ;;
+  *)
+    echo "✗ Unknown command: $cmd" >&2
+    echo "" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
