@@ -25,7 +25,7 @@ adapter_version() {
   codex --version 2>/dev/null || echo "installed"
 }
 
-adapter_reviewer_isolation() { echo hard; }
+adapter_auditor_isolation() { echo hard; }
 
 adapter_setup_role() { : "$@"; }
 adapter_check_role_config() { [ -f "$(ds_role_contract_path "$1")" ]; }
@@ -34,10 +34,10 @@ adapter_uninstall() { return 0; }
 
 adapter_build_cmd() {
   local role="$1" model="$2" prompt sandbox
-  prompt="$(ds_role_instructions "$role" "${3:-coder}" "${4:-reviewer}")" || return 1
+  prompt="$(ds_role_instructions "$role" "${3:-}" "${4:-}")" || return 1
   case "$role" in
-    lead|coder) sandbox=workspace-write ;;
-    reviewer) sandbox=read-only ;;
+    lead|builder) sandbox=workspace-write ;;
+    auditor) sandbox=read-only ;;
   esac
   ADAPTER_CMD=(codex --no-daemon -s "$sandbox" -a on-request -c check_for_update_on_startup=false)
   if [ "$sandbox" = workspace-write ]; then

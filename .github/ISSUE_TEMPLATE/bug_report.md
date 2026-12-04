@@ -13,12 +13,12 @@ A clear and concise description of what happened.
 2. ...
 
 ## Environment Doctor Output
-Please run `deltasquad doctor` and paste the output below (redact any personal paths if needed):
+Please run `dsq doctor` and paste the output below (redact any personal paths if needed):
 ```text
-(paste `deltasquad doctor` output here)
+(paste `dsq doctor` output here)
 ```
 
 ## Additional context
 - OS (macOS / Linux distro):
 - Local or remote (`herdr --remote`):
-- Models used (`deltasquad models`):
+- Models used (`dsq models`):

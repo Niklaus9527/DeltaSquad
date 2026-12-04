@@ -1,4 +1,4 @@
-# Independent Review & Test Quality Audit
+# Independent Review, Architecture & Test Audit
 
 ## Round 1
 
@@ -15,7 +15,11 @@
 #### Minor
 - **`rate_limiter.py:61`:** `reset()` can pop both dicts cleanly without triggering `defaultdict` factory allocation.
 
-### B. Unit Test Quality Audit
+### B. Architecture & Domain Boundary Audit
+- Repository guidance and conventions: PASS; sandbox scope matches requirements.
+- Dependency direction, contracts and protected boundaries: PASS; no external dependencies changed.
+
+### C. Unit Test Quality Audit
 - Mandatory Test Matrix coverage: `5 / 6` (**FAIL** — `T2` tested `window_seconds + 1` instead of the exact `window_seconds` boundary, which is why the off-by-one bug slipped through).
 - Over-mocking check: `PASS` (only `FakeClock` injected as designed).
 
@@ -36,6 +40,10 @@
 #### Minor
 - `reset()` simplified as suggested; clean diff with no scope creep.
 
-### B. Unit Test Quality Audit
+### B. Architecture & Domain Boundary Audit
+- Repository guidance and conventions: PASS; sandbox scope matches requirements.
+- Dependency direction, contracts and protected boundaries: PASS; no external dependencies changed.
+
+### C. Unit Test Quality Audit
 - Mandatory Test Matrix coverage: `6 / 6` (**PASS** — `T2` now asserts exact `window_seconds` expiry and passes under `python3 -m unittest discover -v`).
 - Over-mocking / weak assertion check: `PASS`.

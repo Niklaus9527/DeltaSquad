@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
 source "$ROOT_DIR/lib/common.sh"
 
@@ -16,22 +16,20 @@ Usage: ./scripts/setup.sh [options]
 
 Options:
       --preset <file>      Load a preset file (e.g. presets/claude-codex.env) non-interactively
-  -y, --yes                Non-interactive mode using deltasquad.env (+ deltasquad.local.env if present)
-      --no-hooks           Compatibility flag; hooks are always managed manually
-      --no-doctor          Skip automatic `deltasquad doctor` self-check after setup
+  -y, --yes                Non-interactive mode using deltasquad.env
+      --no-doctor          Skip automatic `dsq doctor` self-check after setup
   -h, --help               Show this help message
 
 When run interactively in a terminal without --yes or --preset, setup.sh opens
 an arrow-key (↑/↓ + Enter) wizard to choose each role's CLI adapter & model ID
-with input validation, installs `deltasquad` and
-its short alias `dsq`, and runs `dsq doctor`.
+with input validation, installs `dsq`, and runs `dsq doctor`.
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --preset)
-      if [ $# -lt 2 ]; then echo "❌ --preset requires a file path" >&2; exit 1; fi
+      if [ $# -lt 2 ]; then echo "✗ --preset requires a file path" >&2; exit 1; fi
       PRESET_FILE="$2"
       NON_INTERACTIVE=1
       shift 2
@@ -40,104 +38,40 @@ while [ $# -gt 0 ]; do
       NON_INTERACTIVE=1
       shift
       ;;
-    --no-hooks)
-      : # Kept for compatibility; setup never modifies Herdr or CLI global config.
-      shift
-      ;;
     --no-doctor)
       RUN_DOCTOR=0
       shift
       ;;
     -h|--help) usage; exit 0 ;;
     *)
-      echo "❌ Unknown argument: $1" >&2
+      echo "✗ Unknown argument: $1" >&2
       usage >&2
       exit 1
       ;;
   esac
 done
 
-# 1. Load defaults (deltasquad.env -> optional --preset -> optional deltasquad.local.env)
+# Refuse redirects before adapters or config writers can reach provider files.
+ds_check_owned_parents || exit 1
+for target in active.env roles templates agy-lead.settings.json; do
+  path="$HOME/.config/deltasquad/$target"
+  if [ -L "$path" ]; then
+    case "$target" in roles) ;; *) echo "✗ Refusing redirected $path" >&2; exit 1 ;; esac
+  fi
+done
+
+# Load defaults and optional preset. Setup persists only active.env.
 # shellcheck source=/dev/null
 source "$ROOT_DIR/deltasquad.env"
 
 if [ -n "$PRESET_FILE" ]; then
   if [ ! -f "$PRESET_FILE" ]; then
-    echo "❌ Preset file not found: $PRESET_FILE" >&2
+    echo "✗ Preset file not found: $PRESET_FILE" >&2
     exit 1
   fi
   # shellcheck source=/dev/null
   source "$PRESET_FILE"
 fi
-
-if [ -f "$ROOT_DIR/deltasquad.local.env" ] && [ -z "$PRESET_FILE" ]; then
-  # shellcheck source=/dev/null
-  source "$ROOT_DIR/deltasquad.local.env"
-fi
-
-# Always restore terminal cursor if interactive selector exits early
-restore_cursor() {
-  if [ -t 1 ]; then
-    printf '\033[?25h'
-  fi
-}
-trap restore_cursor EXIT INT TERM
-
-# Pure-Bash arrow-key selector (compatible with macOS Bash 3.2 & Linux GNU Bash)
-# Usage: select_option "<title>" "<opt1>" "<opt2>" ...
-# Sets global SELECTED_IDX (0-based)
-select_option() {
-  local title="$1"
-  shift
-  local options=("$@")
-  local count="${#options[@]}"
-  local idx=0
-  local i key k2 k3
-
-  echo "$title"
-  echo "   (Use ↑/↓ or j/k to move, Enter to confirm)"
-  printf '\033[?25l'
-
-  draw_menu() {
-    for ((i = 0; i < count; i++)); do
-      if [ "$i" -eq "$idx" ]; then
-        printf '   \033[1;36m❯ %s\033[0m\033[K\n' "${options[$i]}"
-      else
-        printf '     %s\033[K\n' "${options[$i]}"
-      fi
-    done
-  }
-
-  draw_menu
-
-  while true; do
-    IFS= read -rsn1 key || break
-    if [ "$key" = "" ]; then
-      break
-    elif [ "$key" = $'\x1b' ]; then
-      IFS= read -rsn1 -t 1 k2 || true
-      if [ "$k2" = "[" ]; then
-        IFS= read -rsn1 -t 1 k3 || true
-        case "$k3" in
-          A) idx=$(( (idx - 1 + count) % count )) ;;
-          B) idx=$(( (idx + 1) % count )) ;;
-        esac
-      fi
-    elif [ "$key" = "k" ] || [ "$key" = "K" ]; then
-      idx=$(( (idx - 1 + count) % count ))
-    elif [ "$key" = "j" ] || [ "$key" = "J" ]; then
-      idx=$(( (idx + 1) % count ))
-    elif [[ "$key" =~ ^[1-9]$ ]] && [ "$key" -le "$count" ]; then
-      idx=$((key - 1))
-    fi
-    printf '\033[%dA' "$count"
-    draw_menu
-  done
-
-  printf '\033[?25h'
-  SELECTED_IDX="$idx"
-  echo ""
-}
 
 # Validate custom model ID against local CLI catalog when available
 validate_model_soft() {
@@ -150,7 +84,7 @@ validate_model_soft() {
       if command -v agy >/dev/null 2>&1; then
         local agy_out
         agy_out="$(agy models 2>/dev/null || true)"
-        if [ -n "$agy_out" ] && ! printf '%s\n' "$agy_out" | grep -Fq "$model"; then
+        if [ -n "$agy_out" ] && ! grep -Fq "$model" <<< "$agy_out"; then
           warn_msg="Model '$model' was not found in local 'agy models' output."
         fi
       fi
@@ -174,7 +108,7 @@ validate_model_soft() {
   esac
 
   if [ -n "$warn_msg" ]; then
-    echo "   ⚠️  $warn_msg"
+    echo "   !  $warn_msg"
     local confirm_anyway
     read -r -p "   Keep '$model' anyway? [y/N]: " confirm_anyway
     case "${confirm_anyway:-N}" in
@@ -200,11 +134,11 @@ prompt_custom_role() {
       # Inform user if binary isn't installed yet (non-blocking)
       ds_load_adapter "$ROOT_DIR" "$custom_cli"
       if [ "$custom_cli" != "custom" ] && ! adapter_check_binary; then
-        echo "   ⚠️  $(adapter_display_name) is not installed yet (install: $(adapter_install_hint))"
+        echo "   !  $(adapter_display_name) is not installed yet (install: $(adapter_install_hint))"
       fi
       break
     fi
-    echo "   ❌ Unknown adapter '$custom_cli'. Available adapters: $available"
+    echo "   ✗ Unknown adapter '$custom_cli'. Available adapters: $available"
   done
 
   while true; do
@@ -215,7 +149,7 @@ prompt_custom_role() {
       custom_model="${custom_model:-$cur_model}"
     fi
     if [ -z "$custom_model" ]; then
-      echo "   ❌ Model ID / command cannot be empty."
+      echo "   ✗ Model ID / command cannot be empty."
       continue
     fi
     if validate_model_soft "$custom_cli" "$custom_model"; then
@@ -236,7 +170,7 @@ run_interactive_wizard() {
     echo "Choose a pluggable CLI adapter + exact Model ID for each role."
     echo ""
 
-    select_option "1) Tech Lead (Requirements, Architecture, Test Matrix, Orchestration)" \
+    ds_select_option "1) α Lead (Requirements, Architecture, Test Matrix, Orchestration)" \
       "Default     : agy    / Gemini 4 Neon (High)" \
       "Alternative : claude / claude-opus-5-5" \
       "Custom CLI & Model ID..."
@@ -244,47 +178,47 @@ run_interactive_wizard() {
       0) LEAD_CLI="agy"; LEAD_MODEL="Gemini 4 Neon (High)" ;;
       1) LEAD_CLI="claude"; LEAD_MODEL="claude-opus-5-5" ;;
       2)
-        prompt_custom_role "Tech Lead" "$LEAD_CLI" "$LEAD_MODEL"
+        prompt_custom_role "α Lead" "$LEAD_CLI" "$LEAD_MODEL"
         LEAD_CLI="$SELECTED_CLI"
         LEAD_MODEL="$SELECTED_MODEL"
         ;;
     esac
 
-    select_option "2) Coder (High-Throughput Implementation, Unit Tests, Review Fixes)" \
+    ds_select_option "2) β Builder (High-Throughput Implementation, Unit Tests, Review Fixes)" \
       "Default     : codex  / gpt-6.1-sol" \
       "Alternative : claude / claude-sonnet-5-5 (fast agentic coding & TDD)" \
       "Custom CLI & Model ID..."
     case "$SELECTED_IDX" in
-      0) CODER_CLI="codex"; CODER_MODEL="gpt-6.1-sol" ;;
-      1) CODER_CLI="claude"; CODER_MODEL="claude-sonnet-5-5" ;;
+      0) BUILDER_CLI="codex"; BUILDER_MODEL="gpt-6.1-sol" ;;
+      1) BUILDER_CLI="claude"; BUILDER_MODEL="claude-sonnet-5-5" ;;
       2)
-        prompt_custom_role "Coder" "$CODER_CLI" "$CODER_MODEL"
-        CODER_CLI="$SELECTED_CLI"
-        CODER_MODEL="$SELECTED_MODEL"
+        prompt_custom_role "Builder" "$BUILDER_CLI" "$BUILDER_MODEL"
+        BUILDER_CLI="$SELECTED_CLI"
+        BUILDER_MODEL="$SELECTED_MODEL"
         ;;
     esac
 
-    select_option "3) Reviewer (Strictly Read-Only Deep Diff + Architecture + Test Audit)" \
+    ds_select_option "3) γ Auditor (Strictly Read-Only Deep Diff + Architecture + Test Audit)" \
       "Default     : codex  / gpt-6.1-terra" \
       "Alternative : claude / claude-opus-5-5 (deep defect capture & cross-vendor audit)" \
       "Flagship    : codex  / gpt-6-astra (high-risk security/architecture audits)" \
       "Custom CLI & Model ID..."
     case "$SELECTED_IDX" in
-      0) REVIEWER_CLI="codex"; REVIEWER_MODEL="gpt-6.1-terra" ;;
-      1) REVIEWER_CLI="claude"; REVIEWER_MODEL="claude-opus-5-5" ;;
-      2) REVIEWER_CLI="codex"; REVIEWER_MODEL="gpt-6-astra" ;;
+      0) AUDITOR_CLI="codex"; AUDITOR_MODEL="gpt-6.1-terra" ;;
+      1) AUDITOR_CLI="claude"; AUDITOR_MODEL="claude-opus-5-5" ;;
+      2) AUDITOR_CLI="codex"; AUDITOR_MODEL="gpt-6-astra" ;;
       3)
-        prompt_custom_role "Reviewer" "$REVIEWER_CLI" "$REVIEWER_MODEL"
-        REVIEWER_CLI="$SELECTED_CLI"
-        REVIEWER_MODEL="$SELECTED_MODEL"
+        prompt_custom_role "Auditor" "$AUDITOR_CLI" "$AUDITOR_MODEL"
+        AUDITOR_CLI="$SELECTED_CLI"
+        AUDITOR_MODEL="$SELECTED_MODEL"
         ;;
     esac
 
     echo "------------------------------------------"
     echo " Selected Configuration:"
-    echo "   Tech Lead : [$LEAD_CLI] $LEAD_MODEL"
-    echo "   Coder     : [$CODER_CLI] $CODER_MODEL"
-    echo "   Reviewer  : [$REVIEWER_CLI] $REVIEWER_MODEL"
+    echo "   α Lead : [$LEAD_CLI] $LEAD_MODEL"
+    echo "   β Builder : [$BUILDER_CLI] $BUILDER_MODEL"
+    echo "   γ Auditor : [$AUDITOR_CLI] $AUDITOR_MODEL"
     echo "------------------------------------------"
     local confirm_plan
     read -r -p "Apply this configuration? [Y/n] (n = re-select): " confirm_plan
@@ -294,17 +228,7 @@ run_interactive_wizard() {
     esac
   done
 
-  local save_local
-  read -r -p "Save this selection to git-ignored deltasquad.local.env for this machine? [Y/n]: " save_local
-  case "${save_local:-Y}" in
-    [Yy]*)
-      ds_write_env_file "$ROOT_DIR/deltasquad.local.env" \
-        "# Machine-local DeltaSquad role & model config (git-ignored)" \
-        "$LEAD_CLI" "$LEAD_MODEL" "$CODER_CLI" "$CODER_MODEL" "$REVIEWER_CLI" "$REVIEWER_MODEL"
-      echo "💾 Saved to $ROOT_DIR/deltasquad.local.env"
-      ;;
-  esac
-  echo ""
+
 }
 
 if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
@@ -324,23 +248,22 @@ apply_role_adapter() {
 }
 
 echo "Δ Configuring DeltaSquad from $ROOT_DIR"
-echo "  Lead     : [$LEAD_CLI] $LEAD_MODEL"
-echo "  Coder    : [$CODER_CLI] $CODER_MODEL"
-echo "  Reviewer : [$REVIEWER_CLI] $REVIEWER_MODEL"
+echo "  α Lead   : [$LEAD_CLI] $LEAD_MODEL"
+echo "  β Builder: [$BUILDER_CLI] $BUILDER_MODEL"
+echo "  γ Auditor: [$AUDITOR_CLI] $AUDITOR_MODEL"
 
-for cli in "$LEAD_CLI" "$CODER_CLI" "$REVIEWER_CLI"; do ds_load_adapter "$ROOT_DIR" "$cli"; done
+for cli in "$LEAD_CLI" "$BUILDER_CLI" "$AUDITOR_CLI"; do ds_load_adapter "$ROOT_DIR" "$cli"; done
 
 apply_role_adapter "lead" "$LEAD_CLI" "$LEAD_MODEL"
-apply_role_adapter "coder" "$CODER_CLI" "$CODER_MODEL"
-apply_role_adapter "reviewer" "$REVIEWER_CLI" "$REVIEWER_MODEL"
+apply_role_adapter "builder" "$BUILDER_CLI" "$BUILDER_MODEL"
+apply_role_adapter "auditor" "$AUDITOR_CLI" "$AUDITOR_MODEL"
 
 echo 'Herdr hooks are user-managed; use dsq doctor to inspect required integrations.'
 
-# Persist active resolved config & symlink universal rule packs
+# Persist the resolved config and link role contracts and handoff templates
 ds_write_env_file "$(ds_active_config_path)" \
   "# Auto-generated by DeltaSquad setup.sh" \
-  "$LEAD_CLI" "$LEAD_MODEL" "$CODER_CLI" "$CODER_MODEL" "$REVIEWER_CLI" "$REVIEWER_MODEL"
-ln -sfn "$ROOT_DIR/rules" "$HOME/.config/deltasquad/rules"
+  "$LEAD_CLI" "$LEAD_MODEL" "$BUILDER_CLI" "$BUILDER_MODEL" "$AUDITOR_CLI" "$AUDITOR_MODEL"
 ln -sfn "$ROOT_DIR/roles" "$HOME/.config/deltasquad/roles"
 mkdir -p "$HOME/.config/deltasquad/templates"
 ln -sfn "$ROOT_DIR/templates/workflow" "$HOME/.config/deltasquad/templates/workflow"
@@ -353,11 +276,13 @@ chmod +x "$ROOT_DIR/bin/deltasquad" \
          "$ROOT_DIR/bin/deltasquad-doctor" \
          "$ROOT_DIR/bin/deltasquad-init" \
          "$ROOT_DIR/bin/deltasquad-status" \
-         "$ROOT_DIR/bin/deltasquad-attach"
+         "$ROOT_DIR/lib/herdr-attach.sh" \
+         "$ROOT_DIR/bin/deltasquad-runs" \
+         "$ROOT_DIR/bin/deltasquad-gc"
 ln -sf "$ROOT_DIR/bin/deltasquad" "$HOME/.local/bin/deltasquad"
 ln -sf "$ROOT_DIR/bin/deltasquad" "$HOME/.local/bin/dsq"
 
-echo "✅ DeltaSquad configuration applied! (CLI commands: 'deltasquad' and short alias 'dsq')"
+echo "✓ Configuration applied. Run dsq doctor."
 
 if [ "$RUN_DOCTOR" -eq 1 ]; then
   echo ""

@@ -75,17 +75,59 @@ function value(depth,    id,c,k,child,start,num) {
 }
 function get(id,k) { return member[id,k] }
 function emit(s) { if(!(s in seen)) { print s; seen[s]=1 } }
-function extract(id,    n,s,child) {
-    if(type[id]=="object") {
-        if(field=="status.state") {
-            n=get(id,"status"); s=get(n,"state")
-            if(type[n]=="object" && s) emit(type[s]=="string" ? scalar[s] : "unknown")
-        } else if(field=="root_pane.terminal_id") {
-            n=get(id,"root_pane"); s=get(n,"terminal_id")
-            if(type[n]=="object" && type[s]=="string") emit(scalar[s])
-        } else { n=get(id,field); if(type[n]=="string") emit(scalar[n]) }
+# Check authoritative paths before considering nested fallbacks. Object member
+# order therefore cannot let a decoy key shadow a primary response field.
+function direct(id,    n,s) {
+    if(type[id]!="object") return 0
+    if(field=="status.state") {
+        n=get(id,"status"); s=get(n,"state")
+        if(type[n]=="object" && s) { emit(type[s]=="string" ? scalar[s] : "unknown"); return 1 }
+    } else if(field=="root_pane.terminal_id") {
+        n=get(id,"root_pane"); s=get(n,"terminal_id")
+        if(type[s]=="string") { emit(scalar[s]); return 1 }
+    } else {
+        n=get(id,field)
+        if(n) { if(type[n]=="string") emit(scalar[n]); return 1 }
     }
-    for(child=first[id];child;child=sibling[child]) extract(child)
+    return 0
+}
+function preferred(id,    n,keys,i) {
+    if(direct(id)) return 1
+    # Known response wrappers and structural tab/pane records, in fixed order.
+    split("result data tab pane root_pane terminal",keys," ")
+    for(i=1;i<=6;i++) { n=get(id,keys[i]); if(n && preferred(n)) return 1 }
+    return 0
+}
+function extract(id,    child) {
+    if(direct(id)) return 1
+    for(child=first[id];child;child=sibling[child]) if(extract(child)) return 1
+    return 0
+}
+function quote_json(s,    out,i,c,n) {
+    out="\""
+    for(i=1;i<=length(s);i++) {
+        c=substr(s,i,1)
+        if(c=="\"" || c=="\\") out=out "\\" c
+        else if(c ~ /[[:cntrl:]]/) {
+            for(n=0;n<32;n++) if(sprintf("%c",n)==c) break
+            out=out sprintf("\\u%04x",n)
+        } else out=out c
+    }
+    return out "\""
+}
+function permissions(id,    p,k,n,child,i,keys) {
+    if(type[id]!="object") bad()
+    p=get(id,"permissions"); if(!p) return
+    if(type[p]!="object") bad()
+    split("allow deny",keys," ")
+    for(i=1;i<=2;i++) {
+        k=keys[i]; n=get(p,k); if(!n) continue
+        if(type[n]!="array") bad()
+        for(child=first[n];child;child=sibling[child]) {
+            if(type[child]!="string") bad()
+            permission_output=permission_output k "\t" quote_json(scalar[child]) "\n"
+        }
+    }
 }
 function matches(id,k,v,    n) { n=get(id,k); return type[n]=="string" && scalar[n]==v }
 function workspace_matches(id,expected,public_id,    n) {
@@ -122,7 +164,13 @@ function list_find(id,k,v,    child,n,result) {
 { text=text $0 "\n" }
 END {
     pos=1; size=length(text); root=value(0); ws(); if(pos<=size) bad()
-    if(mode=="extract") { extract(root); exit 0 }
+    if(mode=="extract") { if(!preferred(root)) extract(root); exit 0 }
+    if(mode=="run_timestamp") {
+        n=get(root,"created_at")
+        if(type[n]!="string" || scalar[n] !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) bad()
+        print scalar[n]; exit 0
+    }
+    if(mode=="agy_permissions") { permissions(root); printf "%s",permission_output; exit 0 }
     if(mode!="ownership" || type[root]!="array") bad()
     tab=list_find(list_root(first[root],"tabs"),"tab_id",tab_id)
     pane=list_find(list_root(sibling[first[root]],"panes"),"pane_id",pane_id)

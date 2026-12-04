@@ -3,7 +3,7 @@
 ## Round <N>
 
 ### Verdict
-`APPROVE` | `REQUEST_CHANGES`
+APPROVE | REQUEST_CHANGES
 
 ### A. Code Review Findings
 #### Blocker
@@ -16,10 +16,10 @@
 - None
 
 ### B. Architecture & Domain Boundary Audit
-- Universal rule pack compliance (`DELTASQUAD_PROFILE`): `<PASS / FAIL + details>`
-- Private repo constitution compliance (`DELTASQUAD_CONVENTIONS`): `<PASS / FAIL + details>`
-- Any violation of protected core domains or dependency direction is a **Blocker**.
+- Repository guidance and conventions: PASS / FAIL with evidence
+- Dependency direction, contracts and protected boundaries: PASS / FAIL with evidence
 
 ### C. Unit Test Quality Audit
-- Mandatory Test Matrix coverage: `<X / Y>`
-- Over-mocking / weak assertion / bug-confirming test check: `<PASS / FAIL + details>`
+- Mandatory Test Matrix coverage: X / Y; list missing row IDs
+- Core mocks / weak assertions / bug-confirming tests: PASS / FAIL with evidence
+- Verification evidence and unverified cases

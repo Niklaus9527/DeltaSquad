@@ -28,16 +28,17 @@ adapter_version() {
   echo "passthrough"
 }
 
-adapter_reviewer_isolation() { echo prompt; }
+adapter_auditor_isolation() { echo prompt; }
 
 adapter_setup_role() { : "$@"; }
 
 adapter_check_role_config() {
+  [ -f "$(ds_role_contract_path "$1")" ] || return 1
   local cmd_str
   case "$1" in
     lead) cmd_str="${LEAD_MODEL:-}" ;;
-    coder) cmd_str="${CODER_MODEL:-}" ;;
-    reviewer) cmd_str="${REVIEWER_MODEL:-}" ;;
+    builder) cmd_str="${BUILDER_MODEL:-}" ;;
+    auditor) cmd_str="${AUDITOR_MODEL:-}" ;;
     *) return 1 ;;
   esac
   ds_split_cmd "$cmd_str" || return 1
@@ -49,7 +50,7 @@ adapter_uninstall() { return 0; }
 
 adapter_build_cmd() {
   local role="$1" model="$2" prompt arg
-  prompt="$(ds_role_instructions "$role" "${3:-coder}" "${4:-reviewer}")" || return 1
+  prompt="$(ds_role_instructions "$role" "${3:-}" "${4:-}")" || return 1
   ds_split_cmd "$model" || return 1
   ADAPTER_CMD=()
   [ "${#DS_SPLIT_OUT[@]}" -gt 0 ] || { echo 'Custom command is empty' >&2; return 1; }

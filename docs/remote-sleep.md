@@ -46,7 +46,7 @@ git clone https://github.com/Niklaus9527/DeltaSquad.git ~/deltasquad
 # Add ~/.local/bin to PATH (bash: ~/.bashrc, zsh: ~/.zshrc)
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
-deltasquad doctor
+dsq doctor
 ```
 
 ### 3. One-Time Headless OAuth Login for Subscriptions
@@ -64,7 +64,7 @@ Credentials persist on the remote host once authenticated.
 herdr --remote devbox
 
 # 2. Start your squad in the remote repo, approve Gate 1 & Gate 2
-deltasquad start --reset
+dsq start
 
 # 3. Detach (Ctrl+b q) and close your MacBook lid — remote hc keeps running!
 # 4. Reconnect later with `herdr --remote devbox` and complete Gate 3 review.
@@ -86,4 +86,4 @@ including `-a on-request`; there are no generated global profile templates to
 edit. Keep an approval channel available for blocked workers. Setup leaves all
 global CLI and Herdr config untouched; hook registration above is a separate
 manual action. On the remote host use `dsq status` to read active worker names
-and progress, or `dsq start --reset --session task1` for a separate worker scope.
+and progress, or use a separate Git worktree for parallel tasks.

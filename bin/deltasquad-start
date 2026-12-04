@@ -9,79 +9,64 @@ while [ -L "$_src" ]; do
   [[ "$_src" != /* ]] && _src="$_dir/$_src"
 done
 BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
-ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+ROOT_DIR="$(cd -P "$BIN_DIR/.." && pwd)"
 # shellcheck source=/dev/null
 source "$ROOT_DIR/lib/common.sh"
 
 ds_load_active_config "$ROOT_DIR"
 
-RESET=0
+NEW_RUN=0
+RESUME_RUN=0
+RUN_TARGET=''
 HERDR_PANES="${DELTASQUAD_HERDR_PANES:-1}"
-SESSION="${DELTASQUAD_SESSION:-}"
 PROJECT_DIR=""
-LEAD_CLI="${DELTASQUAD_LEAD_CLI:-$LEAD_CLI}"
-LEAD_MODEL="${DELTASQUAD_LEAD_MODEL:-$LEAD_MODEL}"
-CODER_CLI="${DELTASQUAD_CODER_CLI:-$CODER_CLI}"
-CODER_MODEL="${DELTASQUAD_CODER_MODEL:-$CODER_MODEL}"
-REVIEWER_CLI="${DELTASQUAD_REVIEWER_CLI:-$REVIEWER_CLI}"
-REVIEWER_MODEL="${DELTASQUAD_REVIEWER_MODEL:-$REVIEWER_MODEL}"
 
 usage() {
   cat <<'EOF'
-Usage: deltasquad start [options] [project_dir]
-       dsq start        [options] [project_dir]
+Usage: dsq start [options] [dir]
 
-Supports single-git repositories, multi-git integration workspaces (where child
-folders are separate Git repos), and plain non-git folders.
+Continue the active task in a Git repository, multi-repo workspace or folder.
 
 Options:
-      --no-panes             Disable optional Herdr sidebar tabs
-      --session <slug>       Scope host-wide workers (or DELTASQUAD_SESSION)
-  -r, --reset                 Stop existing coder/reviewer workers before starting fresh ones
-      --lead-cli <cli>        Override Tech Lead CLI adapter (e.g. agy, claude, codex, custom)
-      --lead-model <id>       Override Tech Lead model ID (or full command for custom)
-      --coder-cli <cli>       Override Coder CLI adapter
-      --coder-model <id>      Override Coder model ID (or full command for custom)
-      --reviewer-cli <cli>    Override Reviewer CLI adapter
-      --reviewer-model <id>   Override Reviewer model ID (or full command for custom)
-  -h, --help                  Show this help message
+      --new [name]           Create a fresh run and restart workers
+      --resume [target]      Restore last, exact ID, unique prefix, or TTY picker
+      --no-panes             Disable the optional Herdr sidebar
+      --lead-cli <cli>       Set α Lead adapter
+      --lead-model <id>      Set α Lead model (or custom command)
+      --builder-cli <cli>    Set β Builder adapter
+      --builder-model <id>   Set β Builder model (or custom command)
+      --auditor-cli <cli>    Set γ Auditor adapter
+      --auditor-model <id>   Set γ Auditor model (or custom command)
+  -h, --help                 Show help
+
+Use --new=<name> for a name that is also an existing directory.
+Restart the current task with: dsq stop && dsq start
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --new|--resume|--new=*|--resume=*)
+      [ "$NEW_RUN" -eq 0 ] && [ "$RESUME_RUN" -eq 0 ] || { echo 'Choose --new or --resume once' >&2; exit 1; }
+      option="${1%%=*}"
+      if [ "$option" = --new ]; then NEW_RUN=1; else RESUME_RUN=1; fi
+      case "$1" in
+        *=*) RUN_TARGET="${1#*=}"; shift
+          [ -n "$RUN_TARGET" ] || { echo 'Empty run target' >&2; exit 1; } ;;
+        *) shift
+          if [ "$#" -gt 0 ] && [ ! -d "$1" ]; then
+            case "$1" in -*|*/*) ;; *) RUN_TARGET="$1"; shift ;; esac
+          fi ;;
+      esac ;;
     --no-panes) HERDR_PANES=0; shift ;;
-    --reset|-r) RESET=1; shift ;;
-    --session)
-      if [ $# -lt 2 ]; then echo 'Missing --session value' >&2; exit 1; fi
-      SESSION="$2"; shift 2 ;;
-    --lead-cli)
-      if [ $# -lt 2 ]; then echo "❌ --lead-cli requires a value" >&2; exit 1; fi
-      LEAD_CLI="$2"; shift 2
-      ;;
-    --lead-model)
-      if [ $# -lt 2 ]; then echo "❌ --lead-model requires a value" >&2; exit 1; fi
-      LEAD_MODEL="$2"; shift 2
-      ;;
-    --coder-cli)
-      if [ $# -lt 2 ]; then echo "❌ --coder-cli requires a value" >&2; exit 1; fi
-      CODER_CLI="$2"; shift 2
-      ;;
-    --coder-model)
-      if [ $# -lt 2 ]; then echo "❌ --coder-model requires a value" >&2; exit 1; fi
-      CODER_MODEL="$2"; shift 2
-      ;;
-    --reviewer-cli)
-      if [ $# -lt 2 ]; then echo "❌ --reviewer-cli requires a value" >&2; exit 1; fi
-      REVIEWER_CLI="$2"; shift 2
-      ;;
-    --reviewer-model)
-      if [ $# -lt 2 ]; then echo "❌ --reviewer-model requires a value" >&2; exit 1; fi
-      REVIEWER_MODEL="$2"; shift 2
-      ;;
+    --lead-cli|--lead-model|--builder-cli|--builder-model|--auditor-cli|--auditor-model)
+      [ "$#" -ge 2 ] || { echo "✗ $1 requires a value" >&2; exit 1; }
+      key="$(printf '%s' "${1#--}" | LC_ALL=C tr 'a-z-' 'A-Z_')"
+      printf -v "$key" '%s' "$2"
+      shift 2 ;;
     --help|-h) usage; exit 0 ;;
     -*)
-      echo "❌ Unknown option: $1" >&2
+      echo "✗ Unknown option: $1" >&2
       usage >&2
       exit 1
       ;;
@@ -91,15 +76,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-ds_validate_session "$SESSION"
-CODER_WORKER="$(ds_worker_name coder "$SESSION")"
-REVIEWER_WORKER="$(ds_worker_name reviewer "$SESSION")"
-
-PROJECT_DIR="${PROJECT_DIR:-$(pwd)}"
-PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+PROJECT_DIR="$(ds_canonical_dir "${PROJECT_DIR:-.}")"
+ds_run_root_safe "$PROJECT_DIR"
+ds_resolve_workers "$PROJECT_DIR"
+if [ -n "$RUN_TARGET" ]; then
+  if [ "$NEW_RUN" -eq 1 ] || [ "$RUN_TARGET" != last ]; then ds_validate_run_id "$RUN_TARGET"; fi
+fi
+# The interactive picker must run before the lock callback subshell; exact
+# target existence and all activation decisions are checked under the lock.
+if [ "$RESUME_RUN" -eq 1 ] && [ -z "$RUN_TARGET" ]; then
+  RUN_TARGET="$(ds_resolve_run_target "$PROJECT_DIR" '')"
+fi
 
 if ! command -v hc >/dev/null 2>&1; then
-  echo "❌ Missing required command: hc (run 'dsq doctor' for setup help)" >&2
+  echo "✗ Missing required command: hc (run 'dsq doctor' for setup help)" >&2
   exit 1
 fi
 
@@ -109,7 +99,7 @@ prepare_role_adapter() {
   local model="$3"
   ds_load_adapter "$ROOT_DIR" "$cli"
   if ! adapter_check_binary; then
-    echo "❌ Missing binary for $role ($(adapter_display_name)). Install: $(adapter_install_hint)" >&2
+    echo "✗ Missing binary for $role ($(adapter_display_name)). Install: $(adapter_install_hint)" >&2
     exit 1
   fi
   if [ "$cli" = "custom" ]; then
@@ -117,7 +107,7 @@ prepare_role_adapter() {
     ds_split_cmd "$model"
     bin_name="${DS_SPLIT_OUT[0]:-}"
     if [ -z "$bin_name" ] || ! command -v "$bin_name" >/dev/null 2>&1; then
-      echo "❌ Custom command binary not found for $role: '$model'" >&2
+      echo "✗ Custom command binary not found for $role: '$model'" >&2
       exit 1
     fi
   else
@@ -126,7 +116,7 @@ prepare_role_adapter() {
   fi
 }
 
-for contract_role in lead coder reviewer; do
+for contract_role in lead builder auditor; do
   if [ ! -f "$(ds_role_contract_path "$contract_role")" ]; then
     echo "Missing role contract for $contract_role; run ./scripts/setup.sh" >&2
     exit 1
@@ -134,8 +124,8 @@ for contract_role in lead coder reviewer; do
 done
 
 prepare_role_adapter "lead" "$LEAD_CLI" "$LEAD_MODEL"
-prepare_role_adapter "coder" "$CODER_CLI" "$CODER_MODEL"
-prepare_role_adapter "reviewer" "$REVIEWER_CLI" "$REVIEWER_MODEL"
+prepare_role_adapter "builder" "$BUILDER_CLI" "$BUILDER_MODEL"
+prepare_role_adapter "auditor" "$AUDITOR_CLI" "$AUDITOR_MODEL"
 
 WORKSPACE_MODE="$(ds_detect_workspace_mode "$PROJECT_DIR")"
 mkdir -p "$PROJECT_DIR/.workflow"
@@ -153,36 +143,21 @@ case "$WORKSPACE_MODE" in
   multi-git)
     ;;
   non-git)
-    mkdir -p "$PROJECT_DIR/.workflow/baseline"
+    : # Baselines belong to the active run.
     ;;
 esac
-
-cat > "$PROJECT_DIR/.workflow/.workspace-mode" <<EOF
-WORKSPACE_MODE="$WORKSPACE_MODE"
-EOF
-
-printf 'CODER_WORKER=%s\nREVIEWER_WORKER=%s\n' "$CODER_WORKER" "$REVIEWER_WORKER" > "$PROJECT_DIR/.workflow/.workers"
-
-# Ensure herdr-core daemon is running
-hc server start >/dev/null 2>&1 || true
-
-if [ "$RESET" -eq 1 ]; then
-  if [ "$HERDR_PANES" != 0 ] && ds_in_herdr; then ds_herdr_unmount_sidebar "$PROJECT_DIR" "$SESSION"; fi
-  ds_stop_worker "$CODER_WORKER" 1
-  ds_stop_worker "$REVIEWER_WORKER" 1
-fi
 
 start_worker_if_missing() {
   local role="$1"
   local cli="$2"
   local model="$3" worker="$4"
   if ds_hc_exists "$worker"; then
-    echo "⚠️  Worker [$worker] is already running. If you switched repos/tasks/models, run: dsq start --reset"
+    echo "✓ Reusing worker [$worker]"
   else
-    ds_load_adapter "$ROOT_DIR" "$cli"
+    ds_load_adapter "$ROOT_DIR" "$cli" || return 1
     ADAPTER_CMD=()
-    adapter_build_cmd "$role" "$model" "$CODER_WORKER" "$REVIEWER_WORKER"
-    echo "🚀 Starting worker [$worker] (cli=$cli, model=$model, cwd=$PROJECT_DIR)..."
+    adapter_build_cmd "$role" "$model" "$BUILDER_WORKER" "$AUDITOR_WORKER" || return 1
+    echo "✓ Starting worker [$worker] (cli=$cli, model=$model, cwd=$PROJECT_DIR)..."
     # Set inside the worker command as well as hc's environment: an existing
     # daemon must not supply a stale contract path to a custom CLI.
     DELTASQUAD_ROLE_CONTRACT="$(ds_role_contract_path "$role")" \
@@ -191,52 +166,99 @@ start_worker_if_missing() {
   fi
 }
 
-start_worker_if_missing "coder" "$CODER_CLI" "$CODER_MODEL" "$CODER_WORKER"
-start_worker_if_missing "reviewer" "$REVIEWER_CLI" "$REVIEWER_MODEL" "$REVIEWER_WORKER"
+start_workspace_run_locked() {
+  local create=0 current
+  ds_resolve_workers "$PROJECT_DIR" || return 1
+  current="$(ds_current_run_id "$PROJECT_DIR")" || return 1
+  if [ "$NEW_RUN" -eq 1 ]; then
+    ACTIVE_RUN="${RUN_TARGET:-$(ds_generate_run_id "$PROJECT_DIR")}" || return 1
+    if [ -e "$PROJECT_DIR/.workflow/runs/$ACTIVE_RUN" ] || [ -L "$PROJECT_DIR/.workflow/runs/$ACTIVE_RUN" ]; then
+      echo "Run already exists: $ACTIVE_RUN" >&2; return 1
+    fi
+    create=1
+  elif [ "$RESUME_RUN" -eq 1 ]; then
+    ACTIVE_RUN="$(ds_resolve_run_target "$PROJECT_DIR" "$RUN_TARGET")" || return 1
+  elif [ -n "$current" ]; then
+    ACTIVE_RUN="$current"
+  else
+    ACTIVE_RUN="$(ds_generate_run_id "$PROJECT_DIR")" || return 1
+    create=1
+  fi
+  if ! ds_prepare_run_locked "$PROJECT_DIR" "$ACTIVE_RUN" "$WORKSPACE_MODE" "$BUILDER_WORKER" "$AUDITOR_WORKER" "$create" "$NEW_RUN"; then
+    if [ "$create" -eq 1 ]; then ds_discard_created_run_locked "$PROJECT_DIR" "$ACTIVE_RUN" || return 1; fi
+    return 1
+  fi
+  if [ "$create" -eq 1 ] || [ "$RESUME_RUN" -eq 1 ]; then
+    if ! ds_preflight_run_timeline_locked "$PROJECT_DIR" "$ACTIVE_RUN"; then
+      if [ "$create" -eq 1 ]; then ds_discard_created_run_locked "$PROJECT_DIR" "$ACTIVE_RUN" || return 1; fi
+      return 1
+    fi
+  fi
+  if ! launch_prepared_run_locked "$create" "$current"; then
+    if [ "$create" -eq 1 ]; then ds_discard_created_run_locked "$PROJECT_DIR" "$ACTIVE_RUN" || return 1; fi
+    return 1
+  fi
+  if [ "$HERDR_PANES" != 0 ] && ds_in_herdr; then
+    ds_herdr_mount_sidebar "$ROOT_DIR" "$PROJECT_DIR" "$LEAD_CLI" "$BUILDER_CLI" "$AUDITOR_CLI" ||
+      ds_herdr_warn 'mount failed; continuing with hc workers and Lead'
+  fi
+}
 
-echo ""
-echo "=========================================="
-echo " Δ DeltaSquad Workspace: $PROJECT_DIR"
-echo "   Mode     : $WORKSPACE_MODE"
-if [ "$WORKSPACE_MODE" = "multi-git" ]; then
-  CHILD_REPOS="$(ds_list_child_git_repos "$PROJECT_DIR" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-  echo "   Sub-Repos: $CHILD_REPOS"
-  echo "   Diff Tip : Reviewer will run 'git -C <service-dir> diff' per touched sub-repo"
-elif [ "$WORKSPACE_MODE" = "non-git" ]; then
-  echo "   Diff Tip : Non-Git folder — Coder backs up originals to .workflow/baseline/ for 'diff -u'"
-  echo "              (or run 'git init' if you prefer native git diff)"
-fi
-echo "   Lead     : [$LEAD_CLI] $LEAD_MODEL"
-echo "   Coder    : [$CODER_CLI] $CODER_MODEL"
-echo "   Reviewer : [$REVIEWER_CLI] $REVIEWER_MODEL"
-ds_load_adapter "$ROOT_DIR" "$REVIEWER_CLI"
-ISOLATION="$(adapter_reviewer_isolation)"
-echo "   Reviewer isolation: $ISOLATION"
+launch_prepared_run_locked() {
+  local create="$1" previous="$2" event_status=0
+  hc server start >/dev/null 2>&1 || true
+  if [ "$NEW_RUN" -eq 1 ] || [ "$RESUME_RUN" -eq 1 ]; then
+    ds_stop_worker "$BUILDER_WORKER" 1 || return "$?"
+    ds_stop_worker "$AUDITOR_WORKER" 1 || return "$?"
+    ds_herdr_unmount_sidebar "$PROJECT_DIR" || return 1
+  fi
+  ds_activate_run_locked "$PROJECT_DIR" "$ACTIVE_RUN" "$WORKSPACE_MODE" "$BUILDER_WORKER" "$AUDITOR_WORKER" 0 || return 1
+  if [ "$create" -eq 1 ]; then
+    ds_append_run_stage_locked "$PROJECT_DIR" "$ACTIVE_RUN" run start created || event_status=$?
+  elif [ "$RESUME_RUN" -eq 1 ]; then
+    ds_append_run_stage_locked "$PROJECT_DIR" "$ACTIVE_RUN" run resume resumed || event_status=$?
+  fi
+  if [ "$event_status" -ne 0 ]; then
+    # A late I/O failure must not leave current switched without its event.
+    if [ -n "$previous" ]; then
+      ds_activate_run_locked "$PROJECT_DIR" "$previous" "$WORKSPACE_MODE" "$BUILDER_WORKER" "$AUDITOR_WORKER" 0 || return 1
+    else
+      [ "$(ds_current_run_id "$PROJECT_DIR")" = "$ACTIVE_RUN" ] || return 1
+      rm -f "$PROJECT_DIR/.workflow/current" || return 1
+    fi
+    return "$event_status"
+  fi
+  [ ! -L "$PROJECT_DIR/.workflow/.workspace-mode" ] || return 1
+  cat > "$PROJECT_DIR/.workflow/.workspace-mode" <<EOF || return 1
+WORKSPACE_MODE="$WORKSPACE_MODE"
+EOF
+
+  printf 'BUILDER_WORKER=%s\nAUDITOR_WORKER=%s\n' "$BUILDER_WORKER" "$AUDITOR_WORKER" > "$PROJECT_DIR/.workflow/.workers" || return 1
+  start_worker_if_missing builder "$BUILDER_CLI" "$BUILDER_MODEL" "$BUILDER_WORKER" || return 1
+  start_worker_if_missing auditor "$AUDITOR_CLI" "$AUDITOR_MODEL" "$AUDITOR_WORKER"
+}
+
+ds_with_run_lock "$PROJECT_DIR" start_workspace_run_locked
+ACTIVE_RUN="$(ds_current_run_id "$PROJECT_DIR")"
+
+printf '✓ Workspace: %s (%s)\n  Run: %s\n' "$PROJECT_DIR" "$WORKSPACE_MODE" "$ACTIVE_RUN"
+printf '  α Lead: [%s] %s\n  β Builder: [%s] %s\n  γ Auditor: [%s] %s\n' \
+  "$LEAD_CLI" "$LEAD_MODEL" "$BUILDER_CLI" "$BUILDER_MODEL" "$AUDITOR_CLI" "$AUDITOR_MODEL"
+ds_load_adapter "$ROOT_DIR" "$AUDITOR_CLI"
+ISOLATION="$(adapter_auditor_isolation)"
+echo "  Auditor isolation: $ISOLATION"
 if [ "$ISOLATION" != hard ]; then
-  echo '⚠️  Reviewer isolation is not hard; read-only behavior depends on CLI policy and role instructions.'
+  echo '! Auditor isolation is not hard; read-only behavior depends on CLI policy and role instructions.'
 fi
-if [ -f "$PROJECT_DIR/.deltasquad.env" ]; then
-  echo " 📄 Project config     : .deltasquad.env detected"
-fi
-echo " Active hc terminals:"
-hc ls --table 2>/dev/null || hc ls
-echo "=========================================="
-echo "👉 Launching Tech Lead ($LEAD_CLI / $LEAD_MODEL)..."
-echo "   Tip: Inspect/unblock workers via 'hc attach $CODER_WORKER' or 'hc attach $REVIEWER_WORKER' (detach: Ctrl+\\)"
-echo ""
+printf '  Inspect workers: hc attach %s | hc attach %s\n' "$BUILDER_WORKER" "$AUDITOR_WORKER"
 
 ds_load_adapter "$ROOT_DIR" "$LEAD_CLI"
 ADAPTER_CMD=()
-adapter_build_cmd "lead" "$LEAD_MODEL" "$CODER_WORKER" "$REVIEWER_WORKER"
+adapter_build_cmd "lead" "$LEAD_MODEL" "$BUILDER_WORKER" "$AUDITOR_WORKER"
 export DELTASQUAD_ROLE_CONTRACT
 DELTASQUAD_ROLE_CONTRACT="$(ds_role_contract_path lead)"
 if [ "$LEAD_CLI" = custom ] && [[ "$LEAD_MODEL" != *'{PROMPT}'* ]]; then
   echo 'Tip: custom Lead must consume DELTASQUAD_ROLE_CONTRACT; add {PROMPT} for automatic instructions.'
-fi
-
-if [ "$HERDR_PANES" != 0 ] && ds_in_herdr; then
-  ds_herdr_mount_sidebar "$ROOT_DIR" "$PROJECT_DIR" "$SESSION" "$LEAD_CLI" "$CODER_CLI" "$REVIEWER_CLI" ||
-    ds_herdr_warn 'mount failed; continuing with hc workers and Lead'
 fi
 
 cd "$PROJECT_DIR"

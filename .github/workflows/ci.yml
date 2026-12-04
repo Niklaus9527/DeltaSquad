@@ -32,5 +32,5 @@ jobs:
           fi
       - name: Strict ShellCheck
         run: shellcheck bin/deltasquad* scripts/*.sh adapters/*.sh lib/*.sh tests/*.sh
-      - name: Full smoke suite (T1–T10, system Bash)
+      - name: Full smoke suite (T1–T15, system Bash)
         run: /bin/bash ./tests/smoke.sh

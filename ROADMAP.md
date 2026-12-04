@@ -1,25 +1,17 @@
-# DeltaSquad roadmap
+# Roadmap
 
-## v0.1.0 — current baseline
+## v0.1.0
 
-- [x] Three-layer stack, pluggable agy/codex/claude/custom adapters.
-- [x] Three injected role contracts, automatic Lead activation, three human gates.
-- [x] Architecture/domain and test-quality audits, two-round circuit breaker.
-- [x] Zero provider-directory mutation in setup and uninstall; manual legacy cleanup.
-- [x] Interactive/preset setup, active config snapshot and runtime overrides.
-- [x] Optional Herdr sidebar role tabs and live hc events; plain-terminal startup.
-- [x] `dsq status`, optional `--session`, and all three workspace modes.
-- [x] Rule packs, workflow templates, Python demo, and bilingual documentation.
-- [x] T1–T14 smoke suite and strict ShellCheck/macOS/Linux CI.
+- Three roles, three explicit human gates and a three-round review circuit breaker.
+- Four adapters, persistent workspace workers and independent task archives.
+- Stage timing, archive inspection/retention and optional verified Herdr viewers.
+- Bash 3.2 portability, zero mandatory Python/Node/jq runtime dependencies,
+  provider configuration preservation and reproducible modular smoke tests.
 
-## Future work
+## Future
 
-- [ ] More community-tested CLI adapters and language-specific project packs.
-- [ ] First-class Git worktree creation and lifecycle management.
-- [ ] Optional deterministic gate supervisor independent of model instructions.
-- [ ] PR draft generation from workflow artifacts and optional run metrics.
+- Retrospective analysis using recorded stage timing and review evidence.
+- More adapters backed by real argv, isolation and preservation tests.
+- Improved diagnostics and navigation informed by real workflows.
 
-Session suffixes already scope host-wide workers; worktree automation and a
-multi-session workflow artifact store remain future work. Contributions should
-preserve the current dependency direction and configuration footprint.
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Future changes must preserve human gates, role boundaries and provider isolation.

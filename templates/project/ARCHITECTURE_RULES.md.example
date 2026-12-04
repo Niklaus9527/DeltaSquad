@@ -1,49 +1,27 @@
-# Project Architecture Constitution (Private Repository Template)
+# Project architecture conventions
 
-> Copy this file into your **private repository root** as `ARCHITECTURE_RULES.md`
-> (or run `deltasquad init --profile backend --with-arch-rules`) and customize
-> it with your own service boundaries and red lines.
-> Reference it in `.deltasquad.env` via `DELTASQUAD_CONVENTIONS="ARCHITECTURE_RULES.md"`.
+Run `dsq init --with-arch-rules` and adapt this file to your repository.
+Reference it through `DELTASQUAD_CONVENTIONS` in `.deltasquad.env`.
 
----
+## Modules and ownership
 
-## 1. Service & Module Layering
+| Module | Responsibility | Allowed dependencies | Protected boundary |
+| --- | --- | --- | --- |
+| `<entrypoint>` | Input validation and coordination | `<application>` | `<constraint>` |
+| `<application>` | Use cases | `<domain interfaces>` | `<constraint>` |
+| `<domain>` | Stable capabilities and invariants | `<shared primitives>` | `<constraint>` |
 
-| Service / Module | Layer | Ownership | Protected? |
-| :--- | :--- | :--- | :---: |
-| `<api-gateway / bff>` | API / BFF | Auth, parameter mapping, cross-service aggregation | No |
-| `<campaign / workflow-svc>` | Scenario Domain | Fast-changing business workflows & rules | No |
-| `<ledger / account-svc>` | Core Capability | Atomic account/ledger primitives, commit/rollback, audit | **YES** |
-| `<identity / user-svc>` | Core Capability | User identity, auth credentials, core profile | **YES** |
+## Dependency and compatibility rules
 
----
+- Document the permitted dependency direction and forbidden imports.
+- List public interfaces and consumers; preserve compatibility or design migration.
+- Keep use-case policies outside reusable modules unless the approved design
+  explicitly justifies changing their responsibility.
+- Specify transaction, error, concurrency and data-ownership guarantees.
 
-## 2. Allowed & Forbidden Dependencies
+## Verification
 
-- **Allowed:**
-  - `API / BFF` -> `Scenario Domains`, `Core Capability Domains`
-  - `Scenario Domains` -> `Core Capability Domains` (via RPC/HTTP client contracts or MQ events)
-- **Forbidden (Blocker in Review):**
-  - `Core Capability Domains` -> `Scenario Domains` (no reverse dependency or scenario awareness)
-  - Direct cross-service database reads/writes
-
----
-
-## 3. Team Anti-Patterns (Hard Red Lines)
-
-Document concrete past mistakes so AI agents never repeat them:
-
-1. **No Scenario Logic Inside Core Ledger/Capability Services:**
-   - New business use cases must register a new `BizType` / `TxType` and invoke the core service via RPC — never add campaign/promotion logic inside the core service.
-2. **No Reverse Pollution From Touchpoint / Analytics Services:**
-   - Messaging, targeting, or analytics services must consume neutral domain events or generic read-only APIs — never modify core domains to be aware of downstream consumers.
-3. **Backward-Compatible Public Client Contracts:**
-   - Any change to shared RPC/HTTP client modules must remain backward-compatible and list downstream consumers in `.workflow/02-design.md`.
-
----
-
-## 4. Static Architecture Guardrails (Optional)
-- Unit/architecture test command: `<e.g. mvn test -Dtest=*ArchTest / go test ./...>`
-- Protected paths requiring explicit human sign-off at Gate 2 & Gate 3:
-  - `<path/to/core-ledger-module>`
-  - `<path/to/public-rpc-contracts>`
+- Unit/integration command: `<command>`
+- Architecture/lint command: `<command>`
+- Paths requiring explicit design review: `<paths>`
+- Known failure and boundary cases: `<cases>`

@@ -4,12 +4,10 @@
 - <High-level design and key trade-offs>
 
 ## 2. Architecture & Domain Boundary Compliance
-- **Active Universal Rules (`DELTASQUAD_PROFILE`):** `<backend | frontend | algorithm | none>`
-- **Private Repo Rules (`DELTASQUAD_CONVENTIONS`):** `<e.g. ARCHITECTURE_RULES.md, AGENTS.md>`
-- **Boundary Check:**
-  - Services / layers touched: `<list>`
-  - Protected core domains modified? `<No | Yes — justify why extension/RPC/event cannot avoid modifying core>`
-  - Dependency direction & contract backward-compatibility check: `<PASS + notes>`
+- **Repository guidance consulted:** `<AGENTS.md, CLAUDE.md, GEMINI.md, CONTRIBUTING.md>`
+- **Optional conventions:** `<DELTASQUAD_CONVENTIONS files>`
+- **Boundary check:** modules touched, permitted dependency direction, public
+  contract compatibility, ownership and protected boundaries; justify changes.
 
 ## 3. Files to Create / Modify
 | File Path | Action | Responsibility |

@@ -1,26 +1,24 @@
-# DeltaSquad Sandbox Demo (Python 3 Stdlib)
+# Sandbox demo (Python standard library)
 
-A zero-dependency 30-line Python project designed to let you test the complete
-**DeltaSquad** workflow (`Gate 1 -> Gate 2 -> Coder -> Read-Only Reviewer -> Gate 3`)
-in ~3 minutes without touching your production repositories.
+Exercise the full requirements → design → build → independent audit → delivery
+workflow with `LoginAttemptTracker`, a small login-lockout implementation.
 
-## Try It in 3 Steps
+```bash
+cd examples/sandbox-demo
+python3 -m unittest discover -v
+dsq start
+```
 
-1. Copy this folder to an isolated temporary Git repo (so you don't dirty the `deltasquad` repo itself) and verify baseline tests:
-   ```bash
-   cp -r ~/deltasquad/examples/sandbox-demo /tmp/deltasquad-demo
-   cd /tmp/deltasquad-demo
-   git init && git add . && git commit -m "chore: baseline demo"
-   python3 -m unittest discover -v
-   ```
-2. Launch DeltaSquad inside Herdr:
-   ```bash
-   herdr
-   # Inside Herdr:
-   deltasquad start --reset
-   ```
-3. Paste this sample prompt into your Tech Lead:
-   > Extend `LoginAttemptTracker` so
-   > that attempts are counted over a sliding `window_seconds` window (instead
-   > of forever), and add a `reset(user_id)` method for successful logins. Start
-   > with Gate 1 requirements and scope boundaries.
+For an isolated exercise, copy this folder to a fresh directory first. Git and
+Herdr are optional for this demo; plain folders use saved originals for diffs.
+
+Ask α Lead:
+
+> Extend LoginAttemptTracker to count attempts over a sliding window_seconds
+> window and add reset(user_id) for successful logins. Start with Gate 1 scope.
+
+Approve the requirements and design separately before implementation. Inspect
+exact expiry-boundary tests and the independent report before Gate 3.
+`dsq status` shows progress/timing. `dsq start --new exercise` creates another
+task; `dsq stop && dsq start` restarts workers on the current one.
+See [sample artifacts](../sample-run/README.md).

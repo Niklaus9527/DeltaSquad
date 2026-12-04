@@ -9,7 +9,7 @@ sanitized logs. Never include credentials or private source code in public repor
 
 ## Filesystem footprint
 
-Fresh setup writes `~/.config/deltasquad/` (active.env, role/rule/template links,
+Fresh setup writes `~/.config/deltasquad/` (active.env, role/template links,
 session-only Antigravity settings, and private Herdr viewer ownership records) and `~/.local/bin/{deltasquad,dsq}`.
 It does not write `~/.gemini/`, `~/.codex/`, `~/.claude/`, or `~/.config/herdr/`.
 Herdr hook registration is a separate, user-managed action. Running the vendor
@@ -20,20 +20,18 @@ entry. `init` writes optional project config and architecture guidance.
 Uninstall removes only DeltaSquad-owned paths. Both setup and uninstall leave
 all files and links under `~/.gemini/`, `~/.codex/`, `~/.claude/`, and
 `~/.config/herdr/` untouched, including legacy artifacts and settings backups.
-Neither script deletes profiles/skills or restores provider settings. Manual
-legacy migration is documented in [troubleshooting](docs/troubleshooting.md#manual-legacy-cleanup).
 Binaries, credentials, unrelated files, and project workflow records are preserved.
 
 ## Isolation and trust
 
-Codex Reviewer uses `hard` CLI sandbox isolation (`read-only`); this classification
+Codex γ Auditor uses `hard` CLI sandbox isolation (`read-only`); this classification
 relies on the installed Codex sandbox implementation and approved actions.
 Claude and Antigravity use `soft` CLI/tool policy isolation; custom uses `prompt`
-isolation only. Neither soft nor prompt policy is an OS sandbox. Reviewers never
-write their own reports; Lead saves their terminal output.
+isolation only. Neither soft nor prompt policy is an OS sandbox. Auditors never
+write their own reports; α Lead saves their terminal output.
 
 Role contracts and human gates are model instructions, not a deterministic
-security supervisor. Lead has workspace write permission to maintain workflow
+security supervisor. α Lead has workspace write permission to maintain workflow
 artifacts; its prohibition on source/test edits is a role rule. Codex workspace
 write roles disable sandbox network access and use on-request approval.
 

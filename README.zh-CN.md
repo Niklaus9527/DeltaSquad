@@ -1,151 +1,124 @@
 # Δ DeltaSquad
 
-**v0.1.0 — 插件化、零额外 API 费用的「铁三角」多 Agent 研发协作工作流（BYOS 自带订阅）**
+**α Lead · β Builder · γ Auditor → Δ DeltaSquad**
 
-[![CI](https://github.com/Niklaus9527/DeltaSquad/actions/workflows/ci.yml/badge.svg)](https://github.com/Niklaus9527/DeltaSquad/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![OS](https://img.shields.io/badge/OS-macOS%20%7C%20Linux-lightgrey)](#)
+面向订阅制 Agent CLI 的 Bash 工作流引擎。Lead 负责需求、设计和调度，
+Builder 实现并验证，Auditor 独立审查。三个明确的人工关卡让你掌握
+范围、设计和最终交付的决定权。
 
-[English](./README.md) | 简体中文
+[English](README.md) · [快速开始](docs/quickstart.md) ·
+[架构](docs/architecture.md) · [安全边界](SECURITY.md)
 
----
+## 工作流程
 
-## 为什么做 DeltaSquad？
-
-许多开发者已经订阅了多家终端 AI 编程工具（**Antigravity**、**Codex**、**Claude Code** 等），但日常 `理解需求 -> 设计方案 -> 编写代码 -> 单元测试 -> 检查代码` 仍要人工复制粘贴串联；而引入重型框架又要额外交 API Key 账单。
-
-**DeltaSquad**（`Δ` = **铁三角** + **`git diff` 代码增量**）运行在 [Herdr](https://herdr.dev)（`herdr` + `hc`）之上，采用**插件化 CLI 适配器架构（`adapters/`）**——不限定 Antigravity 或 Codex，你可以为每个角色自由插拔不同厂商的 CLI 与精确模型 ID：
-
-* **全角色插件化**：内置 **Antigravity (`agy`)**、**Codex (`codex`)**、**Claude Code (`claude`)** 适配器，并提供零代码 **`custom`** 透传适配器直接兼容 Herdr 支持的其他 CLI（OpenCode、Cursor CLI、Pi、Kimi、Qwen、Grok 等）。
-* **不污染全局 CLI 配置**：安装仅写入 `~/.config/deltasquad/` 和 `~/.local/bin/{deltasquad,dsq}`；[`roles/`](./roles/README.md) 契约在启动时注入。不安装全局 Skill、Codex Profile，不自动注册 Herdr Hook。
-* **清晰三层解耦**：**DeltaSquad**（研发制度与编排胶水）→ **Herdr / `hc`**（常驻终端底座与通信总线）→ **Agent CLIs**（各厂商本地订阅）。
-* **单一对话入口**：你全程**只和 Tech Lead 对话**，由 Lead 通过 `hc` 自动调度 `coder` 与 `reviewer`。
-* **铁三角职责隔离**：
-  * **Tech Lead**：需求澄清、方案设计、制定《必测用例清单》、编排调度——**绝不直接改业务代码**。
-  * **Coder**（`workspace-write`）：编码 + 写单测 + 跑绿验证 + 按审查意见修复。
-  * **独立 Reviewer**（**遵循只读角色契约**）：审查 Diff、审计架构红线 **并审计单测质量**（专抓漏测、过度 Mock 和顺着 Bug 写的假测试）。
-* **3 个强制人工门禁 + 2 轮熔断**：Gate 1（需求边界）→ Gate 2（设计方案、领域边界合规检查与必测清单）→ 自动闭环（最多审查 2 轮）→ Gate 3（最终 Diff 人工终审）。
-* **全工作区形态兼容**：同时支持**单 Git 仓库**、**多子仓微服务工作区**（根目录非 Git、子目录各自为独立 Git 仓）和**纯非 Git 目录**（`.workflow/baseline/` 自动基线 Diff）。
-* **双层工程约束体系（`rules/`）**：内置语言无关的**后端（Java/Go/Python/Rust 微服务与领域边界）**、**前端**与**算法工程**通用规则包；业务仓库可独立维护私有的 `ARCHITECTURE_RULES.md`，与开源框架完全解耦。
-* **合盖睡眠后台运行**：部署到远端 Linux 开发机，本地 Mac 通过 `herdr --remote` 连接，确认 Gate 2 后合盖照跑不误。
-
-### 推荐角色与模型方案（均支持自由插拔）
-
-每个角色都必须绑定 **CLI 适配器 + 精确模型 ID**。安装时 `./scripts/setup.sh` 会交互式引导选择，也可直接套用 [`presets/`](./presets/) 预设：
-
-| 角色 | 默认推荐 | 备选推荐 | 选型侧重点 |
-| :--- | :--- | :--- | :--- |
-| **Tech Lead** | `agy` · `Gemini 4 Neon (High)` | `claude` · `claude-opus-5-5` | 强架构抽象、大上下文理解与门禁统筹 |
-| **Coder** | `codex` · `gpt-6.1-sol` | `claude` · `claude-sonnet-5-5` | 高吞吐代码生成、强终端工具执行与快速 TDD 自修复 |
-| **Reviewer** | `codex` · `gpt-6.1-terra` | `claude` · `claude-opus-5-5` *(高危模块可选 `codex` · `gpt-6-astra`)* | 强制**只读**；追求深层逻辑 Bug 检出率、低误报与单测审计 |
-
-```mermaid
-flowchart TD
-    User["👤 你（只在关键门禁拍板）"] <-->|"全程单一对话入口"| Lead["🧠 Tech Lead\n默认: agy / Gemini 4 Neon\n备选: claude / claude-opus-5-5"]
-    Lead --> G1{"🚦 Gate 1\n需求边界确认"}
-    G1 -->|"确认通过"| G2{"🚦 Gate 2\n架构与必测清单确认"}
-    G2 -->|"拍板开工"| Coder["💻 Coder (workspace-write)\n默认: codex / gpt-6.1-sol\n备选: claude / claude-sonnet-5-5"]
-    Coder --> Reviewer["🔍 Reviewer (只读角色)\n默认: codex / gpt-6.1-terra\n备选: claude / claude-opus-5-5"]
-    Reviewer -->|"Blocker / Major (第 1 轮)"| Coder
-    Reviewer -->|"第 2 轮仍有问题则升级人工处理"| User
-    Reviewer -->|"APPROVE"| G3{"🚦 Gate 3\n关键逻辑人工终审与合并"}
+```text
+DeltaSquad → Herdr / hc → Agent CLIs
+             持久工作进程   agy / codex / claude / custom
+                            仅本次启动生效的角色指令
 ```
 
----
+1. Lead 编写需求，你批准 **Gate 1**。
+2. Lead 编写架构与必测矩阵，你批准 **Gate 2**。
+3. Builder 实现并执行验证，Auditor 审查代码、架构和测试质量。
+4. Lead 汇总交付证据，你批准 **Gate 3**。
 
-## 快速安装（方向键向导 + 自检）
+自动审查与修复最多三轮。第三轮仍有 Blocker/Major 时，Lead 必须给出
+**Design & Root-Cause Retrospective**，检查需求与设计，再等待人工决定。
+角色契约是模型指令，并非强制执行关卡的独立监督器。
 
-> 前置工具：Git、`hc`，以及你所选角色对应的 CLI；`herdr` TUI 可选（`agy` / `codex` / `claude` 或自定义）。完整手动安装命令见 [安装指南](./docs/installation.md)。
+## 安装
+
+需要 Bash 3.2+、Git、SHA-256 工具、`hc` 和所选 Agent CLI。
+Herdr 是可选界面，普通终端也能运行工作进程。Python 与 ShellCheck
+用于开发测试；运行时不依赖 Python、Node 或 jq。
+完整前置条件与配置方法见[安装文档](docs/installation.md)。
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/Niklaus9527/DeltaSquad.git ~/deltasquad
-cd ~/deltasquad
-
-# 2. 交互式安装（↑/↓ 方向键选模型、自定义输入防呆校验、注入会话角色契约、
-#    同时安装 `deltasquad` 与短命令 `dsq`，最后自动执行 `dsq doctor` 自检）
+git clone https://github.com/Niklaus9527/DeltaSquad.git
+cd DeltaSquad
 ./scripts/setup.sh
-export PATH="$HOME/.local/bin:$PATH"   # 建议写入 ~/.zshrc 或 ~/.bashrc
+export PATH="$HOME/.local/bin:$PATH"
+dsq doctor
 ```
 
-非交互式一键套用预设（适合开发机批量部署或 CI）：
+安装写入 `~/.config/deltasquad/` 和 `~/.local/bin/` 下的命令链接。
+供应商配置目录及仓库原有的 Agent 指导文件保持原样。
+命令帮助统一使用 `dsq`，可通过 `dsq help` 查看所有入口。
+
+## 开始任务
 
 ```bash
-./scripts/setup.sh --preset presets/agy-codex.env       # 默认：Antigravity + Codex
-./scripts/setup.sh --preset presets/claude-codex.env    # Claude Opus 5.5 Lead + Codex 编测审
-./scripts/setup.sh --preset presets/triple-vendor.env   # 三厂商混编：Neon + Sonnet 5.5 + Terra
-./scripts/setup.sh --preset presets/claude-only.env     # 纯 Claude Code 订阅
+cd /path/to/workspace
+dsq start                    # 延续当前任务；首次自动创建
+dsq start --new              # 自动命名的新任务
+dsq start --new payments     # 命名新任务，重新启动工作进程
+dsq start --resume last      # 最近一个非当前的历史任务
+dsq start --resume pay       # 精确 ID 或唯一前缀；省略则显示交互选择器
 ```
 
-在单仓、多仓微服务工作区或普通目录中，直接用短命令 **`dsq`**（等同 `deltasquad`）启动：
+名称只允许字母、数字、`_` 和 `-`，`last` 为保留字。名称与现有目录
+同名时使用 `--new=payments`。每个规范工作区路径对应一个小队；
+并行任务应使用不同的 Git worktree。
 
 ```bash
-cd /path/to/your-project
-# 任意普通终端都可以直接启动，不必先打开 Herdr：
-dsq start --reset
-
-# 临时切换某个角色的 CLI 或模型（无需改配置文件）：
-dsq start --reset --lead-cli claude --lead-model claude-opus-5-5 --coder-model gpt-6.1-sol
+dsq status                   # 产物、审查结论、耗时与进程状态
+dsq runs                     # 任务归档、标题、结论与总耗时
+dsq stop                     # 停止进程和已验证归属的可选查看面板
+dsq start                    # 在同一个任务上重新启动进程
+dsq gc --keep 20 --dry-run    # 预览归档清理
 ```
+
+## 任务与计时
+
+归档位于 `.workflow/runs/<run_id>/`，`.workflow/current` 是指向当前任务
+的相对符号链接。自动 ID 格式为 `YYMMDD-HHMM-<rand4>`。元数据包含
+工作区类型、工作进程 ID 和仅供参考的 Git 分支；恢复任务不切换分支。
+任务产物包括需求、设计和审查报告。
 
 ```bash
-dsq start --reset --session feat1   # coder-feat1 / reviewer-feat1
-dsq status                        # 从 .workflow/.workers 读取当前工作进程
-dsq stop                          # 停止记录的工作进程
+dsq mark build start initial
+dsq mark build done pass
 ```
 
-在 Herdr 内（`HERDR_ENV=1` 且工作区/窗格上下文有效），启动会把当前标签和
-窗格标为 `lead`，后台创建全宽 `coder`、`reviewer` 标签，焦点仍留在 Lead。
-三个角色分别显示 `Lead · <cli>`、`Coder · <cli>`、`Reviewer · <cli> (RO)`。
-Viewer 通过 `hc events` 实时同步 working、blocked、idle（含 done）和 unknown
-（错误或无法分类）；Agent 名称规范化为小写且最多 32 字符。
+Lead 使用追加式 `timeline.tsv` 记录关卡、实现、审查、修复和复盘时间。
+Status 累加多轮成对阶段事件的耗时；runs 展示首末事件间的总时长。
+计时记录和文件存在均不代表人工关卡已获批准。
+时间来自操作系统 UTC 时钟，备注会清理控制字符并限制长度。
 
-重复启动复用存活标签，`--reset` 和 `stop` 仅关闭已验证的 Viewer 窗格并清理 Lead 元数据；
-空标签由 Herdr 自动移除，用户在同一标签内新增的分屏保持不变；
-`dsq status` 显示标签/窗格记录。`--no-panes` 或
-`DELTASQUAD_HERDR_PANES=0` 可关闭此增强。普通终端不会调用 Herdr UI，也不会
-自动打开 TUI；UI 错误仅告警，不影响 hc Worker 与 Lead 启动。
-退出 Viewer 会清理事件监听进程，保留底层 Worker。UI 所有权记录写入用户控制的
-`~/.config/deltasquad/herdr-panes/`，按规范化项目路径、会话及精确的 `HERDR_SOCKET_PATH` 确定索引。项目里的
-`.workflow/.herdr-panes` 不可信，始终忽略。关闭前核对 Socket 身份、工作区、标签、窗格
-关联及创建时捕获的不可变 `terminal_id`；查询或关闭失败会保留记录供重试，不修改 Herdr/厂商全局配置。`dsq -V`、`-v`、`--version` 均可查版本。
+## 配置与适配器
 
-`--session`（或 `DELTASQUAD_SESSION`）仅允许字母、数字、下划线和连字符。
-进程名在主机上共享；并行工作区请使用不同会话，切换任务或模型时用 `--reset`。
-同一目录内的工作流文档仍然共享，并行任务应使用独立目录。
+通过安装向导或预设选择 CLI 和模型：
 
-运行时优先级为：启动参数 → `DELTASQUAD_*` 角色环境变量 → 工具级
-`~/.config/deltasquad/active.env`。没有 active.env 时才读取仓库里的
-`deltasquad.env` + `deltasquad.local.env`。安装时默认配置叠加本机配置，
-显式 `--preset` 则取代本机覆盖，最后写入 active.env；修改配置后需重新安装。
-项目级 `.deltasquad.env` 独立管理规则包、测试命令和约定文件，不选择 CLI/模型。
+```bash
+./scripts/setup.sh --preset presets/claude-codex.env
+dsq models
+dsq start --lead-cli claude --lead-model '<model-id>'
+```
 
-Reviewer 隔离分为 Codex `hard`（只读沙箱）、Claude/Antigravity `soft`
-（CLI 工具策略）和 custom `prompt`（提示契约）。后两者不是系统沙箱。
-三门禁与角色约束由模型遵循；参见 [安全说明](./SECURITY.md)。
-Herdr 状态 Hook 需用户单独安装，详见安装指南。
+运行优先级：CLI 参数 → `DELTASQUAD_<ROLE>_{CLI,MODEL}` 环境变量 →
+`~/.config/deltasquad/active.env` → 仓库 `deltasquad.env`。
+仓库默认值与预设作为安装输入，机器配置仅保存在 active.env。
+适配器参数和 Auditor 隔离等级见[适配器文档](adapters/README.md)。
 
-> 👉 **第一次使用？** 建议跟着 **[5 分钟快速入门](./docs/quickstart.md)** 用内置的 Python 3 沙盒 Demo 走一遍完整闭环！
+仓库 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 提供编码规范。
+可选的 `dsq init --with-arch-rules` 生成 `.deltasquad.env`，声明
+测试、检查命令和规范路径，已有文件不会被覆盖。
+三种工作区类型见[项目集成](docs/project-integration.md)。
 
----
+## 可选界面与验证
 
-## 文档导航
+在 Herdr 中启动时会创建 Builder/Auditor 查看标签页，底层仍由 `hc`
+持有工作进程。`--no-panes` 关闭查看界面。Hook 由用户自行安装，
+`dsq doctor` 提示缺失项。归属验证保护用户自己创建的分屏。
 
-| 文档 | 内容说明 |
-| :--- | :--- |
-| [架构设计](./docs/architecture.md) | 铁三角职责边界、插件化适配器架构、3 门禁、只读审计与 2 轮熔断 |
-| [安装指南](./docs/installation.md) | **Codex / Antigravity / Claude Code / Herdr / `hc`** 完整手动安装 + 交互式向导说明 |
-| [5 分钟快速入门](./docs/quickstart.md) | 使用内置 Python 3 沙盒 Demo 走完一次端到端闭环 |
-| [项目集成指南](./docs/project-integration.md) | 零侵入默认接入、`.deltasquad.env` 与双层约束（通用规则 + 私有 `ARCHITECTURE_RULES.md`） |
-| [通用工程规则包](./rules/README.md) | 语言无关的后端（微服务/DDD）、前端与算法工程通用约束 |
-| [远端开发机与合盖后台运行](./docs/remote-sleep.md) | Linux 开发机复制部署、无头 OAuth 登录与 `herdr --remote` 合盖不断线 |
-| [排错与卸载](./docs/troubleshooting.md) | 各厂商模型 ID 查询、解救卡住的 Worker、干净卸载还原 |
-| [插件化适配器开发](./adapters/README.md) | 11 个函数的适配器契约与隔离级别 |
+```bash
+shellcheck bin/deltasquad* scripts/*.sh adapters/*.sh lib/*.sh tests/*.sh
+/bin/bash ./tests/smoke.sh
+python3 -m unittest discover -s examples/sandbox-demo -v
+```
 
----
-
-## 内置 Demo 与路线图
-
-* **可运行迷你沙盒（[`examples/sandbox-demo/`](./examples/sandbox-demo/)）**：30 行零依赖 Python 3 项目（标准库 `unittest`），3 分钟安全实跑。
-* **完整产物样例（[`examples/sample-run/`](./examples/sample-run/)）**：展示 Round 1 抓出边界越界 Bug + 漏测用例，自动打回修复并在 Round 2 通过的完整过程。
-* 路线图与贡献指南见 [ROADMAP.md](./ROADMAP.md) 与 [CONTRIBUTING.md](./CONTRIBUTING.md)，基于 [MIT License](./LICENSE) 开源。
+模块化 smoke 套件覆盖 T1–T15，使用真实核心逻辑与临时 HOME；
+只替换外部 hc、Herdr 和 Agent CLI。可继续阅读
+[沙盒演示](examples/sandbox-demo/README.md)、
+[任务样例](examples/sample-run/README.md)、
+[故障排查](docs/troubleshooting.md)与[远程运行](docs/remote-sleep.md)。

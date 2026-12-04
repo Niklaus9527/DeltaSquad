@@ -9,12 +9,12 @@ while [ -L "$_src" ]; do
   [[ "$_src" != /* ]] && _src="$_dir/$_src"
 done
 BIN_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
-ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+ROOT_DIR="$(cd -P "$BIN_DIR/.." && pwd)"
 # shellcheck source=/dev/null
 source "$ROOT_DIR/lib/common.sh"
 
 if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
-  echo 'Usage: deltasquad-attach <worker> <pane_id> <role> <cli> <agent_name>'
+  echo 'Usage: herdr-attach.sh <worker> <pane_id> <role> <cli> <agent_name>'
   exit 0
 fi
 if [ "$#" -ne 5 ] || [ -z "$1" ] || ! ds_herdr_valid_id "$2"; then
@@ -22,10 +22,12 @@ if [ "$#" -ne 5 ] || [ -z "$1" ] || ! ds_herdr_valid_id "$2"; then
   exit 1
 fi
 WORKER="$1" PANE="$2" ROLE="$3" CLI="$4" AGENT_NAME="$5"
-case "$ROLE" in coder|reviewer) ;; *) echo 'Viewer role must be coder or reviewer' >&2; exit 1 ;; esac
+case "$ROLE" in builder|auditor) ;; *) echo 'Viewer role must be builder or auditor' >&2; exit 1 ;; esac
 if ! [[ "$AGENT_NAME" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then echo 'Invalid agent name' >&2; exit 1; fi
 LISTENER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/deltasquad-events.XXXXXX")"
 EVENT_PID='' READER_PID='' ATTACH_PID=''
+# Called indirectly by trap.
+# shellcheck disable=SC2329
 cleanup() {
   trap - EXIT INT TERM HUP
   local child
@@ -59,6 +61,8 @@ EVENT_PID="$!"
   trap - EXIT INT TERM HUP
   set -m
   ACTIVE_CHILD=''
+  # Called indirectly by trap.
+  # shellcheck disable=SC2329
   reader_cleanup() {
     trap - EXIT INT TERM HUP
     if [ -n "$ACTIVE_CHILD" ]; then

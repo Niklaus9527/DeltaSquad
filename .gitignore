@@ -1,6 +1,3 @@
-# Machine-local private overrides (never commit)
-deltasquad.local.env
-
 # Transient workflow artifacts
 .workflow/
 
@@ -15,3 +12,6 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# Isolated smoke fixtures
+.test-tmp.*/

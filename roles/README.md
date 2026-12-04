@@ -1,17 +1,30 @@
-# Iron Triangle role contracts
+# Role contracts
 
-`lead.md` owns requirements, design, worker orchestration, and three explicit
-human gates. `coder.md` owns implementation and verification. `reviewer.md`
-owns independent read-only code, architecture, and test-quality audits.
+**α Lead · β Builder · γ Auditor → Δ DeltaSquad**
 
-Setup links this directory to `~/.config/deltasquad/roles/`. Each adapter injects
-a short instruction to read its contract at launch: Codex developer instructions,
-Claude appended system prompts, Antigravity interactive prompts. Lead activates
-at turn zero; no user trigger phrase or globally installed skill is needed.
-Active workers come from `.workflow/.workers`, including session suffixes.
+| Contract | Responsibility | Permission |
+| --- | --- | --- |
+| [lead.md](lead.md) | Requirements, design, orchestration, human gates | Workflow artifacts only; no source/test edits |
+| [builder.md](builder.md) | Approved implementation, verification, review fixes | Workspace write |
+| [auditor.md](auditor.md) | Independent code, architecture and test audit | Strictly read-only |
 
-Custom commands can include `{PROMPT}` in an argument; every process also gets
-`DELTASQUAD_ROLE_CONTRACT` containing the contract path. Without `{PROMPT}`, the
-custom CLI must explicitly consume that environment variable. These contracts
-are model instructions, not a deterministic gate supervisor or a security sandbox.
-See [adapter isolation tiers](../adapters/README.md) and [security](../SECURITY.md).
+Setup links these contracts into `~/.config/deltasquad/roles/`. Adapters inject
+instructions to read the appropriate file at launch. A custom command must
+consume `{PROMPT}` or `DELTASQUAD_ROLE_CONTRACT` explicitly.
+
+Repository `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` take precedence over optional
+`DELTASQUAD_CONVENTIONS` for coding and domain boundaries. Read those files;
+never install or modify repository guidance during setup/start.
+
+These role contracts govern permissions, three explicit human gates and the
+three-round review cap. They are instructions, not an enforced gate supervisor.
+After Round 3 with Blocker/Major findings, Lead delivers a **Design & Root-Cause
+Retrospective** and waits for a human decision. No fourth automatic round.
+
+Read `.workflow/.workers` as inert data; use injected workspace-scoped IDs as
+fallback. Never use bare host-global worker names. Keep the active run across
+review/fix rounds; only `dsq start --new` or `--resume` switches tasks.
+
+Task handoffs live in `.workflow/current/`. In non-git workspaces, preserve
+originals in `baseline/<relative-path>` before editing; never overwrite them.
+See [adapter isolation](../adapters/README.md) and [security](../SECURITY.md).
