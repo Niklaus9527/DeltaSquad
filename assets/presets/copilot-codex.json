@@ -1,0 +1,20 @@
+{
+  "name": "copilot-codex",
+  "title": "Interactive Lead",
+  "description": "Interactive Lead with specialist implementation and audit",
+  "order": 4,
+  "roles": {
+    "lead": {
+      "cli": "copilot",
+      "model": "claude-sonnet-4.5"
+    },
+    "builder": {
+      "cli": "codex",
+      "model": "gpt-6.1-sol"
+    },
+    "auditor": {
+      "cli": "codex",
+      "model": "gpt-6.1-terra"
+    }
+  }
+}

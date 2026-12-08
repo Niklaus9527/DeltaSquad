@@ -1,0 +1,21 @@
+{
+  "name": "agy-codex",
+  "title": "Recommended quick start",
+  "description": "Gemini Lead with specialist implementation and audit",
+  "default": true,
+  "order": 1,
+  "roles": {
+    "lead": {
+      "cli": "agy",
+      "model": "Gemini 4 Neon (High)"
+    },
+    "builder": {
+      "cli": "codex",
+      "model": "gpt-6.1-sol"
+    },
+    "auditor": {
+      "cli": "codex",
+      "model": "gpt-6.1-terra"
+    }
+  }
+}

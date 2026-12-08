@@ -1,0 +1,32 @@
+{
+  "name": "deltasquad",
+  "version": "0.2.0",
+  "description": "Role × Adapter × Session orchestration for coding agents",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "dsq": "dist/cli.js",
+    "deltasquad": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "assets"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsup",
+    "test": "node -e \"require('node:fs').rmSync('.test-dist',{recursive:true,force:true})\" && tsc -p tsconfig.test.json && node tests/run-compiled.mjs"
+  },
+  "dependencies": {
+    "commander": "^14.0.0",
+    "@clack/prompts": "^0.11.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "tsup": "^8.5.0",
+    "@types/node": "^20.19.0"
+  }
+}

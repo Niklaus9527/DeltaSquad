@@ -2,122 +2,141 @@
 
 **α Lead · β Builder · γ Auditor → Δ DeltaSquad**
 
-A Bash workflow engine for subscription agent CLIs. Lead handles requirements,
-design and orchestration; Builder implements; Auditor reviews independently.
-Three explicit human gates keep scope, design and delivery under your control.
+DeltaSquad is a Node.js CLI that combines independent roles, CLI adapters, and
+external task sessions. Lead coordinates the work and human decisions; Builder
+implements the approved design; Auditor reviews source, architecture, and tests.
+Any role can use any supported adapter and model.
 
-[简体中文](README.zh-CN.md) · [Quickstart](docs/quickstart.md) ·
-[Architecture](docs/architecture.md) · [Security](SECURITY.md)
+[简体中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [Repository conventions](AGENTS.md) · [MIT license](LICENSE)
 
-## How it works
+## Install and configure
 
-```text
-DeltaSquad → Herdr / hc → Agent CLIs
-             persistent    agy / codex / claude / custom
-             workers       session-only role instructions
-```
+Requires Node.js 20+ and `hc` on `PATH`. Install the agent CLIs you select;
+`herdr` and `herdr-app` are optional. DeltaSquad does not install provider hooks
+or change provider configuration.
 
-1. Lead writes requirements. You approve **Gate 1**.
-2. Lead writes the architecture and mandatory test matrix. You approve **Gate 2**.
-3. Builder implements and verifies. Auditor reviews code, architecture and tests.
-4. Lead presents the verified result. You approve **Gate 3**.
-
-Automatic review/fix loops stop after three rounds. Remaining Blocker/Major
-findings trigger a Lead **Design & Root-Cause Retrospective**, then a human
-decision. Role contracts are instructions, not an enforced gate supervisor.
-
-## Install
-
-Requires Bash 3.2+, Git, a SHA-256 utility, `hc` and your selected agent CLIs.
-Herdr is optional: workers also run in plain terminals. Python and ShellCheck
-are development/test tools; Python, Node and jq are not runtime dependencies.
-See [installation](docs/installation.md) for prerequisites and adapter setup.
-
-```bash
-git clone https://github.com/Niklaus9527/DeltaSquad.git
-cd DeltaSquad
-./scripts/setup.sh
-export PATH="$HOME/.local/bin:$PATH"
+```sh
+npm install -g deltasquad
+dsq setup
 dsq doctor
 ```
 
-`dsq` is the CLI; `deltasquad` is its full alias. Setup writes tool configuration
-only under `~/.config/deltasquad/` and command links in `~/.local/bin/`.
-Provider configuration and repository agent guidance stay untouched.
+`dsq` and `deltasquad` are equivalent entrypoints. Setup offers presets or
+per-role choices, discovers available models, pins recommendations, and allows
+manual model IDs or an empty value for the selected CLI's default.
 
-## Start a task
+For repeatable setup:
 
-```bash
-cd /path/to/workspace
-dsq start                    # continue current run; create one on first use
-dsq start --new              # fresh run with an automatic ID
-dsq start --new payments     # fresh named run and clean workers
-dsq start --resume last      # newest historical run
-dsq start --resume pay       # exact ID or unique prefix; omit for TTY picker
+```sh
+dsq setup --preset agy-codex --yes
 ```
 
-Run names accept letters, digits, `_` and `-`; `last` is reserved. If a name is
-also an existing directory, use `--new=payments`. Each canonical workspace path
-owns one squad. Use separate Git worktrees for parallel tasks.
+Built-in presets are `agy-codex` (default), `claude-codex`, `triple-vendor`, and
+`copilot-codex`. `--yes` without `--preset` selects the default preset. Diagnostics
+show missing dependencies and install hints; a missing optional dependency is
+informational. `doctor` takes no workspace argument.
 
-```bash
-dsq status                   # artifacts, verdict, timing and worker state
-dsq runs                     # archives, titles, verdicts and total duration
-dsq stop                     # stop workers and verified optional viewers
-dsq start                    # restart workers on the same active task
-dsq gc --keep 20 --dry-run    # preview archive retention
+## Run a task
+
+```sh
+dsq start feature-search
+dsq start feature-search --with builder=1,auditor=1
+dsq start --last
+dsq status feature-search
+dsq stop feature-search
 ```
 
-## Runs and timing
+Bare `dsq start` creates a timestamped session. A named session resumes its saved
+role choices and preserves its requirements, design, and review documents.
+`--last` selects the most recently updated session for the workspace. Use
+`--dir <path>` on `start`, `worker`, `status`, or `stop` to select another workspace.
 
-Tasks live in `.workflow/runs/<run_id>/`; `.workflow/current` is a relative
-symlink to the active task. Automatic IDs use `YYMMDD-HHMM-<rand4>`. Metadata
-records workspace mode, worker IDs and informational Git branch; resume never
-checks out a branch. Artifacts include requirements, design and review.
+Overrides follow **CLI flags → saved session → global configuration**. Start
+persists effective role choices. Changing a CLI requires an explicit model;
+`""` clears a previously saved model and selects that CLI's default:
 
-```bash
-dsq mark build start initial
-dsq mark build done pass
+```sh
+dsq start feature-search --builder-cli claude --builder-model ""
+dsq start feature-search --auditor-model gpt-6.1-terra
 ```
 
-Lead records gate/build/audit/fix/retro boundaries in append-only `timeline.tsv`.
-Status sums paired stage durations across rounds; runs shows total wall time
-between first and last recorded events. Timing does not imply gate approval.
+Each role accepts `--lead-cli`/`--lead-model`, `--builder-cli`/`--builder-model`,
+or `--auditor-cli`/`--auditor-model`. Custom command models are executable argv
+strings, for example `my-agent --prompt "{PROMPT}"`. Their tokenizer preserves
+quoted arguments and performs no shell expansion, substitutions, or pipelines.
+Use an executable wrapper when a command needs shell features.
 
-## Configuration and adapters
+## Inspect and manage workers
 
-Choose adapters/models with setup's wizard or a preset:
-
-```bash
-./scripts/setup.sh --preset presets/claude-codex.env
-dsq models
-dsq start --lead-cli claude --lead-model '<model-id>'
+```sh
+dsq worker start --session feature-search --role builder --slot 1
+dsq worker start --session feature-search --role auditor --slot 1
+dsq worker list --session feature-search
+dsq worker stop --session feature-search --role builder --slot 1
+dsq status --all
+dsq stop --all
 ```
 
-Runtime precedence: CLI flags → `DELTASQUAD_<ROLE>_{CLI,MODEL}` environment →
-`~/.config/deltasquad/active.env` → repository `deltasquad.env`.
-The repository defaults and presets are installation inputs; active.env holds
-machine choices. [Adapters](adapters/README.md) document argv and isolation tiers.
+Workers support `--session`, `--role`, `--slot`, `--cwd`, `--cli`, `--model`, and
+`--dir`. Start defaults to Builder slot 1; slots range from 1 to 99. A worker CLI
+switch also requires `--model`. Per-worker overrides affect that worker launch.
+A matching live worker is reused; CLI, model, or working-directory drift causes
+replacement. Six labels identify workspace, session, role, slot, CLI, and model.
 
-Repository `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` supply coding conventions.
-Optional `dsq init --with-arch-rules` scaffolds `.deltasquad.env` for test/lint
-commands and convention paths. It never overwrites existing files.
-See [project integration](docs/project-integration.md) for all workspace modes.
+Worker startup loads the role contract and waits for a task. Lead prepares each
+`handoffs/b<slot>.md` or `handoffs/a<slot>.md`, then dispatches with
+`hc send --wait <worker> "..."`. Auditor dispatch and handoff must specify matching
+round, slot, review lens, and exact `reports/r<N>-a<slot>.md` destination.
 
-## Optional viewer and verification
+Status prints the session directory, live workers, and recent events. Commands
+without a session select the latest session in the selected workspace. Stop
+filters by workspace and session; `--all` covers all sessions in that workspace.
+It does not stop the user's shared `hc` server.
 
-Inside Herdr, start mounts Builder/Auditor viewer tabs while retaining `hc`
-workers. `--no-panes` disables viewers. Hook registration is user-managed;
-`dsq doctor` explains missing integrations. Ownership checks protect user splits.
+## Configuration, state, and isolation
 
-```bash
-shellcheck bin/deltasquad* scripts/*.sh adapters/*.sh lib/*.sh tests/*.sh
-/bin/bash ./tests/smoke.sh
-python3 -m unittest discover -s examples/sandbox-demo -v
+| Data | macOS / Linux | Windows |
+| --- | --- | --- |
+| Configuration | `${XDG_CONFIG_HOME:-$HOME/.config}/deltasquad/config.json` | `%APPDATA%\deltasquad\config.json` |
+| Session state | `${XDG_STATE_HOME:-$HOME/.local/state}/deltasquad/<ws6>/<session>/` | `%LOCALAPPDATA%\deltasquad\<ws6>\<session>\` |
+
+`ws6` is a six-character hash of the canonical workspace path. Each external
+session contains `session.json`, `events.jsonl`, `01-requirements.md`,
+`02-design.md`, `03-review.md`, `handoffs/`, and `reports/`. There is no nested
+run directory, project configuration, or generated project `.workflow/`.
+Windows uses the corresponding user AppData directories when its variables are
+unset. Override a built-in contract with `<configDir>/roles/<role>.md`.
+
+| Adapter | Declared Auditor isolation |
+| --- | --- |
+| `agy` | Soft CLI policy (`--mode plan`) |
+| `codex` | OS sandbox, with the external report directory as writable scope |
+| `claude` | Tool policy scoped to the report directory |
+| `copilot` | Tool policy scoped to the report directory |
+| `custom` | Prompt instructions only |
+
+Tool, soft, and prompt policies are not OS sandboxes. OS sandbox behavior depends
+on the installed CLI and platform; the dedicated real sandbox test checks it.
+`doctor` displays declarations and any Lead-specific guidance. A shared model
+family between Builder and Auditor produces an informational independence notice.
+
+The shipped [Lead](assets/roles/lead.md), [Builder](assets/roles/builder.md), and
+[Auditor](assets/roles/auditor.md) contracts define the work boundaries. Standard
+and complex tasks require human Gate 1 (requirements), Gate 2 (design and test
+matrix), and Gate 3 (independent review). Trivial reversible work can use a lighter
+path. The second recurrence of a defect class halts for an invariant audit;
+after three automatic fix rounds, unresolved Blocker/Major findings require a
+Design & Root-Cause Retrospective. Contracts guide agents; they do not constitute
+an enforced permission supervisor. Commits, pushes, and deployment need explicit
+authorization.
+
+## Build from source
+
+```sh
+npm ci
+npm run build
+npm test
 ```
 
-The modular smoke suite covers T1–T15 using real core logic and temporary HOME;
-only external hc, Herdr and agent CLIs are stubbed. Try the
-[sandbox demo](examples/sandbox-demo/README.md), inspect a
-[sample run](examples/sample-run/README.md), or read
-[troubleshooting](docs/troubleshooting.md) and [remote execution](docs/remote-sleep.md).
+See [Architecture](ARCHITECTURE.md) for implementation details and
+[Repository conventions](AGENTS.md) for contribution rules.

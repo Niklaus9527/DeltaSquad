@@ -2,123 +2,126 @@
 
 **α Lead · β Builder · γ Auditor → Δ DeltaSquad**
 
-面向订阅制 Agent CLI 的 Bash 工作流引擎。Lead 负责需求、设计和调度，
-Builder 实现并验证，Auditor 独立审查。三个明确的人工关卡让你掌握
-范围、设计和最终交付的决定权。
+DeltaSquad 是基于 Node.js 的 CLI，将角色、CLI 适配器和外部任务会话分别管理。
+Lead 负责协调与人工决策，Builder 实现已批准的设计，Auditor 独立审查代码、
+架构和测试。任何角色都可以选择任一受支持的适配器及模型。
 
-[English](README.md) · [快速开始](docs/quickstart.md) ·
-[架构](docs/architecture.md) · [安全边界](SECURITY.md)
+[English](README.md) · [架构说明](ARCHITECTURE.md) · [仓库约定](AGENTS.md) · [MIT 许可证](LICENSE)
 
-## 工作流程
+## 安装与配置
 
-```text
-DeltaSquad → Herdr / hc → Agent CLIs
-             持久工作进程   agy / codex / claude / custom
-                            仅本次启动生效的角色指令
-```
+需要 Node.js 20+，并确保 `hc` 在 `PATH` 中。请另外安装所选的智能体 CLI。
+`herdr` 和 `herdr-app` 可选；DeltaSquad 不安装供应商钩子，也不修改供应商配置。
 
-1. Lead 编写需求，你批准 **Gate 1**。
-2. Lead 编写架构与必测矩阵，你批准 **Gate 2**。
-3. Builder 实现并执行验证，Auditor 审查代码、架构和测试质量。
-4. Lead 汇总交付证据，你批准 **Gate 3**。
-
-自动审查与修复最多三轮。第三轮仍有 Blocker/Major 时，Lead 必须给出
-**Design & Root-Cause Retrospective**，检查需求与设计，再等待人工决定。
-角色契约是模型指令，并非强制执行关卡的独立监督器。
-
-## 安装
-
-需要 Bash 3.2+、Git、SHA-256 工具、`hc` 和所选 Agent CLI。
-Herdr 是可选界面，普通终端也能运行工作进程。Python 与 ShellCheck
-用于开发测试；运行时不依赖 Python、Node 或 jq。
-完整前置条件与配置方法见[安装文档](docs/installation.md)。
-
-```bash
-git clone https://github.com/Niklaus9527/DeltaSquad.git
-cd DeltaSquad
-./scripts/setup.sh
-export PATH="$HOME/.local/bin:$PATH"
+```sh
+npm install -g deltasquad
+dsq setup
 dsq doctor
 ```
 
-安装写入 `~/.config/deltasquad/` 和 `~/.local/bin/` 下的命令链接。
-供应商配置目录及仓库原有的 Agent 指导文件保持原样。
-命令帮助统一使用 `dsq`，可通过 `dsq help` 查看所有入口。
+`dsq` 与 `deltasquad` 是等价入口。交互式配置支持预设和逐角色选择，会发现可用
+模型、优先显示推荐模型，也允许手动输入模型 ID 或使用 CLI 默认值。
+非交互式配置：
 
-## 开始任务
-
-```bash
-cd /path/to/workspace
-dsq start                    # 延续当前任务；首次自动创建
-dsq start --new              # 自动命名的新任务
-dsq start --new payments     # 命名新任务，重新启动工作进程
-dsq start --resume last      # 最近一个非当前的历史任务
-dsq start --resume pay       # 精确 ID 或唯一前缀；省略则显示交互选择器
+```sh
+dsq setup --preset agy-codex --yes
 ```
 
-名称只允许字母、数字、`_` 和 `-`，`last` 为保留字。名称与现有目录
-同名时使用 `--new=payments`。每个规范工作区路径对应一个小队；
-并行任务应使用不同的 Git worktree。
+内置预设为 `agy-codex`（默认）、`claude-codex`、`triple-vendor`、
+`copilot-codex`。只传 `--yes` 时使用默认预设。诊断会显示缺失依赖及安装提示；
+可选依赖缺失只作提示。`doctor` 不接受工作区参数。
 
-```bash
-dsq status                   # 产物、审查结论、耗时与进程状态
-dsq runs                     # 任务归档、标题、结论与总耗时
-dsq stop                     # 停止进程和已验证归属的可选查看面板
-dsq start                    # 在同一个任务上重新启动进程
-dsq gc --keep 20 --dry-run    # 预览归档清理
+## 启动任务
+
+```sh
+dsq start feature-search
+dsq start feature-search --with builder=1,auditor=1
+dsq start --last
+dsq status feature-search
+dsq stop feature-search
 ```
 
-## 任务与计时
+不指定名称的 `dsq start` 会生成时间戳会话。再次指定已有名称会恢复保存的角色
+配置，并保留已有需求、设计和审查文档。`--last` 恢复当前工作区最近更新的会话。
+`start`、`worker`、`status`、`stop` 都可用 `--dir <path>` 指定其他工作区。
 
-归档位于 `.workflow/runs/<run_id>/`，`.workflow/current` 是指向当前任务
-的相对符号链接。自动 ID 格式为 `YYMMDD-HHMM-<rand4>`。元数据包含
-工作区类型、工作进程 ID 和仅供参考的 Git 分支；恢复任务不切换分支。
-任务产物包括需求、设计和审查报告。
+优先级为 **命令行参数 → 已保存会话 → 全局配置**。Start 会保存生效的角色配置。
+切换 CLI 时必须显式指定模型；`""` 清除原模型，改用新 CLI 的默认值：
 
-```bash
-dsq mark build start initial
-dsq mark build done pass
+```sh
+dsq start feature-search --builder-cli claude --builder-model ""
+dsq start feature-search --auditor-model gpt-6.1-terra
 ```
 
-Lead 使用追加式 `timeline.tsv` 记录关卡、实现、审查、修复和复盘时间。
-Status 累加多轮成对阶段事件的耗时；runs 展示首末事件间的总时长。
-计时记录和文件存在均不代表人工关卡已获批准。
-时间来自操作系统 UTC 时钟，备注会清理控制字符并限制长度。
+三个角色分别支持 `--lead-cli`/`--lead-model`、`--builder-cli`/`--builder-model`、
+`--auditor-cli`/`--auditor-model`。自定义命令使用完整的参数字符串，例如
+`my-agent --prompt "{PROMPT}"`。分词器保留引号中的参数，不执行变量展开、
+命令替换或管道。需要 shell 功能时，请提供独立的可执行包装程序。
 
-## 配置与适配器
+## 查看和管理 Worker
 
-通过安装向导或预设选择 CLI 和模型：
-
-```bash
-./scripts/setup.sh --preset presets/claude-codex.env
-dsq models
-dsq start --lead-cli claude --lead-model '<model-id>'
+```sh
+dsq worker start --session feature-search --role builder --slot 1
+dsq worker start --session feature-search --role auditor --slot 1
+dsq worker list --session feature-search
+dsq worker stop --session feature-search --role builder --slot 1
+dsq status --all
+dsq stop --all
 ```
 
-运行优先级：CLI 参数 → `DELTASQUAD_<ROLE>_{CLI,MODEL}` 环境变量 →
-`~/.config/deltasquad/active.env` → 仓库 `deltasquad.env`。
-仓库默认值与预设作为安装输入，机器配置仅保存在 active.env。
-适配器参数和 Auditor 隔离等级见[适配器文档](adapters/README.md)。
+Worker 支持 `--session`、`--role`、`--slot`、`--cwd`、`--cli`、`--model`、`--dir`。
+启动时默认为 Builder 的第 1 槽，槽位范围为 1–99。切换 Worker CLI 同样必须指定
+`--model`；这些覆盖只影响本次 Worker 启动。匹配的存活 Worker 会被复用；CLI、
+模型或工作目录变化会触发替换。六个标签标识工作区、会话、角色、槽位、CLI 和模型。
 
-仓库 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 提供编码规范。
-可选的 `dsq init --with-arch-rules` 生成 `.deltasquad.env`，声明
-测试、检查命令和规范路径，已有文件不会被覆盖。
-三种工作区类型见[项目集成](docs/project-integration.md)。
+Worker 启动只加载角色契约，随后等待任务。Lead 先写好各槽位的
+`handoffs/b<slot>.md` 或 `handoffs/a<slot>.md`，再用
+`hc send --wait <worker> "..."` 派发任务。Auditor 的派发消息和交接文件必须
+写明一致的轮次、槽位、审查视角和确切的 `reports/r<N>-a<slot>.md` 报告路径。
 
-## 可选界面与验证
+Status 显示会话目录、存活 Worker 和最近事件。未指定会话时，命令选择目标工作区
+最近的会话。Stop 仅停止相应工作区和会话的 Worker；`--all` 覆盖该工作区的全部
+会话，不会停止用户共享的 `hc` 服务。
 
-在 Herdr 中启动时会创建 Builder/Auditor 查看标签页，底层仍由 `hc`
-持有工作进程。`--no-panes` 关闭查看界面。Hook 由用户自行安装，
-`dsq doctor` 提示缺失项。归属验证保护用户自己创建的分屏。
+## 配置、状态与隔离
 
-```bash
-shellcheck bin/deltasquad* scripts/*.sh adapters/*.sh lib/*.sh tests/*.sh
-/bin/bash ./tests/smoke.sh
-python3 -m unittest discover -s examples/sandbox-demo -v
+| 数据 | macOS / Linux | Windows |
+| --- | --- | --- |
+| 配置 | `${XDG_CONFIG_HOME:-$HOME/.config}/deltasquad/config.json` | `%APPDATA%\deltasquad\config.json` |
+| 会话状态 | `${XDG_STATE_HOME:-$HOME/.local/state}/deltasquad/<ws6>/<session>/` | `%LOCALAPPDATA%\deltasquad\<ws6>\<session>\` |
+
+`ws6` 是规范化工作区路径的六位哈希。每个外部会话包含 `session.json`、
+`events.jsonl`、`01-requirements.md`、`02-design.md`、`03-review.md`、`handoffs/`、
+`reports/`。不生成嵌套 run 目录、项目配置或项目 `.workflow/` 目录。
+Windows 环境变量未设置时使用对应的用户 AppData 目录。
+可在 `<configDir>/roles/<role>.md` 中覆盖内置角色契约。
+
+| 适配器 | Auditor 声明的隔离方式 |
+| --- | --- |
+| `agy` | CLI 软策略（`--mode plan`） |
+| `codex` | OS 沙箱，以外部报告目录为可写范围 |
+| `claude` | 限定到报告目录的工具策略 |
+| `copilot` | 限定到报告目录的工具策略 |
+| `custom` | 仅提示词约束 |
+
+工具策略、软策略和提示词约束不等于 OS 沙箱。OS 沙箱行为取决于安装的 CLI 和
+平台，专用真实沙箱测试会验证它。`doctor` 显示隔离声明和 Lead 特定提示。
+Builder 与 Auditor 使用同一模型家族时，会显示关于独立性的提示，不作为错误。
+
+内置 [Lead](assets/roles/lead.md)、[Builder](assets/roles/builder.md)、
+[Auditor](assets/roles/auditor.md) 契约定义工作边界。标准和复杂任务需要人工
+Gate 1（需求）、Gate 2（设计与测试矩阵）、Gate 3（独立审查）；微小、可逆任务
+可使用轻量流程。同类缺陷第二次出现时，暂停并审查整个缺陷类别及设计不变量。
+最多自动修复三轮，若仍有 Blocker/Major，必须进行 Design & Root-Cause Retrospective。
+契约是对智能体的工作指令，并不是强制执行的权限监管程序。提交、推送和部署都
+需要明确授权。
+
+## 从源码构建
+
+```sh
+npm ci
+npm run build
+npm test
 ```
 
-模块化 smoke 套件覆盖 T1–T15，使用真实核心逻辑与临时 HOME；
-只替换外部 hc、Herdr 和 Agent CLI。可继续阅读
-[沙盒演示](examples/sandbox-demo/README.md)、
-[任务样例](examples/sample-run/README.md)、
-[故障排查](docs/troubleshooting.md)与[远程运行](docs/remote-sleep.md)。
+实现细节见[架构说明](ARCHITECTURE.md)，贡献规则见[仓库约定](AGENTS.md)。

@@ -1,17 +1,7 @@
-# Transient workflow artifacts
+node_modules/
+dist/
+.test-dist/
 .workflow/
-
-# Python cache
-__pycache__/
-*.py[cod]
-
-# OS / editor noise
 .DS_Store
 Thumbs.db
-*.swp
-*.swo
-.vscode/
-.idea/
-
-# Isolated smoke fixtures
-.test-tmp.*/
+*.log

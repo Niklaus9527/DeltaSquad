@@ -1,0 +1,52 @@
+import { binaryCheck } from '../hc.js';
+import { baseDeltaSquadEnv, type Adapter } from '../config.js';
+export function tokenizeCommand(raw: string): string[] {
+  const args: string[] = [];
+  let token = '';
+  let quote = '';
+  let started = false;
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (char === '\\' && quote !== "'") {
+      if (++i >= raw.length) throw new Error('Trailing backslash in custom command');
+      token += raw[i];
+      started = true;
+    } else if (quote) {
+      if (char === quote) quote = ''; else token += char;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      started = true;
+    } else if (/\s/.test(char)) {
+      if (started) {
+        args.push(token);
+        token = '';
+        started = false;
+      }
+    } else {
+      token += char;
+      started = true;
+    }
+  }
+  if (quote) throw new Error('Unmatched quote in custom command');
+  if (started) args.push(token);
+  return args;
+}
+export const custom: Adapter = {
+  id: 'custom', displayName: 'Custom command',
+  familyHint: 'custom', isolation: 'prompt-only',
+  installHint: 'Install the executable used by your custom command and add it to PATH.',
+  async checkBinary(model = '') {
+    try {
+      const [bin] = tokenizeCommand(model);
+      return bin ? binaryCheck(bin) : { ok: false };
+    } catch {
+      return { ok: false };
+    }
+  },
+  async listModels() { return []; },
+  build(req) {
+    const argv = tokenizeCommand(req.model).map(token => token.replaceAll('{PROMPT}', req.prompt));
+    if (!argv[0]) throw new Error('Custom command requires an executable');
+    return { argv, cwd: req.cwd, env: baseDeltaSquadEnv(req) };
+  },
+};

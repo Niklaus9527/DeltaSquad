@@ -5,32 +5,37 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  shellcheck-and-smoke:
+  verify:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['20', '24']
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Install ShellCheck if missing
+      - name: Checkout triggering commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Verify checkout identity
         shell: bash
-        run: |
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            if [ "${{ runner.os }}" = macOS ]; then
-              brew install shellcheck
-            else
-              sudo apt-get update
-              sudo apt-get install -y shellcheck
-            fi
-          fi
-      - name: Strict ShellCheck
-        run: shellcheck bin/deltasquad* scripts/*.sh adapters/*.sh lib/*.sh tests/*.sh
-      - name: Full smoke suite (T1–T15, system Bash)
-        run: /bin/bash ./tests/smoke.sh
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Set up Node.js
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build ESM bundle
+        run: npm run build
+      - name: Test compiled suites
+        run: npm test
