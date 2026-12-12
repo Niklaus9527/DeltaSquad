@@ -44,7 +44,7 @@ test('M12 npm package contract and clean replacement', () => {
     const run = path.resolve(process.env.DELTASQUAD_RUN_DIR), relative = path.relative(root, run);
     if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) assert.ok(existsSync(run), 'Active run preserved');
   }
-  for (const dir of ['bin', 'lib', 'scripts', 'adapters', 'presets', 'roles', 'templates', 'docs', 'examples']) assert.ok(!existsSync(dir), dir);
+  for (const dir of ['bin', 'lib', 'scripts', 'adapters', 'presets', 'roles', 'templates', 'examples']) assert.ok(!existsSync(dir), dir);
   assert.match(readFileSync('.gitignore', 'utf8'), /^\.workflow\/$/m);
   assert.match(readFileSync('dist/cli.js', 'utf8'), /^#!\/usr\/bin\/env node\n/);
 });
@@ -141,9 +141,10 @@ test('M12 fresh ESM graphs support registry-first and each adapter-first import'
     assert.equal(result.status, 0, `${first} first: ${result.stderr || result.stdout}`);
   }
 });
-test('M12 shipped Markdown links resolve and source has no private paths or credentials', () => {
-  const shipped = [...files('src'), ...files('assets'), ...['README.md', 'README.zh-CN.md', 'ARCHITECTURE.md', 'AGENTS.md']];
-  for (const file of shipped) {
+test('M12 documentation links resolve and source and guides have no private paths or credentials', () => {
+  const guides = ['README.md', 'README.zh-CN.md', 'ARCHITECTURE.md', 'CONTRIBUTING.md', 'AGENTS.md',
+    ...files('docs').filter(file => file.endsWith('.md'))];
+  for (const file of [...files('src'), ...files('assets'), ...guides]) {
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /\/Users\/|\/home\/[a-z][\w-]+\/|(?:sk|ghp|github_pat)-[a-z0-9]{20,}/i, file);
     if (!file.endsWith('.md')) continue;

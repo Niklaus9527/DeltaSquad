@@ -1,0 +1,123 @@
+# Agent CLI adapters
+
+An adapter turns a role's instructions, model choice and session paths into
+arguments for an interactive CLI. The [session coordinator](../ARCHITECTURE.md)
+owns startup, dispatch and recovery. For an existing adapter, use
+[role configuration](configuration.md) to select it.
+
+**Choose the model independently of the CLI.** For example, a single CLI can
+offer models from several providers. Conversely, two different CLIs can run
+the same model. The adapter's `familyHint` describes the integration and
+cannot verify which provider served a request.
+
+## Built-in choices
+
+The Node versions below apply to DeltaSquad's managed npm installs. For
+manual tools, install the executable and make it available on PATH.
+
+| Adapter ID | Installation | Model suggestions | Sign-in probe |
+| --- | --- | --- | --- |
+| [agy](../src/adapters/agy.ts) | Manual | Recommendations plus `agy models` | Unknown |
+| [codex](../src/adapters/codex.ts) | `@openai/codex`, Node 20+ | Role recommendations plus the local model cache | `codex login status` |
+| [claude](../src/adapters/claude.ts) | `@anthropic-ai/claude-code`, Node 22+ | Built-in list | `claude auth status --json` |
+| [copilot](../src/adapters/copilot.ts) | `@github/copilot`, Node 22+ | Built-in list | Unknown |
+| [custom](../src/adapters/custom.ts) | Manual | Enter a command | Unknown |
+
+### What protects the review workspace?
+
+The [Auditor contract](../assets/roles/auditor.md) directs the agent to read
+the project and write only its assigned report. Each adapter requests
+different controls from the host CLI.
+
+| Adapter | Declared isolation | Auditor launch behavior |
+| --- | --- | --- |
+| `agy` | `soft-policy` | Requests plan mode. Verify the agent can save its report. |
+| `codex` | `os-sandbox` | Passes `-C` with the report directory, requests workspace writes and disables sandbox network access. |
+| `claude` | `tool-policy` | Adds report-directory Write/Edit permissions and disallows NotebookEdit. |
+| `copilot` | `tool-policy` | Adds the report directory and a write rule. A valid parent address also gets a scoped `hc send` rule. |
+| `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
+
+These settings describe launch requests. Actual access depends on the
+installed CLI, its policies and the operating system. A tool allow rule
+alone cannot establish that other paths are unwritable. Test the intended
+boundary in a disposable workspace before relying on it.
+
+In v0.3.0 the Codex adapter returns the report directory as its preferred
+working directory and also passes `-C`. The [launcher](../src/session.ts)
+passes its own selected working directory to `hc`. The process launch
+directory and Codex's requested working directory can therefore differ.
+
+## Register a CLI without changing the source
+
+If your interactive tool accepts `my-agent --model NAME --prompt TEXT`,
+save the following as `<configDir>/adapters/my-agent.json`. See
+[configuration paths](configuration.md#locate-settings-and-state).
+Replace the executable and options with those your tool supports.
+
+```json
+{
+  "version": 1,
+  "id": "my-agent",
+  "displayName": "My Agent",
+  "familyHint": "multi",
+  "isolation": "prompt-only",
+  "binary": "my-agent",
+  "install": {
+    "kind": "manual",
+    "hint": "Install my-agent and add it to PATH.",
+    "login": "Sign in through my-agent."
+  },
+  "models": ["example-model"],
+  "argv": {
+    "base": ["my-agent"],
+    "modelFlag": "--model",
+    "lead": ["--prompt", "{PROMPT}"],
+    "builder": ["--prompt", "{PROMPT}"],
+    "auditor": ["--prompt", "{PROMPT}"]
+  }
+}
+```
+
+Run `dsq setup`, select **Custom per-role**, then choose **My Agent**.
+Run `dsq doctor` to inspect the configuration and any loading errors.
+Before using real project data, try a [small assignment](workflow.md).
+Workers must stay interactive, wait for dispatch and return a matching
+`DSQ_RESULT`. Test report writing separately for the Auditor.
+
+### Manifest rules
+
+- Use a unique ID starting with a lowercase letter, followed by lowercase
+  letters, digits or hyphens. Built-in IDs are reserved. The registry loads
+  JSON files in filename order and reports duplicates and malformed entries.
+- `binary` is an executable name without a path. It must match the first
+  item in `argv.base`. When both `modelFlag` and a model are set, the adapter
+  appends that pair before the role's arguments. A read-only request
+  selects `argv.readonly` instead of the role's arguments.
+- Each array item is one literal argument. Placeholders are `{PROMPT}`,
+  `{MODEL}`, `{CWD}`, `{WORKSPACE_DIR}`, `{SESSION_DIR}` and `{REPORT_DIR}`.
+  DeltaSquad substitutes values within each argument and uses `shell: false`.
+- `install.kind` accepts `manual` or `npm`. The latter requires a valid
+  `install.package`. Optional `install.minimumNode` is an integer of at
+  least 20 and `install.docs` must be an HTTPS URL.
+
+**Review manifests before enabling them.** The registry loads data only,
+but setup can install the named npm package and both setup and doctor can
+execute the selected binary with optional `auth.args`. Use a read-only
+status command. DeltaSquad cannot verify its side effects. A successful
+probe yields `verified`. Exit code 1 with output matching
+`auth.requiredPattern` yields `required`. All other outcomes, including
+an omitted probe, yield `unknown`.
+
+## Develop a built-in adapter
+
+Use the [Adapter interface](../src/config.ts) when a CLI requires custom
+model discovery, authentication handling or argument translation.
+Implement it under `src/adapters/` and add it to the
+[registry](../src/adapters/index.ts). Keep vendor logic there and reusable
+role combinations in [presets](../assets/presets/). The `build` method
+returns arguments, a working directory and environment data. Leave process
+launch and orchestration to the coordinator.
+
+Cover each role, literal argument handling, authentication outcomes and
+isolation limits in [adapter tests](../tests/adapters.test.ts). See
+[Troubleshooting](troubleshooting.md) for runtime failures.
