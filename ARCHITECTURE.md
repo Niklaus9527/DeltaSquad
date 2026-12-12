@@ -1,438 +1,237 @@
-# DeltaSquad v0.3 architecture
+# DeltaSquad architecture
 
-**α Lead · β Builder · γ Auditor → Δ DeltaSquad**
+[User guide](README.md) · [Task walkthrough](docs/workflow.md) · [Contributing](CONTRIBUTING.md)
 
-[User guide](README.md) · [简体中文](README.zh-CN.md) · [Contributor conventions](AGENTS.md)
+This describes **v0.3.0**. The central design question is how to keep a
+task going when a terminal closes, a worker takes time to reply or a user
+switches coding tools. DeltaSquad separates the task record, the running
+agent and the window that displays it.
 
-## Positioning and boundaries
-
-DeltaSquad is a TypeScript 5 / Node.js 20+ ESM CLI for macOS, Linux, and Windows.
-It combines role contracts with agent CLI adapters and task sessions. `dsq` and
-`deltasquad` share one bundled entrypoint; `commander` handles routing and
-`@clack/prompts` handles setup and session selection. Herdr Core (`hc`) owns persistent Lead and Worker
-terminals. Plain terminals, Herdr TUI and Herdr GUI attach to those execution
-instances. Each interface records its own view bindings.
-
-The architectural redlines are:
-
-- Roles, adapters, and models remain independent. Concrete vendor identifiers
-  appear only under `src/adapters/` within production source.
-- Adapters translate context into argv, cwd, and environment; they do not call
-  orchestration entrypoints or launch agents themselves.
-- Processes use `execFile` / `spawn` with `shell: false`. Windows lookup prefers
-  PATHEXT executables; supported batch shims resolve to Node/script or executable
-  targets, while unsupported wrappers fail safely.
-- Configuration and session state live outside the target project. Setup/start
-  create no project workflow directory, symlinks, or repository guidance files.
-- Provider configuration is never modified. The sole model-cache lookup is a
-  read-only read of `~/.codex/models_cache.json`; no parallel provider settings
-  files or per-launch blocking sandbox probes are generated.
-- Human gate decisions are recorded with the approved document digests and
-  evidence. Dispatch rejects stale or missing records. Role contracts govern
-  agent write boundaries. Commits, pushes, and deployment require explicit
-  authorization.
-
-## Three orthogonal primitives
-
-| Primitive | Contract |
-| --- | --- |
-| **Role** | Identity, mode, write scope, and Markdown instructions, independent of CLI/model selection. Lead uses `lead` mode and `session_dir`; Builder uses `worker` mode and `workspace`; Auditor uses `worker` mode and `report_dir`. Adapters also support `readonly`. |
-| **Adapter** | Binary/model validation, read-only auth probing, model discovery, install metadata, isolation declaration, optional Lead guidance, and a pure `build(request)` translation into `{ argv, cwd, env }`. |
-| **Session** | One task bound to a canonical workspace and session ID, with effective role choices, external artifacts, events, and reconciliation against live `hc` state. |
-
-Built-in contracts are [Lead](assets/roles/lead.md), [Builder](assets/roles/builder.md),
-and [Auditor](assets/roles/auditor.md). Same-named files in `<configDir>/roles/`
-override them. Standard/complex tasks use human Gate 1 for requirements, Gate 2
-for design, and Gate 3 for review. A repeated defect class triggers an invariant
-audit; after three unresolved automatic fix rounds, Lead requests a design and
-root-cause retrospective rather than starting a fourth round.
+## System boundary
 
 ```mermaid
-flowchart TD
-    User["User"] --> CLI["dsq setup / doctor / sessions / start / resume / approve / dispatch / attach / status / stop"]
-    Presets["assets/presets + global config"] --> CLI
-    CLI --> Session["Session orchestration"]
-    Roles["Role contracts"] --> Session
-    Session --> Registry["Adapter registry"]
-    Registry --> Command["argv + cwd + environment"]
-    Command --> HC["hc run: persistent terminals"]
-    HC --> Lead["Unique Lead CLI"]
-    HC --> Workers["Builder / Auditor CLIs"]
-    HC --> Views["Plain attach, TUI panes, GUI named tabs"]
-    HC -. "live labels + cwd + state" .-> Session
-    Session --> State["External session artifacts + events"]
+flowchart LR
+    User["User"] -->|start, resume, attach| CLI["dsq"]
+    CLI -->|read and persist| State["Local session files"]
+    CLI -->|launch, inspect, send| Core["Herdr Core"]
+    Core --> Lead["α Lead"]
+    Core --> Builder["β Builder"]
+    Core --> Auditor["γ Auditor"]
+    Lead -->|record decisions and dispatch| CLI
+    Builder -->|implement| Tree["Project working tree"]
+    Auditor -->|inspect| Tree
+    Auditor -->|write report| State
+    Views["Terminal, TUI or GUI"] -->|attach| Core
 ```
 
-## Collaboration: launch, then dispatch
+- **DeltaSquad** selects roles, validates dispatches and records what it
+  knows about each assignment. Its two entrypoints, `dsq` and `deltasquad`,
+  run the same Node.js program.
+- **Herdr Core** owns persistent terminals. An attached view can disappear
+  without ending the agent process. A plain terminal is sufficient.
+- **Agent CLIs** own their model connections, authentication and tool
+  execution. A local coordinator can still involve remote model calls.
+- **People** decide scope, design and acceptance. The Lead coordinates
+  those decisions and records evidence of them.
 
-`dsq worker start` reconciles a persistent interactive worker loaded with its
-contract. It waits for a task; `dsq start --with builder=1,auditor=1` follows the
-same protocol. Lead then writes `handoffs/b<slot>.md` or `handoffs/a<slot>.md`
-and invokes `dsq dispatch --session <session> --role <role> --slot <n>`.
-Dispatch validates the handoff and human approvals. It rechecks the approved
-revisions after worker startup, records the intent to send, then passes literal
-arguments to `hc send --wait`.
-Unspecified `cwd`/CLI/model retain the verified prewarmed worker configuration,
-including an independent worktree. Explicit `--cwd`, `--cli`, or `--model`
-overrides use normal reconciliation. `--timeout <seconds>` controls waiting;
-the default is 600 seconds or `DELTASQUAD_DISPATCH_TIMEOUT_MS`. `--no-wait`
-sends without waiting and `--status <uuid>` recovers a result without requiring
-`--role` or sending the task again.
+## Design decisions
 
-The CLI serializes `dsq approve` operations per session. Each records human
-evidence, the approver (`--approver`), and document SHA-256 digests in
-`approval.json`. Gate 1 records requirements and clears any Gate 2 or lightweight
-approval. Gate 2 accepts the design only while the requirements still match
-Gate 1. The `--lightweight` alternative replaces numbered approvals and binds
-both documents to one new assignment. Another UUID needs fresh approval on that
-path. Querying an existing assignment never dispatches it again. Gate 3 stays
-with the user.
+| Choice | Why | Consequence |
+| --- | --- | --- |
+| Three role contracts | Planning, implementation and independent review need different instructions and access. | One Lead can assign multiple Builder or Auditor slots as needed. |
+| Separate role, adapter and model | A single CLI can offer models from several providers. | Presets are combinations of choices. A CLI label or model fingerprint cannot prove review independence. |
+| Local files outside the project | A task can survive terminal restarts without adding configuration or workflow files to the checkout. | Moving the workspace changes its identity. Concurrent state changes need locks. |
+| Persistent workers and explicit dispatch | Reusing a process saves startup work, but a previous handoff can still be present. | Startup loads a contract. Only a separate dispatch authorizes a task turn. |
+| Record intent before sending | A caller may exit between an external send and its acknowledgement. | Recovery checks the original assignment. An uncertain outcome can require human inspection. |
 
-Builder handoffs identify the slot, disjoint file scope, and verification
-commands. Before reserving the slot and again before recording send intent,
-the CLI checks each existing path component for symlinks. This also protects
-files that have yet to be created. Auditor handoffs and messages must agree on `round`, `slot`, `lens`,
-and `report` (`reports/r<N>-a<slot>.md`). Dispatch freezes the handoff under its
-UUID and the approved documents under their SHA-256 digests. Workers read those
-snapshots using paths relative to `DELTASQUAD_SESSION_DIR`, regardless of their
-working directory. The CLI rejects serialized messages of 900 UTF-8 bytes or
-more before sending to the terminal. Detailed instructions stay in the handoff.
+## One task, several identities
+
+A **session** belongs to a canonical workspace path and a session name.
+The first six hex digits of the path's SHA-256 digest select a storage
+bucket. Session loading also checks the workspace and metadata to detect
+collisions. See [paths and overrides](docs/configuration.md#locate-settings-and-state).
+
+A **slot** identifies a role within that session, such as `builder/1`.
+A **provider instance** is the process serving the slot. An **assignment**
+identifies one task sent to that instance by UUID. A second assignment
+can reuse the process. Replacing the process does not authorize replaying
+the first assignment.
+
+| Session artifact | Owner and purpose |
+| --- | --- |
+| `session.json` | Workspace, session ID, timestamps and saved role choices |
+| `01-requirements.md`, `02-design.md`, `03-review.md` | Lead's requirements, design and test matrix, and consolidated review |
+| `approval.json` | Latest decision evidence and applicable document digests |
+| `handoffs/b1.md`, `handoffs/a1.md` | Lead's editable instructions for slot 1 of each worker role |
+| `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
+| `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
+| `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
+| `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
+| `reports/r1-a1.md` | Original report for review round 1, Auditor slot 1 |
+| `events.jsonl` | Append-only event stream used for diagnostics, including `provider_start`, `approval`, `dispatch_result` and `provider_stop` |
+
+Some artifacts appear only after the corresponding operation. The event
+stream is a record of observations. Recovery also needs the runtime state,
+saved results and live Core identity.
+
+## From approval to delivery
 
 ```mermaid
 sequenceDiagram
     actor User
-    participant CLI as dsq CLI
-    participant Lead as Lead
-    participant State as External session
-    participant HC as hc Core
-    participant Builder
-    participant Auditor
-    User->>CLI: dsq start task
-    CLI->>State: Initialize or resume metadata and artifacts
-    CLI->>HC: Create or reuse the unique managed Lead
-    HC->>Lead: Load contract and session context
-    Lead->>User: Request approval of the requirements
-    User-->>Lead: Approve requirements
-    Lead->>CLI: dsq approve --gate 1 with evidence
-    CLI->>State: Save requirements digest and clear prior approvals
-    Lead->>User: Request approval of the design and tests
-    User-->>Lead: Approve design and tests
-    Lead->>CLI: dsq approve --gate 2 with evidence
-    CLI->>State: Check requirements digest and save design digest
-    Lead->>State: Write approved handoffs/b1.md with assignment UUID
-    Lead->>CLI: dsq dispatch --role builder --slot 1
-    CLI->>HC: Reconcile or run with verified identity
-    HC->>Builder: Load contract and await dispatch
-    CLI->>State: Save snapshots and record send intent
-    CLI->>HC: Send Builder the snapshot paths and assignment identity
-    HC->>Builder: Deliver approved implementation task
-    Builder-->>HC: DSQ_RESULT with verification summary
-    HC-->>CLI: Terminal output
-    CLI->>State: Save validated Builder result
-    CLI-->>Lead: Task result
-    Lead->>State: Write handoffs/a1.md with round, slot, lens and report
-    Lead->>CLI: dsq dispatch --role auditor --slot 1
-    CLI->>HC: Reconcile or run Auditor
-    HC->>Auditor: Load contract and await dispatch
-    CLI->>State: Save snapshots and record send intent
-    CLI->>HC: Send Auditor the review assignment and snapshot paths
-    HC->>Auditor: Deliver assignment and report path
-    Auditor->>State: Write reports/r1-a1.md
-    Auditor-->>HC: DSQ_RESULT with review summary
-    HC-->>CLI: Terminal output
-    CLI->>State: Check assigned report and save validated Auditor result
-    CLI-->>Lead: Task result
-    Lead->>State: Consolidate 03-review.md
-    Lead->>User: Gate 3 delivery decision
+    participant Lead
+    participant CLI as dsq
+    participant State as Session files
+    participant Core as hc
+    participant Worker
+    User->>Lead: Confirm requirements, then design and tests
+    Lead->>CLI: Record each decision separately
+    CLI->>State: Store evidence and document digests
+    loop Implementation, then independent review
+        Lead->>State: Prepare slot handoff with fresh UUID
+        Lead->>CLI: Dispatch role and slot
+        CLI->>State: Check approval and reserve slot and scope
+        CLI->>Core: Verify or launch the worker
+        CLI->>State: Recheck, seal snapshots and persist intent
+        CLI->>Core: Send assignment
+        Core->>Worker: Deliver snapshot references
+        opt Auditor task
+            Worker->>State: Write assigned report
+        end
+        Worker-->>Core: DSQ_RESULT
+        CLI->>Core: Read terminal output
+        CLI->>State: Save receipt and assignment state
+        CLI-->>Lead: Return result or unresolved state
+    end
+    Lead->>User: Present changes, verification and review for Gate 3
 ```
 
-Workers return one `DSQ_RESULT` line containing JSON. The CLI checks the
-`assignment_id`, role, numeric slot, and status (`completed`, `failed`, or
-`blocked`). Auditor writes only the assigned report. To accept Auditor completion,
-the CLI also checks the exact report path and requires the assignment UUID in
-the report. Neither an idle worker nor a report alone proves completion.
+[Dispatch preparation](src/dispatch.ts) checks approval against the exact
+document contents. Gate 1 resets prior design and lightweight approval.
+Gate 2 requires the current Gate 1. Lightweight approval replaces the two
+gates and binds both documents to one new assignment UUID.
 
-`dsq` saves validated replies in `handoffs/result-<uuid>.json`. Recovery accepts
-existing matching files and can parse terminal output with common prefixes
-and line wrapping. After `--no-wait`, poll
-`dsq dispatch --session <id> --status <uuid>` before the reply scrolls out of
-terminal history. Recorded `completed` and `failed` states persist even after
-the terminal drops old output. A `blocked` assignment can advance when a new
-matching reply arrives. An uncertain send can leave
-`dispatch_unknown`. Lead can inspect `hc read` and query the same UUID safely.
+The coordinator checks the slot and declared file scope before startup.
+After selecting an instance it verifies identity, rechecks the approval,
+handoff and Builder paths, then seals the snapshots. Reusing a snapshot
+path with different content fails. A compact message carries relative
+paths and identities to the worker. Its serialized size must be below
+900 UTF-8 bytes. Long instructions belong in the handoff.
 
-## Adapter contract and implementations
-
-Shared types and pure helpers are defined in [config.ts](src/config.ts), with
-availability/process helpers in [hc.ts](src/hc.ts). The
-[registry](src/adapters/index.ts) reexports the public adapter API.
-
-```ts
-interface Adapter {
-  readonly id: string;
-  readonly displayName: string;
-  readonly familyHint: string;
-  readonly isolation: 'os-sandbox' | 'tool-policy' | 'soft-policy' | 'prompt-only';
-  readonly install: AdapterInstallSpec;
-  readonly leadHint?: string;
-  readonly builtin?: boolean;
-  validateModel?(model: string): void;
-  checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{
-    ok: boolean; path?: string; version?: string; bin?: string;
-  }>;
-  checkAuth(env?: NodeJS.ProcessEnv): Promise<'verified' | 'required' | 'unknown'>;
-  listModels(role: RoleId, env?: NodeJS.ProcessEnv): Promise<ModelOption[]>;
-  build(req: BuildRequest): BuiltCommand;
-}
-interface AdapterInstallSpec {
-  readonly kind: 'npm' | 'manual';
-  readonly package?: string;
-  readonly minimumNode?: number;
-  readonly hint: string;
-  readonly login: string;
-  readonly docs?: string;
-}
-interface BuiltCommand {
-  argv: string[];
-  cwd: string;
-  env: Record<string, string>;
-}
-```
-
-`BuildRequest` carries role/mode/write scope, model, prompt, workspace/cwd,
-session/report/contract paths, the runnable dsq command, and an optional parent
-terminal ID. `ModelOption` carries value, label, and optional hint. The common
-environment exposes `DELTASQUAD_*` session/role paths and entrypoint. Workers
-receive the slot and handoff source at startup and read the immutable snapshot
-named in each dispatch. All probes receive the caller's
-environment. Custom commands validate and check their first literal token inside
-their adapter; setup, doctor, session orchestration, and the registry have no
-vendor-specific validation or authentication branches.
-
-| Adapter | Model options | Auditor translation | Declared isolation |
-| --- | --- | --- | --- |
-| [agy](src/adapters/agy.ts) | Recommendations plus deduplicated `agy models` | `--mode plan`; contract through interactive prompt | `soft-policy` |
-| [codex](src/adapters/codex.ts) | Role recommendations plus read-only model cache | Both cwd and `-C` use report dir; `workspace-write`, on-request approval, sandbox network disabled, developer instructions | `os-sandbox` |
-| [claude](src/adapters/claude.ts) | Static recommendations | Report-scoped Write/Edit allow rules; NotebookEdit denied; normalized policy paths | `tool-policy` |
-| [copilot](src/adapters/copilot.ts) | Static recommendations with manual input | Interactive mode, report directory grant, and exact validated parent `hc send` permission when provided | `tool-policy` |
-| [custom](src/adapters/custom.ts) | User-supplied executable command | Strict quote/backslash tokenization, literal per-token `{PROMPT}` replacement, common environment | `prompt-only` |
-
-Only the Codex Auditor changes process cwd to the report directory; other
-adapters retain the requested cwd. These are isolation declarations that depend
-on the installed CLI. Tool, soft, and prompt policies are not OS sandboxes, and
-a declaration or skipped integration check is not proof of runtime enforcement.
-
-The registry merges built-ins with declarative user plugins loaded from
-`<configDir>/adapters/*.json`. A minimal manual CLI plugin is:
-
-```json
-{
-  "version": 1,
-  "id": "my-agent",
-  "displayName": "My Agent",
-  "familyHint": "my-agent",
-  "isolation": "prompt-only",
-  "binary": "my-agent",
-  "install": { "kind": "manual", "hint": "Install my-agent from its official source", "login": "Run my-agent to sign in" },
-  "argv": { "base": ["my-agent"], "lead": ["{PROMPT}"], "builder": ["{PROMPT}"], "auditor": ["{PROMPT}"] }
-}
-```
-
-Optional `models` and `argv.modelFlag` describe model selection. Optional
-`auth.args` provides a read-only five-second probe; a successful command returns
-`verified`, while exit 1 matching `auth.requiredPattern` returns `required` and
-other outcomes return `unknown`. IDs use lowercase letters, digits, and hyphens,
-cannot replace built-ins, and binaries must be plain names without paths.
-Install package names are validated and documentation URLs require HTTPS.
-Templates substitute only `{PROMPT}`, `{MODEL}`, `{CWD}`, `{WORKSPACE_DIR}`,
-`{SESSION_DIR}`, and `{REPORT_DIR}` into literal argv tokens. No plugin JavaScript
-or shell code is evaluated. Invalid manifests are surfaced by diagnostics and
-when requesting an unavailable plugin; they do not block built-in adapters.
-
-## Setup and managed dependencies
-
-Interactive setup selects a supported interface before preset or per-role
-configuration, then displays the deduplicated dependency plan and actual
-`verified`/`required`/`unknown` authentication status. Setup offers installation
-only for missing tools it can install. `dsq setup --yes --install-deps` saves
-the configuration and prints diagnostics before returning a nonzero exit code
-if an automatic installation fails. Manual steps and missing tools in
-diagnostics-only mode (`--yes` without `--install-deps`) do not cause failure.
-
-[core.json](assets/install/core.json) contains only pinned `hc` and `herdr`
-artifacts, checked by digest and minimum version and atomically installed into
-`<stateRoot>/bin`. Plain mode needs only `hc`; TUI adds `herdr`. Agent plugins
-declare official npm packages or manual instructions. npm installs use
-`--global --prefix <stateRoot>/npm --no-audit --no-fund`, enforce each plugin's
-minimum Node version, and recheck its binary and authentication. Manual CLIs and
-the GUI desktop app provide installation/login instructions without blocking
-configuration saving. New-machine bootstrap assets separately prepare user-level
-Node when needed.
-
-`prependManagedBinPath` prepends only existing `<stateRoot>/bin` and
-`<stateRoot>/npm/bin` directories (`<stateRoot>/npm` on Windows), removes empty
-PATH entries, and deduplicates them. CLI startup reads no `tools.json` and no
-`DELTASQUAD_EXECUTABLES` override. Managed binaries are discovered through the
-same safe PATH lookup as existing user tools.
-
-## External sessions and runtime truth
-
-Global config is `${XDG_CONFIG_HOME:-$HOME/.config}/deltasquad/config.json` on
-POSIX and `%APPDATA%\deltasquad\config.json` on Windows. State defaults to
-`${XDG_STATE_HOME:-$HOME/.local/state}/deltasquad/` or
-`%LOCALAPPDATA%\deltasquad\`; Windows falls back to the corresponding user
-AppData directories when those variables are unset.
-
-```text
-<stateRoot>/<ws6>/<session_id>/
-├── session.json          # workspace, timestamps, effective roles and isolation
-├── events.jsonl          # start / worker_start / worker_stop / stop / error
-├── runtime.json          # coreId/corePid, providers, assignments, view bindings
-├── approval.json         # human evidence and exact requirements/design digests
-├── 01-requirements.md
-├── 02-design.md
-├── 03-review.md
-├── handoffs/
-│   ├── b<slot>.md                # Builder assignment
-│   ├── a<slot>.md                # Auditor round, slot, lens, report path
-│   ├── dispatch-<uuid>.md        # immutable handoff snapshot
-│   ├── requirements-<sha256>.md  # approved requirements snapshot
-│   ├── design-<sha256>.md        # approved design snapshot
-│   └── result-<uuid>.json        # validated result saved by dsq
-└── reports/
-    └── r<N>-a<slot>.md
-```
-
-`ws6` is the first six SHA-256 hex characters of the canonical workspace path.
-Session IDs are validated; bare `start` generates a timestamp ID with collision
-suffixes. Resume preserves existing gate documents. Metadata/config writes are
-atomic; events append as JSONL. Runtime records identify intent and ownership,
-and are reconciled against the actual core before operating on a terminal.
-
-`dsq sessions` (alias `dsq ls`) discovers workspace session metadata and enriches
-it with live role labels from `hc`; `--all` spans workspaces and `--json` exposes
-the summaries. `dsq resume [session]` restores a saved Lead and attaches to it.
-`dsq attach [session]` connects to existing roles. Without an ID, interactive
-resume/attach use a session selector (attach favors live sessions).
-Noninteractive resume requires an explicit ID; bare attach
-selects the most recently updated live session or asks for an ID. Legacy
-foreground sessions without `runtime.json` require explicit confirmation that
-the old Lead has stopped before restoration.
-
-Configuration precedence is **current CLI flags → saved session roles → global
-config**. `start` persists effective overrides for later worker launches.
-Changing a CLI requires an explicit accompanying model; `--model ""` clears it
-to the selected CLI default. Worker-specific overrides affect that launch.
-
-The existing six labels remain part of role identity.
-
-| Label | Meaning |
-| --- | --- |
-| `ds_ws` | Canonical workspace hash |
-| `ds_session` | Validated session ID |
-| `ds_role` | Lead, Builder or Auditor |
-| `ds_slot` | Worker slot |
-| `ds_cli` | Adapter ID |
-| `ds_model` | First 12 SHA-256 hex characters of the model/command string |
-| `ds_project` | Full digest of the canonical project path for new instances |
-| `ds_instance` | Unique creation marker for a new provider instance |
-
-`hc ls` filters candidates; `hc get` supplies full labels, cwd, and state.
-Runtime operations serialize shared state, verify core and provider identity,
-and retain sending intents across uncertain external results. Under the session
-lock, an abandoned `preparing` record with no provider becomes `failed` when
-its owner has exited. A recorded send intent keeps the slot reserved even if
-that process exits. New assignments need distinct UUIDs. Use `--status` to
-query an older UUID after its handoff or approval has changed. A matching
-assignment-specific reply is required to complete it. Missing identity evidence
-halts automatic operation on that instance.
-
-`HcClient.coreIdentity()` returns `{ id, pid }`. Runtime records store stable
-`coreId` and current `corePid` separately. A PID change under the same ID triggers
-provider revalidation and cleanup of stale providers/views; `not_found` permits
-safe recreation. A different core ID remains a cross-core ownership error.
-
-Each state update uses an `O_CREAT|O_EXCL` file containing PID, process birth,
-random token, and creation time. Contenders wait for a live holder. To recover
-a dead holder, a contender first acquires a temporary sibling lock with the
-`.reap` suffix. It rechecks the original inode and token under that lock before
-unlinking, so a second contender cannot delete the next owner's file. Recovery
-of an abandoned cleanup lock uses the same protocol and deadline. A partial
-record gets a short grace period, while malformed or unknown records require
-inspection. Release verifies the owner's token. The mechanism requires local
-exclusive-create and atomic-rename semantics, uses no hard links, and leaves no
-`.lock-participants-*` directory. Network filesystems have not been verified;
-native platform and real-process checks remain part of the mandatory matrix.
-
-Stop is scoped by canonical project and session. Worker-only stop preserves the
-managed Lead. Explicit `--include-lead` targets one named session. View bindings
-also carry frontend instance and ownership evidence, so closing or moving a UI
-container cannot change provider ownership.
-
-Role labels use `α Lead · session @ project`, `β Builder 1 · session @ project`
-and `γ Auditor 1 · session @ project`. Colliding project names expand to the
-shortest distinct path suffix and return to short names when the conflict ends.
-Start, attach, dispatch, stop, and viewer cleanup trigger name reconciliation;
-there is no two-second whole-machine polling loop. Corrupt or foreign historical
-sessions do not block the current frontend. Writable attachments use `fs.watch`
-on `runtime.json` plus a one-second fallback to revoke input when ownership
-changes, closing the watcher and interval when detached. TUI uses lifecycle
-sources and display metadata. GUI uses one
-named tab per role with a viewer of the same provider address. The installed
-GUI's status protocol cannot express an unknown provider status in its Agents
-list. Diagnostics retain that capability limitation and the actual core status.
-
-## Module boundaries and dependency direction
-
-The diagram describes the current modules. Split a module when its responsibilities
-change independently or when extracting shared logic removes duplication. Keep
-the dependency graph acyclic and the interface of each module small.
-
-Role contracts define responsibilities, adapters translate requests, and the
-registry selects an adapter. Reusable combinations of roles, CLIs and models
-belong in presets. `doctor` recommends models from different providers for
-the three roles. All three can share a single CLI. An adapter's `familyHint`
-does not establish which provider supplies a selected model.
-
-Applications use the adapter registry as their entrypoint. An adapter can keep
-private helpers in its own subdirectory and share logic with other adapters
-through `src/adapters/shared/`. Vendor-neutral utilities can live in `src/shared/`.
-Keep these utilities independent of orchestration and the adapter registry.
-
-Arrows point from a dependency to its consumer. `session.ts` delegates approvals,
-handoff validation, snapshots, and compact message construction to `dispatch.ts`.
-`receipts.ts` validates file and terminal replies and saves results. Both modules
-depend only on `config.ts` and Node built-ins. Concrete adapters never import the
-registry or services.
+## Assignment recovery
 
 ```mermaid
-flowchart BT
-    Config["config.ts: types, paths, config, presets"]
-    HC["hc.ts: safe processes and hc client"]
-    Agy["adapters/agy.ts"]
-    Codex["adapters/codex.ts"]
-    Claude["adapters/claude.ts"]
-    Copilot["adapters/copilot.ts"]
-    Custom["adapters/custom.ts"]
-    Registry["adapters/index.ts"]
-    Dispatch["dispatch.ts"]
-    Receipts["receipts.ts"]
-    Session["session.ts"]
-    Doctor["doctor.ts"]
-    Setup["setup.ts"]
-    CLI["cli.ts"]
-    Config --> Agy & Codex & Claude & Copilot & Custom
-    HC --> Agy & Codex & Claude & Copilot & Custom
-    Agy & Codex & Claude & Copilot & Custom --> Registry
-    Registry --> Session & Doctor & Setup
-    Config --> Dispatch & Receipts
-    Dispatch & Receipts --> Session
-    Config --> Registry & Session & Doctor & Setup & CLI
-    HC --> Registry & Session & Doctor & Setup & CLI
-    Doctor --> Setup
-    Session & Doctor & Setup --> CLI
+stateDiagram-v2
+    [*] --> preparing
+    preparing --> failed: Preparation fails or owner exits
+    preparing --> intent: Persist send intent
+    intent --> dispatch_unknown: No conclusive evidence
+    intent --> blocked: Worker needs input
+    intent --> completed: Confirmed completion
+    intent --> failed: Worker reports failure
+    dispatch_unknown --> blocked: Matching reply
+    dispatch_unknown --> completed: Late completion
+    dispatch_unknown --> failed: Late failure
+    blocked --> completed: Follow-up completion
+    blocked --> failed: Follow-up failure
+    intent --> interrupted: Provider discarded
+    blocked --> interrupted: Provider discarded
+    dispatch_unknown --> interrupted: Provider discarded
 ```
 
-The bundle preserves this module boundary while shipping a single ESM CLI and
-role/preset assets. See [AGENTS.md](AGENTS.md) for contributor rules and checks;
-see the [user guide](README.md) for installation and commands.
+The diagram shows common transitions. An Auditor completion with a missing
+or mismatched report can also move a blocked task to `dispatch_unknown`.
+The slot and declared files remain reserved during preparation, outstanding
+intent, uncertainty and a block.
+
+- **Before intent**, a preparation with no provider and an exited owner can
+  be marked failed. A replacement assignment needs a fresh UUID.
+- **After intent**, a timeout leaves open the possibility of delivery.
+  Querying by UUID skips new dispatch preparation. A repeat dispatch with
+  a changed role, slot or handoff digest conflicts with the existing record.
+- **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
+  numeric slot and status. It prefers a definitive saved reply and otherwise
+  inspects recent terminal output. A reply can scroll away before collection.
+  An Auditor completion also needs the expected report containing the UUID.
+- **After completion**, recovery returns the recorded outcome. Editing the
+  code or replacing the report later does not invalidate that history.
+  Human acceptance requires checking that the evidence still applies.
+
+See [recovery procedures](docs/troubleshooting.md) for timeouts and missing
+reports. A saved send intent establishes that the coordinator intended to
+send. It cannot prove that an external program acted exactly once.
+
+## Runtime ownership and concurrency
+
+**Process identity.** [Session reconciliation](src/session.ts) locates
+candidates with `hc ls` and verifies labels, working directory and liveness
+with `hc get`. New instances carry `ds_ws`, `ds_session`, `ds_role`,
+`ds_slot`, `ds_cli`, `ds_model`, plus the full project digest `ds_project`
+and a unique `ds_instance`. Legacy instances require additional evidence.
+A PID change under the same Core ID triggers revalidation. A different Core
+ID blocks automatic reuse.
+
+**State changes.** Runtime updates and CLI approval writes take the session
+lock. Some operations, including startup, call Core while holding that lock.
+The external assignment send happens after persisting intent and releasing
+the lock. [File utilities](src/config.ts) replace JSON atomically and acquire
+locks by exclusive creation. Cleanup checks process identity, serializes
+stale-lock removal with a temporary `.reap` lock and rechecks the inode and
+token before deletion. This relies on local filesystem semantics. Network
+filesystems remain unverified.
+
+**Input ownership.** One attached view at a time can write to the Lead.
+A transfer requests revocation, then waits for release. The writer watches
+`runtime.json` and checks ownership every second as a fallback. This controls
+input to a terminal. Separately, dispatch checks the file paths declared
+in each Builder handoff.
+Closing a viewer and stopping an agent are separate operations.
+
+## What enforces each boundary?
+
+| Concern | v0.3.0 enforcement | What still needs verification |
+| --- | --- | --- |
+| Approval | CLI checks evidence fields, order and document digests. | A person actually made the decision. Gate 3 is a human review. |
+| File scope | Checks exact Builder paths for symlinks and active conflicts in one session. | The design prose, actual writes and changes by other sessions may differ. |
+| Working directory | A verified prewarmed worker keeps its settings when all three overrides are absent. | Scope checks use the session root even if execution uses a different `--cwd`. Prefer one session rooted at the actual worktree. |
+| Review | CLI checks the reply and report location and looks for the UUID in the report. | Findings, report integrity, passing tests and coverage of the final revision require inspection. |
+| Isolation | Adapters request host-specific permissions. | Effective privileges depend on the CLI, environment and OS. See [adapter limits](docs/adapters.md). |
+| Repair limits and publication | The [Lead contract](assets/roles/lead.md) specifies escalation and separate authorization. | These are instructions to the agents. The CLI cannot supervise every action they take. |
+
+## Code map
+
+Arrows follow the import direction from consumer to dependency. The diagram
+groups related imports and omits Node built-ins.
+
+```mermaid
+flowchart TD
+    CLI["cli.ts"] --> Setup["setup.ts"]
+    CLI --> Doctor["doctor.ts"]
+    CLI --> Session["session.ts"]
+    Setup --> Doctor
+    Session --> Dispatch["dispatch.ts"]
+    Session --> Receipts["receipts.ts"]
+    Setup & Doctor & Session --> Registry["adapters/index.ts"]
+    Registry --> Adapters["Individual adapters"]
+    CLI & Setup & Doctor & Session & Registry & Adapters --> HC["hc.ts"]
+    CLI & Setup & Doctor & Session & Registry & Adapters --> Config["config.ts"]
+    Dispatch & Receipts --> Config
+```
+
+- [CLI](src/cli.ts) handles arguments, attachment and command output.
+  [Setup](src/setup.ts) plans and installs dependencies with permission.
+  [Doctor](src/doctor.ts) reports diagnostics for the selected global roles.
+- [Session](src/session.ts) coordinates providers, assignments and views.
+  [Dispatch](src/dispatch.ts) prepares instructions. [Receipts](src/receipts.ts)
+  handles replies. The two helpers depend only on configuration utilities and Node.
+- [Adapters](src/adapters/index.ts) implement the [contract](src/config.ts)
+  that translates role requests to arguments, environment and a proposed
+  working directory. The coordinator passes its own selected directory to
+  [Herdr Core](src/hc.ts). A CLI option can change the agent's working
+  directory independently of the launch directory.
+- Processes use literal arguments and `shell: false`. Windows command
+  resolution recognizes supported shims and rejects unsupported wrappers.
+  Built-in vendor logic stays in `src/adapters/`. See [extending the CLI](docs/adapters.md)
+  for the JSON format, trust considerations and when to write a built-in adapter.
+
+[Contribution guide](CONTRIBUTING.md) · [Repository conventions](AGENTS.md)
