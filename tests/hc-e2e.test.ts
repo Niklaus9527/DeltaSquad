@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 import { HcClient, execSafe, modelFingerprint, resolveExecutable, workerName } from '../src/hc.js';
 import { canonicalWorkspace, writeGlobalConfig } from '../src/config.js';
-import { initSession, reconcileWorker, stopWorkers } from '../src/session.js';
+import { initSession, listRuntime, reconcileRole, stopManagedRoles } from '../src/session.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsq-real-hc-'));
 const env: NodeJS.ProcessEnv = { ...process.env, HOME: scratch, USERPROFILE: scratch,
@@ -86,27 +86,66 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
     t.skip('hc binary absent'); return;
   }
   attempted = true;
+  const coldIdentity = await client.coreIdentity();
+  assert.equal(typeof coldIdentity.id, 'string');
+  assert.ok(coldIdentity.id.length > 0);
+  assert.ok(Number.isSafeInteger(coldIdentity.pid) && coldIdentity.pid > 0);
   const model = JSON.stringify(process.execPath) + ' -e "setInterval(()=>{},1000)"';
   const roles = { lead: { cli: 'custom', model }, builder: { cli: 'custom', model }, auditor: { cli: 'custom', model } };
   writeGlobalConfig({ version: 1, roles }, env);
   const session = initSession(scratch, 'isolated', {}, env);
   const options = { dsqCommand: 'dsq', env };
-  const first = await reconcileWorker(session, 'builder', 1, options, client); addresses.add(first.address);
-  assert.equal(first.state, 'live'); assert.equal(Object.keys(first.labels).length, 6);
+  const lead = await reconcileRole(session, 'lead', 1, options, client); addresses.add(lead.address);
+  const first = await reconcileRole(session, 'builder', 1, options, client); addresses.add(first.address);
+  assert.deepEqual(await client.coreIdentity(), coldIdentity, 'creating the first holder preserves core identity');
+  assert.equal(first.state, 'live'); assert.equal(Object.keys(first.labels).length, 8);
   assert.equal(first.labels.ds_model, modelFingerprint(model));
   const listed = await client.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }, true);
-  assert.equal(listed.length, 1); assert.equal(listed[0].address, first.address);
-  assert.equal((await reconcileWorker(session, 'builder', 1, options, client)).address, first.address);
+  assert.equal(listed.length, 2); assert.ok(listed.some(terminal => terminal.address === first.address));
+  assert.equal((await reconcileRole(session, 'builder', 1, options, client)).address, first.address);
   const changedModel = JSON.stringify(process.execPath) + ' -e "setInterval(()=>{},999)"';
-  const drifted = await reconcileWorker(session, 'builder', 1, { ...options, model: changedModel }, client);
+  const drifted = await reconcileRole(session, 'builder', 1, { ...options, model: changedModel }, client);
   addresses.delete(first.address); addresses.add(drifted.address);
   assert.notEqual(drifted.address, first.address); assert.equal(drifted.labels.ds_model, modelFingerprint(changedModel));
   const other = initSession(scratch, 'other', {}, env);
-  const unrelated = await reconcileWorker(other, 'builder', 1, options, client); addresses.add(unrelated.address);
-  assert.equal(await stopWorkers(session, client), 1); addresses.delete(drifted.address);
+  const otherLead = await reconcileRole(other, 'lead', 1, options, client); addresses.add(otherLead.address);
+  const unrelated = await reconcileRole(other, 'builder', 1, options, client); addresses.add(unrelated.address);
+  assert.equal(await stopManagedRoles(session, client), 1); addresses.delete(drifted.address);
   assert.equal((await client.getTerminal(unrelated.address)).state, 'live');
+  assert.equal((await client.getTerminal(lead.address)).state, 'live');
+  assert.equal(await stopManagedRoles(session, client, true), 1); addresses.delete(lead.address);
   assert.deepEqual(await client.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }, true), []);
-  assert.equal(await stopWorkers(other, client), 1); addresses.delete(unrelated.address);
+  assert.equal(await stopManagedRoles(other, client, true), 2); addresses.delete(unrelated.address); addresses.delete(otherLead.address);
+});
+
+test('M13 real hc: same-core restart repairs stale providers and preserves a live Lead', { timeout: 90000 }, async t => {
+  if (!resolveExecutable('hc')) {
+    assert.notEqual(process.env.DELTASQUAD_REQUIRE_REAL_HC, '1', 'required real hc binary is absent');
+    t.skip('hc binary absent'); return;
+  }
+  attempted = true;
+  const model = JSON.stringify(process.execPath) + ' -e "setInterval(()=>{},1000)"';
+  const roles = { lead: { cli: 'custom', model }, builder: { cli: 'custom', model }, auditor: { cli: 'custom', model } };
+  writeGlobalConfig({ version: 1, roles }, env);
+  const session = initSession(scratch, 'restart-recovery', {}, env);
+  const options = { dsqCommand: 'dsq', env };
+  const lead = await reconcileRole(session, 'lead', 1, options, client); addresses.add(lead.address);
+  const first = await reconcileRole(session, 'builder', 1, options, client); addresses.add(first.address);
+  const before = await client.coreIdentity();
+  await client.killAndRemove(first.address); addresses.delete(first.address);
+  const restarted = await execSafe('hc', ['server', 'restart', '--json'], { env, timeout: 30000 });
+  assert.equal(restarted.ok, true, restarted.stderr);
+  const live = await client.coreIdentity();
+  assert.equal(live.id, before.id); assert.notEqual(live.pid, before.pid);
+  assert.equal((await reconcileRole(session, 'lead', 1, options, client)).address, lead.address);
+  const recovered = await reconcileRole(session, 'builder', 1, options, client); addresses.add(recovered.address);
+  assert.notEqual(recovered.address, first.address);
+  const runtime = await listRuntime(session, client);
+  assert.equal(runtime?.coreId, live.id); assert.equal(runtime?.corePid, live.pid);
+  assert.equal(runtime?.providers['builder/1'].address, recovered.address);
+  assert.match(readFileSync(join(session.dir, 'events.jsonl'), 'utf8'), /"type":"core_restarted"/);
+  assert.equal(await stopManagedRoles(session, client, true), 2);
+  addresses.delete(lead.address); addresses.delete(recovered.address);
 });
 
 function externalHcFixture(code: string) {
@@ -169,6 +208,7 @@ const file=path.join(__dirname,'state.json'),args=process.argv.slice(2),command=
 const state=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):{serial:0,terminals:[],calls:[]};state.calls.push(args);
 const output=value=>console.log(JSON.stringify(value)),fail=()=>{console.error(JSON.stringify({error:{kind:'not_found',message:'terminal absent'}}));process.exitCode=3};
 if(command==='ls'){const filters=[];args.forEach((a,i)=>{if(a==='--label')filters.push(args[i+1].split('='))});output(state.terminals.filter(t=>filters.every(([k,v])=>t.labels[k]===v)).map(t=>({address:t.address})))}
+else if(command==='server')output({core:{id:'external-core'},pid:42})
 else if(command==='get'){const t=state.terminals.find(t=>t.address===args[args.length-1]);t?output(t):fail()}
 else if(command==='run'){const labels={};args.slice(0,args.indexOf('--')).forEach((a,i)=>{if(a==='--label'){const pair=args[i+1],j=pair.indexOf('=');labels[pair.slice(0,j)]=pair.slice(j+1)}});const t={address:'t'+(++state.serial),state:'live',status:{state:'idle'},cwd:args[args.indexOf('--cwd')+1],labels,argv:args.slice(args.indexOf('--')+1)};state.terminals.push(t);output({address:t.address})}
 else if(command==='kill'){const t=state.terminals.find(t=>t.address===args[1]);if(t)t.state='finished';else fail()}
@@ -181,22 +221,27 @@ fs.writeFileSync(file,JSON.stringify(state));`);
   writeGlobalConfig({ version: 1, roles }, fixture.env);
   const session = initSession(workspace, 'integration', {}, fixture.env), client = new HcClient(fixture.env);
   const options = { dsqCommand: 'dsq', env: fixture.env };
-  const first = await reconcileWorker(session, 'builder', 1, options, client);
-  assert.equal(Object.keys(first.labels).length, 6); assert.equal(first.labels.ds_model, modelFingerprint(model));
-  assert.equal((await reconcileWorker(session, 'builder', 1, options, client)).address, first.address);
-  const second = await reconcileWorker(session, 'builder', 1, { ...options, model: model + ' --literal' }, client);
+  const lead = await reconcileRole(session, 'lead', 1, options, client);
+  const first = await reconcileRole(session, 'builder', 1, options, client);
+  assert.equal(Object.keys(first.labels).length, 8); assert.equal(first.labels.ds_model, modelFingerprint(model));
+  assert.equal((await reconcileRole(session, 'builder', 1, options, client)).address, first.address);
+  const second = await reconcileRole(session, 'builder', 1, { ...options, model: model + ' --literal' }, client);
   assert.notEqual(second.address, first.address);
-  const third = await reconcileWorker(session, 'builder', 1, { ...options, cwd: moved }, client);
+  const third = await reconcileRole(session, 'builder', 1, { ...options, cwd: moved }, client);
   assert.notEqual(third.address, second.address); assert.equal(canonicalWorkspace(third.cwd), canonicalWorkspace(moved));
   const otherSession = initSession(workspace, 'unrelated', {}, fixture.env), otherWorkspace = initSession(foreign, 'integration', {}, fixture.env);
-  const a = await reconcileWorker(otherSession, 'builder', 1, options, client), b = await reconcileWorker(otherWorkspace, 'builder', 1, options, client);
-  assert.equal(await stopWorkers(session, client), 1);
+  await reconcileRole(otherSession, 'lead', 1, options, client);
+  await reconcileRole(otherWorkspace, 'lead', 1, options, client);
+  const a = await reconcileRole(otherSession, 'builder', 1, options, client), b = await reconcileRole(otherWorkspace, 'builder', 1, options, client);
+  assert.equal(await stopManagedRoles(session, client), 1);
+  assert.equal((await client.getTerminal(lead.address)).state, 'live');
   assert.equal((await client.getTerminal(a.address)).state, 'live'); assert.equal((await client.getTerminal(b.address)).state, 'live');
   const state = JSON.parse(readFileSync(join(fixture.root, 'bin', 'state.json'), 'utf8'));
-  assert.equal(state.calls.filter((args: string[]) => args[0] === 'run').length, 5);
+  assert.equal(state.calls.filter((args: string[]) => args[0] === 'run').length, 8);
   assert.equal(state.calls.filter((args: string[]) => args[0] === 'kill').length, 3);
-  assert.match(readFileSync(join(session.dir, 'events.jsonl'), 'utf8'), /"type":"worker_stop"/);
-  assert.equal(await stopWorkers(otherSession, client), 1); assert.equal(await stopWorkers(otherWorkspace, client), 1);
+  assert.match(readFileSync(join(session.dir, 'events.jsonl'), 'utf8'), /"type":"provider_stop"/);
+  assert.equal(await stopManagedRoles(session, client, true), 1);
+  assert.equal(await stopManagedRoles(otherSession, client, true), 2); assert.equal(await stopManagedRoles(otherWorkspace, client, true), 2);
 });
 
 test('A7 list tolerates only structured not_found with its documented exit code', async t => {

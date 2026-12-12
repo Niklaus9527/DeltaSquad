@@ -1,0 +1,82 @@
+{
+  "hc": {
+    "binary": "hc",
+    "version": "0.1.23",
+    "minimumVersion": "0.1.23",
+    "minimumNode": 20,
+    "documentation": "https://herdr.dev/core/",
+    "login": "No account required",
+    "platforms": {
+      "linux-arm64": {
+        "kind": "tar",
+        "source": "https://releases.herdr.dev/core/0.1.23/herdr-core-linux-aarch64.tar.gz",
+        "integrity": "sha256-fqLUo+0dW4uTMx9yZmqr9uIZ3HPBeRqEq0/0pu+TSD0=",
+        "executable": "herdr-core",
+        "alias": true
+      },
+      "linux-x64": {
+        "kind": "tar",
+        "source": "https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz",
+        "integrity": "sha256-wneaGD2NrlGD4Io0krf8sk6V1domOGQoNlqISpwCBm0=",
+        "executable": "herdr-core",
+        "alias": true
+      },
+      "darwin-arm64": {
+        "kind": "tar",
+        "source": "https://releases.herdr.dev/core/0.1.23/herdr-core-macos-aarch64.tar.gz",
+        "integrity": "sha256-QmJ8uTKNGBuAqqgvZOT0BP198S+fjHIyadcgjV6nbQk=",
+        "executable": "herdr-core",
+        "alias": true
+      },
+      "darwin-x64": {
+        "kind": "tar",
+        "source": "https://releases.herdr.dev/core/0.1.23/herdr-core-macos-x86_64.tar.gz",
+        "integrity": "sha256-4PtWoe1iCb//CCrXg0TitYR/vjEi21XfNV1bu0wqjjM=",
+        "executable": "herdr-core",
+        "alias": true
+      },
+      "win32-x64": {
+        "kind": "zip",
+        "source": "https://releases.herdr.dev/core/0.1.23/herdr-core-windows-x86_64.zip",
+        "integrity": "sha256-RT4x/bSCewh64Ojlluc4gv5mvg1snp0nr+SpD4sx1yM=",
+        "executable": "herdr-core.exe",
+        "alias": true
+      }
+    }
+  },
+  "herdr": {
+    "binary": "herdr",
+    "version": "0.9.5",
+    "minimumVersion": "0.9.5",
+    "minimumNode": 20,
+    "documentation": "https://herdr.dev/tui/docs/install/",
+    "login": "No account required",
+    "platforms": {
+      "linux-arm64": {
+        "kind": "binary",
+        "source": "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-aarch64",
+        "integrity": "sha256-F9dTby2lCFlSNoDvJ53/ysjkojX05G/o2mwuxEFBiXw="
+      },
+      "linux-x64": {
+        "kind": "binary",
+        "source": "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-linux-x86_64",
+        "integrity": "sha256-FNnovItKngEY13wyJm921GHwm0A0LrI3UpYL2J9Zkp0="
+      },
+      "darwin-arm64": {
+        "kind": "binary",
+        "source": "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-macos-aarch64",
+        "integrity": "sha256-+3fCIyoFqANUITgsiUOS9BdOTjihjkivPdApAVfDp+I="
+      },
+      "darwin-x64": {
+        "kind": "binary",
+        "source": "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-macos-x86_64",
+        "integrity": "sha256-X7CpCOx/Z0Xj4kVziwa/rVbEY5HDkas8CVX76tAfE2k="
+      },
+      "win32-x64": {
+        "kind": "zip",
+        "source": "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-windows-x86_64.zip",
+        "integrity": "sha256-0sbJyXHEOgv93oxpKpoaekXD5IB80BrkVmK0c0+sHL8="
+      }
+    }
+  }
+}

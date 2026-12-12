@@ -1,4 +1,4 @@
-import { binaryCheck } from '../hc.js';
+import { resolveExecutable } from '../hc.js';
 import { baseDeltaSquadEnv, type Adapter } from '../config.js';
 export function tokenizeCommand(raw: string): string[] {
   const args: string[] = [];
@@ -34,15 +34,26 @@ export function tokenizeCommand(raw: string): string[] {
 export const custom: Adapter = {
   id: 'custom', displayName: 'Custom command',
   familyHint: 'custom', isolation: 'prompt-only',
-  installHint: 'Install the executable used by your custom command and add it to PATH.',
-  async checkBinary(model = '') {
+  builtin: true,
+  install: {
+    kind: 'manual',
+    hint: 'Install the executable used by your custom command and add it to PATH.',
+    login: 'Authenticate directly with your custom tool if required.',
+  },
+  validateModel(model) {
+    if (!tokenizeCommand(model)[0]) throw new Error('Custom command requires an executable');
+  },
+  async checkBinary(model = '', env = process.env) {
     try {
       const [bin] = tokenizeCommand(model);
-      return bin ? binaryCheck(bin) : { ok: false };
+      if (!bin) return { ok: false };
+      const path = resolveExecutable(bin, env);
+      return { ok: Boolean(path), path, bin };
     } catch {
       return { ok: false };
     }
   },
+  async checkAuth() { return 'unknown'; },
   async listModels() { return []; },
   build(req) {
     const argv = tokenizeCommand(req.model).map(token => token.replaceAll('{PROMPT}', req.prompt));

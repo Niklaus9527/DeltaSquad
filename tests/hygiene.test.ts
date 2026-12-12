@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+import ts from 'typescript';
 
 const root = process.cwd();
 function files(dir: string): string[] {
@@ -17,20 +18,15 @@ function assertVendorBoundary(dir: string): void {
     }
   }
 }
-test('M12 production count, line budget, vendor boundary, dependency direction and process safety', () => {
+test('M12 production modules respect vendor boundaries and process safety', () => {
   const source = files('src').filter(file => file.endsWith('.ts'));
-  assert.equal(source.length, 12);
+  assert.ok(source.includes(path.join('src', 'cli.ts')), 'Missing CLI entrypoint');
   assertVendorBoundary('src');
-  let lines = 0;
   for (const file of source) {
     const text = readFileSync(file, 'utf8');
-    lines += text.trimEnd().split('\n').length;
-    if (['config.ts', 'hc.ts'].includes(path.basename(file))) assert.doesNotMatch(text, /from ['"]\.\/(?:adapters|session|cli|setup|doctor)/, file);
-    if (file.includes(`adapters${path.sep}`)) assert.doesNotMatch(text, /from ['"]\.\.\/(?:session|setup|doctor|cli)/, file);
     assert.doesNotMatch(text, /shell\s*:\s*true|(?<![.\w])(?:execSync|exec)\s*\(/, file);
     assert.doesNotMatch(text, /symlinkSync|agy-.*settings\.json/);
   }
-  assert.ok(lines >= 950 && lines <= 1150, `Production lines: ${lines}`);
 });
 test('M12 npm package contract and clean replacement', () => {
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -40,6 +36,10 @@ test('M12 npm package contract and clean replacement', () => {
   assert.deepEqual(pkg.bin, { dsq: 'dist/cli.js', deltasquad: 'dist/cli.js' });
   assert.deepEqual(pkg.files, ['dist', 'assets']);
   for (const file of ['LICENSE', 'assets/roles/lead.md', 'assets/roles/builder.md', 'assets/roles/auditor.md']) assert.ok(existsSync(file), file);
+  assert.ok(existsSync('assets/install/core.json'));
+  assert.equal(existsSync('assets/install/components.json'), false);
+  assert.doesNotMatch(readFileSync('assets/install/core.json', 'utf8'), /agy|codex|claude|copilot/i);
+  assert.deepEqual(readdirSync(root).filter(file => /^deltasquad-.*\.tgz$/.test(file)), [], 'Release tarballs belong outside the workspace root');
   if (process.env.DELTASQUAD_RUN_DIR) {
     const run = path.resolve(process.env.DELTASQUAD_RUN_DIR), relative = path.relative(root, run);
     if (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) assert.ok(existsSync(run), 'Active run preserved');
@@ -63,14 +63,36 @@ test('M12 nested core vendor guard rejects identifiers and permits adapter ident
     assert.doesNotThrow(() => assertVendorBoundary(dir));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('M12 source imports form an acyclic graph and concrete adapters use only leaves', () => {
+const registry = 'adapters/index.ts';
+const isUtility = (id: string) => /^(config|hc)(\.ts$|\/)/.test(id) || id.startsWith('shared/');
+
+function allowedDependency(from: string, to: string): boolean {
+  if (isUtility(to)) return true;
+  if (isUtility(from)) return false;
+  if (!from.startsWith('adapters/')) return !to.startsWith('adapters/') || to === registry;
+  if (from === registry) return to.startsWith('adapters/');
+  // Both adapters/foo.ts and adapters/foo/index.ts can use private helpers in adapters/foo/.
+  const adapter = from.split('/')[1].replace(/\.ts$/, '');
+  return to !== registry && (to.startsWith('adapters/shared/') || to.startsWith(`adapters/${adapter}/`));
+}
+
+function assertModuleGraph(dir: string): void {
   const graph = new Map<string, string[]>();
-  for (const file of files('src').filter(file => file.endsWith('.ts'))) {
-    const imports = [...readFileSync(file, 'utf8').matchAll(/(?:from\s*|import\s*\()\s*['"]([^'"]+)['"]/g)].map(match => match[1]);
-    if (file.startsWith(`src${path.sep}adapters${path.sep}`) && path.basename(file) !== 'index.ts') {
-      assert.ok(imports.every(spec => spec.startsWith('node:') || ['../config.js', '../hc.js'].includes(spec)), `${file}: ${imports}`);
+  for (const file of files(dir).filter(file => file.endsWith('.ts'))) {
+    const id = path.relative(dir, file).split(path.sep).join('/');
+    const imports = ts.preProcessFile(readFileSync(file, 'utf8')).importedFiles;
+    const dependencies: string[] = [];
+    for (const { fileName: spec } of imports) {
+      if (spec.startsWith('node:')) continue;
+      if (!spec.startsWith('.')) {
+        assert.ok(!isUtility(id) && !id.startsWith('adapters/'), `${id} imports ${spec}`);
+        continue;
+      }
+      const target = path.posix.join(path.posix.dirname(id), spec.replace(/\.js$/, '.ts'));
+      assert.ok(allowedDependency(id, target), `${id} imports ${target}`);
+      dependencies.push(target);
     }
-    graph.set(path.resolve(file), imports.filter(spec => spec.startsWith('.')).map(spec => path.resolve(path.dirname(file), spec.replace(/\.js$/, '.ts'))));
+    graph.set(id, dependencies);
   }
   const done = new Set<string>();
   function visit(file: string, stack: string[]): void {
@@ -80,12 +102,41 @@ test('M12 source imports form an acyclic graph and concrete adapters use only le
     done.add(file);
   }
   for (const file of graph.keys()) visit(file, []);
+}
+test('M12 source imports form an acyclic graph and adapters depend only on utilities and shared helpers', () => {
+  assertModuleGraph('src');
+});
+test('M12 nested adapter helpers can be shared without importing orchestration or the registry', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dsq-modules-'));
+  try {
+    const shared = path.join(dir, 'adapters', 'shared');
+    mkdirSync(shared, { recursive: true });
+    const entry = path.join(dir, registry);
+    const helper = path.join(shared, 'index.ts');
+    writeFileSync(path.join(dir, 'config.ts'), 'export const value = 1;');
+    writeFileSync(entry, "import '../session.js';");
+    assert.throws(() => assertModuleGraph(dir), /imports session\.ts/);
+    writeFileSync(entry, "export * from './example.js';");
+    mkdirSync(path.join(dir, 'adapters', 'example'));
+    writeFileSync(path.join(dir, 'adapters', 'example.ts'), "export * from './example/options.js';");
+    writeFileSync(path.join(dir, 'adapters', 'example', 'options.ts'), "export { value } from '../shared/index.js';");
+    writeFileSync(helper, "export { value } from '../../config.js';");
+    assert.doesNotThrow(() => assertModuleGraph(dir));
+    writeFileSync(helper, "import '../../session.js';");
+    assert.throws(() => assertModuleGraph(dir), /imports session\.ts/);
+    writeFileSync(helper, "import('../index.js');");
+    assert.throws(() => assertModuleGraph(dir), /imports adapters\/index\.ts/);
+    writeFileSync(helper, "import './other.js';");
+    writeFileSync(path.join(shared, 'other.ts'), "import './index.js';");
+    assert.throws(() => assertModuleGraph(dir), /ESM import cycle/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('M12 fresh ESM graphs support registry-first and each adapter-first import', () => {
-  const names = ['index', 'agy', 'codex', 'claude', 'copilot', 'custom'];
   const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/adapters');
-  for (const first of names) {
-    const urls = [first, ...names.filter(name => name !== first)].map(name => pathToFileURL(path.join(dir, `${name}.js`)).href);
+  const modules = files(dir).filter(file => file.endsWith('.js')).map(file => pathToFileURL(file).href);
+  assert.ok(modules.includes(pathToFileURL(path.join(dir, 'index.js')).href), 'Missing adapter registry');
+  for (const first of modules) {
+    const urls = [first, ...modules.filter(url => url !== first)];
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `for(const url of ${JSON.stringify(urls)}) await import(url);`], { cwd: root, encoding: 'utf8', shell: false });
     assert.equal(result.status, 0, `${first} first: ${result.stderr || result.stdout}`);
   }

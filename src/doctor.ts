@@ -1,25 +1,25 @@
-import { getAdapter } from './adapters/index.js';
+import { adapterErrors, getAdapter } from './adapters/index.js';
 import { ROLE_DEFS, roleIds, readGlobalConfig, type GlobalConfig } from './config.js';
 import { HcClient, resolveExecutable } from './hc.js';
 
 export async function diagnostics(config: GlobalConfig, env = process.env): Promise<string[]> {
   const lines: string[] = [];
+  for (const error of adapterErrors(env)) lines.push(`Warning: ${error}`);
+  const authentication = new Map<string, string>();
   const core = await new HcClient(env).checkHc();
-  lines.push(`hc: ${core ? 'available' : 'MISSING — install: cargo install herdr-core'}`);
+  lines.push(`hc: ${core ? 'available' : 'MISSING — rerun setup with --install-deps; https://herdr.dev/core/'}`);
   for (const role of roleIds) {
     const { cli, model } = config.roles[role];
-    const adapter = getAdapter(cli);
-    const check = await adapter.checkBinary(model);
+    const adapter = getAdapter(cli, env);
+    const check = await adapter.checkBinary(model, env);
     lines.push(`${ROLE_DEFS[role].label.padEnd(10)} ${adapter.displayName.padEnd(14)} ${(model || '(CLI default)').padEnd(26)} ${adapter.isolation} · ${check.ok ? 'available' : 'MISSING'}`);
-    if (!check.ok) lines.push(`  Install: ${adapter.installHint}`);
+    if (!check.ok) lines.push(`  Install: ${adapter.install.hint}`);
+    if (!authentication.has(cli)) authentication.set(cli, check.ok ? await adapter.checkAuth(env) : 'unknown');
+    lines.push(`  Authentication: ${authentication.get(cli)}; complete or verify sign-in using the official CLI.`);
   }
-  const lead = getAdapter(config.roles.lead.cli);
+  const lead = getAdapter(config.roles.lead.cli, env);
   if (lead.leadHint) lines.push(`Lead: ${lead.leadHint}`);
-  const builder = getAdapter(config.roles.builder.cli);
-  const auditor = getAdapter(config.roles.auditor.cli);
-  if (builder.familyHint === auditor.familyHint && builder.familyHint !== 'custom') {
-    lines.push('Info: Builder and Auditor share a model family; consider another family for independent audit.');
-  }
+  lines.push('For independent review, consider models from different providers for Lead, Builder, and Auditor. All three roles can share one CLI.');
   for (const bin of ['herdr', 'herdr-app']) {
     lines.push(`${bin}: ${resolveExecutable(bin, env) ? 'available' : 'optional, absent'}`);
   }

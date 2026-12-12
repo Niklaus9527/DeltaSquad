@@ -3,17 +3,84 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { adapters, getAdapter, validateRoleConfig, type BuildRequest } from '../src/adapters/index.js';
+import { adapters, adapterErrors, authenticationStatus, getAdapter, listAdapters, loadUserAdapters, validateRoleConfig, type BuildRequest } from '../src/adapters/index.js';
+import { configDir, type DeclarativeAdapterManifest } from '../src/config.js';
+import { diagnostics } from '../src/doctor.js';
 import { tokenizeCommand } from '../src/adapters/custom.js';
 import { tomlQuote } from '../src/adapters/codex.js';
 const req = (changes: Partial<BuildRequest> = {}): BuildRequest => ({ role: 'auditor', mode: 'worker', writeScope: 'report_dir', model: 'selected model', prompt: 'read source; report only', cwd: '/work tree', workspaceDir: '/work tree', sessionId: 'session-1', sessionDir: '/state/session-1', reportDir: '/state/session-1/reports', contractPath: '/roles/auditor.md', dsqCommand: 'node /tool/cli.js', ...changes });
 const valueAfter = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
+function executable(root: string, binary: string, source = 'process.exit(0);'): string {
+  const script = path.join(root, `${binary}.cjs`);
+  writeFileSync(script, `#!${process.execPath}\n${source}\n`, { mode: 0o755 });
+  const file = path.join(root, process.platform === 'win32' ? `${binary}.cmd` : binary);
+  writeFileSync(file, process.platform === 'win32'
+    ? `@ECHO off\r\nSET "dp0=%~dp0"\r\n"%dp0%\\${binary}.cjs" %*\r\n`
+    : `#!${process.execPath}\n${source}\n`, { mode: 0o755 });
+  return file;
+}
+
+function isolatedEnv(root: string): NodeJS.ProcessEnv {
+  return {
+    HOME: root, USERPROFILE: root, PATH: root, PATHEXT: '.exe;.cmd;.bat;.com',
+    XDG_CONFIG_HOME: path.join(root, 'config'), XDG_STATE_HOME: path.join(root, 'state'),
+    APPDATA: path.join(root, 'roaming'), LOCALAPPDATA: path.join(root, 'local'),
+    SystemRoot: process.env.SystemRoot,
+  };
+}
+
+test('binary checks use the supplied environment without executing commands', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-env-binary-'));
+  try {
+    const env = isolatedEnv(root);
+    for (const adapter of Object.values(adapters)) {
+      const binary = adapter.id === 'custom' ? 'custom-tool' : adapter.id;
+      const file = executable(root, binary, 'throw Error("binary checks must not execute");');
+      const model = adapter.id === 'custom' ? `${binary} --unused` : '';
+      const result = await adapter.checkBinary(model, env);
+      assert.equal(result.ok, true, adapter.id);
+      assert.equal(result.path, file, adapter.id);
+      assert.equal((await adapter.checkBinary(model, { ...env, PATH: path.join(root, 'absent') })).ok, false, adapter.id);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('built-in authentication uses supplied env and classifies verified, required and unknown', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-env-auth-'));
+  try {
+    const env = isolatedEnv(root);
+    for (const id of ['codex', 'claude']) {
+      executable(root, id, `
+        const assert = require('node:assert/strict');
+        assert.deepEqual(process.argv.slice(2), ${JSON.stringify(id === 'codex' ? ['login', 'status'] : ['auth', 'status', '--json'])});
+        assert.equal(process.env.HOME, ${JSON.stringify(root)});
+        console.error(process.env.AUTH_MESSAGE || '');
+        process.exit(Number(process.env.AUTH_CODE || 0));
+      `);
+      for (const [code, message, expected] of [
+        [0, '', 'verified'], [1, 'Not logged in', 'required'],
+        [1, 'not authenticated', 'required'], [2, 'not logged in', 'unknown'],
+        [1, 'network unavailable', 'unknown'],
+        [1, '{"loggedIn":false}', id === 'claude' ? 'required' : 'unknown'],
+      ] as const) {
+        assert.equal(await adapters[id].checkAuth({ ...env, AUTH_CODE: String(code), AUTH_MESSAGE: message }), expected, `${id}: ${code} ${message}`);
+      }
+      assert.equal(await adapters[id].checkAuth({ ...env, PATH: path.join(root, 'absent') }), 'unknown');
+    }
+    for (const id of ['agy', 'copilot', 'custom']) {
+      assert.equal(await adapters[id].checkAuth(env), 'unknown');
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('registry rejects unknown CLI and exposes orthogonal capabilities', () => {
   assert.throws(() => getAdapter('unknown'), /Unsupported/);
   assert.equal(Object.keys(adapters).length, 5);
   for (const adapter of Object.values(adapters)) {
-    assert.ok(adapter.installHint);
+    assert.ok(adapter.install.hint);
+    assert.ok(adapter.install.login);
+    assert.equal(adapter.builtin, true);
     const built = adapter.build(req(adapter.id === 'custom' ? { model: 'node -e ""' } : {}));
     assert.equal(built.env.DELTASQUAD_PROJECT_DIR, '/work tree');
     assert.equal(built.env.DELTASQUAD_SESSION, 'session-1');
@@ -209,4 +276,199 @@ test('role validation rejects unsupported CLI and malformed custom commands befo
   }
   assert.doesNotThrow(() => validateRoleConfig({ cli: 'custom', model: 'not-installed --flag ""' }));
   assert.doesNotThrow(() => validateRoleConfig({ cli: 'codex', model: '' }));
+});
+
+function manifest(changes: Partial<DeclarativeAdapterManifest> = {}): DeclarativeAdapterManifest {
+  return {
+    version: 1, id: 'sample-agent', displayName: 'Sample Agent', familyHint: 'sample',
+    isolation: 'prompt-only', binary: 'sample-agent',
+    install: { kind: 'npm', package: '@sample/agent', minimumNode: 20,
+      hint: 'Install the official sample package', login: 'Sign in with sample-agent', docs: 'https://example.com/docs' },
+    models: ['sample-1', 'sample-2', 'sample-1'],
+    auth: { args: ['auth', 'status'], requiredPattern: 'sign in required' },
+    argv: { base: ['sample-agent', '--workspace={WORKSPACE_DIR}', '{CWD}', '{SESSION_DIR}', '{REPORT_DIR}'],
+      modelFlag: '--model', lead: ['--lead', '{PROMPT}'], builder: ['--build', '{PROMPT}'],
+      auditor: ['--audit', '{PROMPT}'], readonly: ['--readonly', '{PROMPT}'] },
+    ...changes,
+  };
+}
+
+function saveManifest(env: NodeJS.ProcessEnv, value: unknown, name = 'sample-agent.json'): string {
+  const directory = path.join(configDir(env), 'adapters');
+  mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, name);
+  writeFileSync(file, JSON.stringify(value));
+  return file;
+}
+
+test('declarative plugins load from the supplied config directory and preserve literal tokens', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-plugin-'));
+  try {
+    const env = isolatedEnv(root);
+    assert.deepEqual(loadUserAdapters(env), { adapters: {}, errors: [] });
+    saveManifest(env, manifest());
+    writeFileSync(path.join(configDir(env), 'adapters', 'ignored.txt'), 'not json');
+    const loaded = loadUserAdapters(env);
+    assert.deepEqual(loaded.errors, []);
+    assert.deepEqual(Object.keys(loaded.adapters), ['sample-agent']);
+    assert.equal(listAdapters(env).length, 6);
+    const adapter = getAdapter('sample-agent', env);
+    assert.equal(adapter.builtin, false);
+    assert.equal(adapter.displayName, 'Sample Agent');
+    assert.deepEqual((await adapter.listModels('lead', env)).map(item => item.value), ['sample-1', 'sample-2']);
+    assert.doesNotThrow(() => validateRoleConfig({ cli: adapter.id, model: 'free-form model' }, env));
+    const request = req({ prompt: '" ; $(touch injected) `pwd` $HOME\n{MODEL}', model: 'model; $HOME',
+      cwd: '/cwd ;', workspaceDir: '/work $HOME', sessionDir: '/session `pwd`', reportDir: '/report $(id)' });
+    for (const role of ['lead', 'builder', 'auditor'] as const) {
+      const built = adapter.build({ ...request, role });
+      assert.deepEqual(built.argv, ['sample-agent', '--workspace=/work $HOME', '/cwd ;', '/session `pwd`',
+        '/report $(id)', '--model', 'model; $HOME', role === 'lead' ? '--lead' : role === 'builder' ? '--build' : '--audit', request.prompt]);
+      assert.equal(built.cwd, request.cwd);
+      assert.equal(built.env.DELTASQUAD_SESSION_DIR, request.sessionDir);
+    }
+    assert.deepEqual(adapter.build({ ...request, writeScope: 'readonly', model: '' }).argv.slice(-2), ['--readonly', request.prompt]);
+    assert.ok(!adapter.build({ ...request, model: '' }).argv.includes('--model'));
+    assert.equal(readdirSync(root).includes('injected'), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('declarative plugin checks use loader and call environments with read-only authentication', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-plugin-auth-'));
+  try {
+    const env = isolatedEnv(root);
+    saveManifest(env, manifest());
+    const adapter = getAdapter('sample-agent', env);
+    const bin = executable(root, 'sample-agent', `
+      require('node:assert/strict').deepEqual(process.argv.slice(2), ['auth', 'status']);
+      console.log(process.env.AUTH_MESSAGE || '');
+      process.exit(Number(process.env.AUTH_CODE || 0));
+    `);
+    assert.equal((await adapter.checkBinary()).path, bin);
+    assert.equal((await adapter.checkBinary('', { ...env, PATH: path.join(root, 'missing') })).ok, false);
+    assert.equal(await adapter.checkAuth(), 'verified');
+    assert.equal(await adapter.checkAuth({ ...env, AUTH_CODE: '1', AUTH_MESSAGE: 'SIGN IN REQUIRED' }), 'required');
+    assert.equal(await adapter.checkAuth({ ...env, AUTH_CODE: '2', AUTH_MESSAGE: 'sign in required' }), 'unknown');
+    assert.equal(await adapter.checkAuth({ ...env, AUTH_CODE: '1', AUTH_MESSAGE: 'network unavailable' }), 'unknown');
+    assert.equal(await authenticationStatus(adapter.id, { ...env, AUTH_CODE: '1', AUTH_MESSAGE: 'sign in required' }), 'required');
+    saveManifest(env, manifest({ auth: undefined, models: undefined }));
+    const withoutAuth = getAdapter('sample-agent', env);
+    assert.equal(await withoutAuth.checkAuth(), 'unknown');
+    assert.deepEqual(await withoutAuth.listModels('builder'), []);
+    saveManifest(env, manifest({ auth: { args: ['auth', 'status'] } }));
+    assert.equal(await getAdapter('sample-agent', env).checkAuth({ ...env, AUTH_CODE: '1', AUTH_MESSAGE: 'not authenticated' }), 'unknown');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('malformed user plugins stay isolated and report clear validation errors', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-plugin-invalid-'));
+  try {
+    const env = isolatedEnv(root);
+    const cases: Array<[string, unknown]> = [
+      ['version', { version: 2 }], ['id', { id: '../bad' }], ['displayName', { displayName: ' ' }],
+      ['familyHint', { familyHint: '' }], ['isolation', { isolation: 'unrestricted' }],
+      ['isolation', { isolation: ['os-sandbox'] }],
+      ['binary', { binary: '../sample-agent' }], ['binary', { binary: 'sample/agent' }],
+      ['binary', { binary: '..' }], ['binary', { binary: 'bad\0tool' }],
+      ['install', { install: { ...manifest().install, kind: 'script' } }],
+      ['install', { install: { kind: ['npm'], hint: 'install', login: 'sign in' } }],
+      ['package', { install: { ...manifest().install, package: '--unsafe' } }],
+      ['package', { install: { ...manifest().install, package: '@scope/agent;rm' } }],
+      ['docs', { install: { ...manifest().install, docs: 'http://example.com' } }],
+      ['docs', { install: { ...manifest().install, docs: 'not a url' } }],
+      ['minimumNode', { install: { ...manifest().install, minimumNode: 19 } }],
+      ['minimumNode', { install: { ...manifest().install, minimumNode: 20.5 } }],
+      ['hint', { install: { ...manifest().install, hint: '' } }],
+      ['login', { install: { ...manifest().install, login: '' } }],
+      ['auth', { auth: { args: [] } }], ['auth', { auth: { args: ['a\0b'] } }],
+      ['requiredPattern', { auth: { args: ['auth'], requiredPattern: '[' } }],
+      ['requiredPattern', { auth: { args: ['auth'], requiredPattern: 'x'.repeat(201) } }],
+      ['models', { models: ['model', 1] }], ['argv', { argv: { base: [] } }],
+      ['argv', { argv: { base: ['different-binary'] } }],
+      ['argv', { argv: { base: ['sample-agent'], builder: ['bad\0arg'] } }],
+      ['modelFlag', { argv: { base: ['sample-agent'], modelFlag: 1 } }],
+    ];
+    for (const [field, invalid] of cases) {
+      saveManifest(env, { ...manifest(), ...(invalid as object) });
+      assert.deepEqual(Object.keys(loadUserAdapters(env).adapters), [], field);
+      assert.match(adapterErrors(env).join('\n'), new RegExp(field, 'i'), field);
+      assert.throws(() => getAdapter('sample-agent', env), /sample-agent/);
+      assert.equal(getAdapter('codex', env), adapters.codex);
+    }
+    saveManifest(env, manifest({ id: 'codex' }));
+    assert.match(adapterErrors(env).join('\n'), /built-in|shadow|reserved/i);
+    assert.equal(getAdapter('codex', env), adapters.codex);
+    const file = saveManifest(env, manifest());
+    writeFileSync(file, '{');
+    assert.equal(adapterErrors(env).length, 1);
+    assert.throws(() => getAdapter('sample-agent', env), /sample-agent\.json/);
+    assert.equal(listAdapters(env).length, 5);
+    saveManifest(env, manifest());
+    saveManifest(env, manifest(), 'duplicate.json');
+    assert.match(adapterErrors(env).join('\n'), /duplicate/i);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('manual manifests and inherited object names remain valid independent plugins', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-plugin-manual-'));
+  try {
+    const env = isolatedEnv(root);
+    saveManifest(env, manifest({ id: 'constructor', install: { kind: 'manual', hint: 'Install manually', login: 'Authenticate directly' } }));
+    assert.equal(getAdapter('constructor', env).id, 'constructor');
+    assert.equal(getAdapter('constructor', env).install.kind, 'manual');
+    assert.equal(listAdapters(env).length, 6);
+    assert.deepEqual(adapterErrors(env), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('doctor exposes plugin warnings and probes selected plugins in the supplied environment', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-doctor-plugin-'));
+  try {
+    const env = isolatedEnv(root);
+    saveManifest(env, manifest());
+    writeFileSync(path.join(configDir(env), 'adapters', 'broken.json'), '{');
+    executable(root, 'sample-agent');
+    const role = { cli: 'sample-agent', model: 'sample-1' };
+    const config = { version: 1 as const, roles: { lead: role, builder: role, auditor: role } };
+    const lines = await diagnostics(config, env);
+    assert.ok(lines.some(line => /warning.*broken\.json/i.test(line)));
+    assert.equal(lines.filter(line => line.includes('Sample Agent') && line.endsWith('available')).length, 3);
+    assert.equal(lines.filter(line => /Authentication: verified/.test(line)).length, 3);
+    assert.doesNotMatch(lines.join('\n'), /share a model family/);
+    rmSync(path.join(root, process.platform === 'win32' ? 'sample-agent.cmd' : 'sample-agent'));
+    const missing = await diagnostics(config, env);
+    assert.equal(missing.filter(line => line.includes('Install the official sample package')).length, 3);
+    assert.equal(missing.filter(line => /Authentication: unknown/.test(line)).length, 3);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('doctor recommends model diversity without inferring the provider from a shared CLI', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-doctor-models-'));
+  try {
+    const env = isolatedEnv(root);
+    for (const [cli, lead, builder, auditor] of [
+      ['copilot', 'gemini-2.5-pro', 'gpt-5', 'claude-sonnet-4.5'],
+      ['copilot', '', '', ''],
+      ['custom', 'run-agent', 'run-agent', 'run-agent'],
+    ]) {
+      const roles = { lead: { cli, model: lead }, builder: { cli, model: builder }, auditor: { cli, model: auditor } };
+      const output = (await diagnostics({ version: 1, roles }, env)).join('\n');
+      assert.doesNotMatch(output, /share a model family|same (model|provider)/i);
+      assert.match(output, /consider models from different providers for Lead, Builder, and Auditor/);
+      assert.match(output, /can share one CLI/);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('model discovery honors explicit home and environment without writing provider files', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-model-env-'));
+  try {
+    const env = isolatedEnv(root);
+    mkdirSync(path.join(root, '.codex'));
+    const file = path.join(root, '.codex', 'models_cache.json');
+    writeFileSync(file, JSON.stringify([{ id: 'isolated-cache-model' }]));
+    assert.ok((await adapters.codex.listModels('builder', env)).some(model => model.value === 'isolated-cache-model'));
+    executable(root, 'agy', 'console.log(JSON.stringify({models: [{id: "isolated-discovery"}]}));');
+    assert.ok((await adapters.agy.listModels('lead', env)).some(model => model.value === 'isolated-discovery'));
+    assert.equal(readFileSync(file, 'utf8'), JSON.stringify([{ id: 'isolated-cache-model' }]));
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

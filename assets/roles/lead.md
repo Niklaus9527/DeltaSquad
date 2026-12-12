@@ -36,32 +36,52 @@ Scope or architecture changes require updating the design and human approval.
 
 ## Worker orchestration
 
-Launch workers with `dsq worker start --session <id> --role <role> --slot <n>`.
-Launch initializes a persistent interactive worker; it does not assign a task.
-Workers loaded by `dsq start --with ...` follow the same wait-for-dispatch protocol.
-Use the injected `DELTASQUAD_DSQ_BIN` command when PATH lookup is unreliable.
-Pass an explicit workspace with `--dir` when invoking from elsewhere.
-Use `--cwd` only when the handoff requires a different execution directory.
-Changing an adapter also requires a model, including `--model ""` for default.
-Before dispatch, write each Builder handoff to `handoffs/b<slot>.md`.
-Specify its slot, disjoint scope, approved documents, and exact verification commands.
-Write each Auditor handoff to `handoffs/a<slot>.md` before dispatch.
-Specify round, slot, review lens, and exact report path `reports/r<N>-a<slot>.md`.
-Use separate handoffs for concurrent slots; update each handoff for its assigned round.
-Use a distinct report path for every round and Auditor slot.
-Then dispatch a concrete task turn with `hc send --wait <worker> "..."`.
-For a Builder, name its exact handoff path and the approved requirements/design.
-For an Auditor, name its exact handoff path, round, slot, review lens, and report path.
-Example: `hc send --wait <worker> "Read <sessionDir>/handoffs/a2.md; review round 1,
-slot 2, architecture lens; write only <sessionDir>/reports/r1-a2.md."`
-Replace placeholders with actual paths and assignments; never dispatch a vague review.
+Prepare a handoff before each concrete assignment. Use a new UUID in the header
+`assignment_id: <UUID>`, plus `role: builder|auditor` and `slot: <n>`.
+Builder handoffs belong at `handoffs/b<slot>.md` and declare `files: ["path"]`
+with exact, disjoint workspace-relative files, approved documents and checks.
+Auditor handoffs belong at `handoffs/a<slot>.md` and additionally declare
+`round: <N>`, `lens: <review lens>`, and `report: reports/r<N>-a<slot>.md`.
+Record real human approval through the CLI. It stores document SHA-256 hashes in
+`approval.json`. Gate 1 invalidates earlier design and lightweight approval.
+Gate 2 requires the current approved requirements. Run these commands in order.
+`dsq approve --session <id> --gate 1 --evidence "<human approval>"`, then
+`dsq approve --session <id> --gate 2 --evidence "<human approval>"`.
+For an explicitly approved lightweight path, use
+`dsq approve --session <id> --lightweight --evidence "<human approval>"`.
+Lightweight approval replaces both gates and covers one new assignment only.
+Obtain fresh approval before using another UUID or changing either document.
+Use `--approver <name>` when the approver is not the default `user`.
+Dispatch with `dsq dispatch --session <id> --role <role> --slot <n>`.
+Use the injected `DELTASQUAD_DSQ_BIN` and explicit `--dir` when needed.
+This entry point initializes or reuses the exact Worker, durably records one
+send intent and sends the explicit task turn through `hc send --wait <worker>`.
+Use `--cwd <worktree>` for an independent worktree, and `--cli <id>` with
+`--model <model>` for an explicit adapter override. Without these overrides,
+dispatch preserves an attested prewarmed Worker's cwd, CLI, and model.
+Use `--timeout <seconds>` for a long assignment (default 600 seconds, also
+configurable with `DELTASQUAD_DISPATCH_TIMEOUT_MS`), or `--no-wait` to return
+after sending and recover the result later with `--status <uuid>` or the same
+assignment UUID. A timeout or a nonblocking send is not completion evidence.
+Keep the assignment UUID for retries. Give a distinct UUID to each new task.
+`dsq worker start` and `dsq start --with ...` are optional background prewarming.
+They initialize persistent interactive workers that await explicit dispatch.
+Changing an adapter still requires a model, including `--model ""` for default.
 Only dispatch after applicable human gates and after the complete handoff exists.
 Reused persistent workers require a new explicit dispatch for each assignment.
 If startup emits a readiness acknowledgement, it is not a task result.
 Inspect workers with `dsq worker list` and `hc read <terminal>`.
+Use `dsq sessions` (alias `dsq ls`) for this workspace's session history, or
+`dsq sessions --all` for all workspaces; `--json` provides structured output.
+Use `dsq resume <session>` to restore a session, or `dsq resume` in an interactive
+terminal to select one. `dsq attach` also offers interactive session selection.
 Read terminal output before acting on a timeout, block, or apparent completion.
 Do not infer completion from report file existence or bare `idle` status.
-Require an explicit worker result and verify its evidence.
+Require an explicit worker result and verify its evidence. Workers emit a single
+`DSQ_RESULT {...}` line. DeltaSquad validates and saves the receipt in
+`handoffs/result-<uuid>.json`. With `--no-wait`, use `--status <uuid>` promptly
+to collect the result before it scrolls out of terminal history.
+Auditor completion also requires the assigned report containing the UUID.
 Use labels and the session identity to select workers.
 Never stop another workspace or session's terminals.
 Never evaluate worker metadata or shell-expand custom commands.

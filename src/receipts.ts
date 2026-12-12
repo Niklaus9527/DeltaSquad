@@ -1,0 +1,74 @@
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { atomicWriteJson, type RoleId } from './config.js';
+
+interface Identity {
+  id: string;
+  role: RoleId;
+  slot: number;
+  report?: string;
+}
+
+interface Receipt {
+  assignment_id: string;
+  role: RoleId;
+  slot: number;
+  status: 'completed' | 'failed' | 'blocked';
+  summary?: string;
+}
+
+function parseReceipt(json: string, task: Identity): Receipt | undefined {
+  let reply: Receipt;
+  try { reply = JSON.parse(json); } catch { return; }
+  if (reply?.assignment_id === task.id && reply.role === task.role && reply.slot === task.slot
+    && ['completed', 'failed', 'blocked'].includes(reply.status)) return reply;
+}
+
+function terminalReceipt(output: string, task: Identity): Receipt | undefined {
+  const lines = output.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const header = lines[i].replace(/^[\s│┃║┆┊┋┌┐└┘├┤┬┴─━+*•●▪·>\-]+/u, '');
+    if (!header.startsWith('DSQ_RESULT ')) continue;
+    let json = header.slice('DSQ_RESULT '.length);
+    for (let next = i; next < Math.min(lines.length, i + 20); next++) {
+      // A soft wrap can fall just before a hyphen in the UUID. Only strip a pane border.
+      if (next > i) json += lines[next].replace(/^\s*[│┃║┆┊┋] ?/u, '');
+      const reply = parseReceipt(json, task);
+      if (reply) return reply;
+    }
+  }
+}
+
+function storedReceipt(file: string, task: Identity): Receipt | undefined {
+  const entry = lstatSync(file, { throwIfNoEntry: false });
+  if (!entry) return;
+  if (!entry.isFile() || realpathSync(file) !== file) throw new Error('Result must be a canonical regular file inside this session');
+  return parseReceipt(readFileSync(file, 'utf8'), task);
+}
+
+// The coordinator owns the receipt directory. Workers never need access outside
+// their assigned write scope. A blocked reply may be followed by a final reply.
+export async function collectReceipt(sessionDir: string, task: Identity, readOutput: () => Promise<string>) {
+  const root = path.join(realpathSync(sessionDir), 'handoffs');
+  const file = path.join(root, `result-${task.id}.json`);
+  if (realpathSync(root) !== root || path.dirname(file) !== root) throw new Error('Invalid receipt directory');
+  const definitive = (receipt: Receipt) => receipt.status === 'failed' ||
+    (receipt.status === 'completed' && (task.role !== 'auditor' || reportMatches(sessionDir, task)));
+  const saved = storedReceipt(file, task);
+  if (saved && definitive(saved)) return saved;
+  const reply = terminalReceipt(await readOutput(), task);
+  if (!reply) return saved;
+  // Older clients may still have written a file while the terminal was read.
+  const latest = storedReceipt(file, task);
+  if (latest && definitive(latest)) return latest;
+  if (realpathSync(root) !== root) throw new Error('Invalid receipt directory');
+  if (!latest || reply.status !== latest.status) atomicWriteJson(file, reply);
+  return reply;
+}
+
+export function reportMatches(sessionDir: string, task: Identity): boolean {
+  if (!task.report || !/^reports\/r[1-9]\d*-a[1-9]\d?\.md$/.test(task.report)) return false;
+  const file = path.join(realpathSync(sessionDir), task.report);
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file) return false;
+  return readFileSync(file, 'utf8').includes(task.id);
+}

@@ -8,8 +8,8 @@ Remain in this interactive session while waiting; do not exit for lack of a task
 After dispatch, verify its exact slot and handoff path before beginning work.
 Missing or conflicting assignments require a corrected dispatch from Lead.
 
-Implement the approved requirements, design, and `handoffs/b<slot>.md`.
-Read the assigned `DELTASQUAD_HANDOFF` and `DELTASQUAD_SLOT` before work.
+Check that source names `handoffs/b<slot>.md` for your `DELTASQUAD_SLOT`.
+Implement only the approved requirements, design, and dispatched handoff snapshot.
 Read injected session/workspace paths and repository guidance first.
 Keep all changes within the assigned disjoint file or worktree scope.
 Report material design or scope changes to Lead before proceeding.
@@ -38,3 +38,18 @@ Never claim a verification command ran unless it actually ran.
 At the second recurrence of a defect class, request an invariant/root-cause audit.
 After Round 3 unresolved Blocker/Major findings, stop automatic fixes.
 Provide reproductions and trade-offs for the Design & Root-Cause Retrospective.
+
+## Dispatch result protocol
+
+Resolve dispatch paths relative to `DELTASQUAD_SESSION_DIR`, regardless of cwd.
+`source` and `DELTASQUAD_HANDOFF` identify a mutable slot. Read the snapshot
+named by `handoff` and verify its SHA-256 against `digest`, its assignment UUID,
+role, and slot. Read the `requirements` and `design` snapshots and check their
+SHA-256 hashes against their filenames. Stop on any mismatch.
+
+When done or blocked, emit a single terminal line starting with `DSQ_RESULT `
+followed by JSON with `assignment_id`, `role`, numeric `slot`, `status` (one of
+`completed`, `failed`, `blocked`), and a short `summary` including actual check
+counts and unresolved blockers. Use the exact dispatched UUID. Do not wrap
+the line or use Markdown. DeltaSquad saves the receipt. Never write to
+`handoffs/` or request wider filesystem permissions for the receipt.

@@ -1,20 +1,162 @@
-import type { Adapter, RoleConfig } from '../config.js';
-export type { ModelOption, BuildRequest, BuiltCommand, Adapter } from '../config.js';
-export { baseDeltaSquadEnv, modelOptions } from '../config.js';
-export { binaryCheck } from '../hc.js';
+import { readFileSync, readdirSync } from 'node:fs';
+import path from 'node:path';
+import {
+  baseDeltaSquadEnv, configDir, modelOptions,
+  type Adapter, type AuthStatus, type DeclarativeAdapterManifest, type RoleConfig,
+} from '../config.js';
+import { execSafe, resolveExecutable } from '../hc.js';
 import { agy } from './agy.js';
 import { codex } from './codex.js';
 import { claude } from './claude.js';
 import { copilot } from './copilot.js';
-import { custom, tokenizeCommand } from './custom.js';
+import { custom } from './custom.js';
+
+export type { ModelOption, BuildRequest, BuiltCommand, Adapter, AuthStatus, AdapterInstallSpec, DeclarativeAdapterManifest } from '../config.js';
+export { baseDeltaSquadEnv, modelOptions } from '../config.js';
+export { binaryCheck } from '../hc.js';
 export const adapters: Record<string, Adapter> = { agy, codex, claude, copilot, custom };
-export function getAdapter(id: string): Adapter {
-  if (!Object.hasOwn(adapters, id)) throw new Error(`Unsupported CLI: ${id}`);
-  return adapters[id];
+
+function object(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${field} must be an object`);
+  return value as Record<string, unknown>;
 }
-export function validateRoleConfig(config: RoleConfig): void {
-  const adapter = getAdapter(config.cli);
-  if (adapter === custom && !tokenizeCommand(config.model)[0]) {
-    throw new Error('Custom command requires an executable');
+function text(value: unknown, field: string): asserts value is string {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0')) {
+    throw new Error(`${field} must be a non-empty string without NUL`);
   }
+}
+function tokens(value: unknown, field: string, nonempty = false): asserts value is string[] {
+  if (!Array.isArray(value) || (nonempty && !value.length)
+    || !value.every(token => typeof token === 'string' && !token.includes('\0'))) {
+    throw new Error(`${field} must be ${nonempty ? 'a non-empty' : 'a'} string array without NUL`);
+  }
+}
+function validateManifest(value: unknown): DeclarativeAdapterManifest {
+  const item = object(value, 'manifest');
+  if (item.version !== 1) throw new Error('version must be 1');
+  text(item.id, 'id');
+  if (!/^[a-z][a-z0-9-]*$/.test(item.id)) throw new Error('id must contain lowercase letters, digits and hyphens');
+  if (Object.hasOwn(adapters, item.id)) throw new Error(`id ${item.id} is reserved for a built-in adapter`);
+  text(item.displayName, 'displayName');
+  text(item.familyHint, 'familyHint');
+  if (typeof item.isolation !== 'string' || !['os-sandbox', 'tool-policy', 'soft-policy', 'prompt-only'].includes(item.isolation)) {
+    throw new Error('isolation must be a supported isolation level');
+  }
+  text(item.binary, 'binary');
+  if (!/^[a-zA-Z0-9._-]+$/.test(item.binary) || ['.', '..'].includes(item.binary)) {
+    throw new Error('binary must be a plain executable name without paths');
+  }
+  const install = object(item.install, 'install');
+  if (typeof install.kind !== 'string' || !['npm', 'manual'].includes(install.kind)) throw new Error('install.kind must be npm or manual');
+  if (install.kind === 'npm' || install.package !== undefined) {
+    text(install.package, 'install.package');
+    if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(install.package)
+      || install.package.startsWith('-')) {
+      throw new Error('install.package must be a valid npm package name');
+    }
+  }
+  text(install.hint, 'install.hint');
+  text(install.login, 'install.login');
+  if (install.minimumNode !== undefined && (!Number.isInteger(install.minimumNode) || Number(install.minimumNode) < 20)) {
+    throw new Error('install.minimumNode must be an integer >= 20');
+  }
+  if (install.docs !== undefined) {
+    text(install.docs, 'install.docs');
+    let url: URL;
+    try { url = new URL(install.docs); } catch { throw new Error('install.docs must be an HTTPS URL'); }
+    if (url.protocol !== 'https:') throw new Error('install.docs must be an HTTPS URL');
+  }
+  if (item.auth !== undefined) {
+    const auth = object(item.auth, 'auth');
+    tokens(auth.args, 'auth.args', true);
+    if (auth.args.some(arg => !arg.length)) throw new Error('auth.args must contain non-empty strings');
+    if (auth.requiredPattern !== undefined) {
+      if (typeof auth.requiredPattern !== 'string' || auth.requiredPattern.length > 200) {
+        throw new Error('auth.requiredPattern must be a string of at most 200 characters');
+      }
+      try { new RegExp(auth.requiredPattern, 'i'); }
+      catch { throw new Error('auth.requiredPattern must be a valid regular expression'); }
+    }
+  }
+  if (item.models !== undefined) tokens(item.models, 'models');
+  const argv = object(item.argv, 'argv');
+  tokens(argv.base, 'argv.base', true);
+  if (argv.base[0] !== item.binary) throw new Error('argv.base[0] must equal binary');
+  if (argv.modelFlag !== undefined) text(argv.modelFlag, 'argv.modelFlag');
+  for (const role of ['lead', 'builder', 'auditor', 'readonly']) {
+    if (argv[role] !== undefined) tokens(argv[role], `argv.${role}`);
+  }
+  return item as unknown as DeclarativeAdapterManifest;
+}
+
+function compileAdapter(manifest: DeclarativeAdapterManifest, env: NodeJS.ProcessEnv): Adapter {
+  const pattern = manifest.auth?.requiredPattern === undefined ? undefined : new RegExp(manifest.auth.requiredPattern, 'i');
+  return {
+    id: manifest.id, displayName: manifest.displayName, familyHint: manifest.familyHint,
+    isolation: manifest.isolation, install: manifest.install, builtin: false,
+    async checkBinary(_model, callEnv = env) {
+      const found = resolveExecutable(manifest.binary, callEnv);
+      return { ok: Boolean(found), path: found, bin: manifest.binary };
+    },
+    async checkAuth(callEnv = env) {
+      if (!manifest.auth) return 'unknown';
+      const result = await execSafe(manifest.binary, manifest.auth.args, { env: callEnv, timeout: 5000 });
+      if (result.ok) return 'verified';
+      return result.code === 1 && pattern?.test(result.stdout + result.stderr) ? 'required' : 'unknown';
+    },
+    async listModels() { return modelOptions(manifest.models ?? []); },
+    build(req) {
+      const argv = [...manifest.argv.base];
+      if (manifest.argv.modelFlag && req.model) argv.push(manifest.argv.modelFlag, req.model);
+      argv.push(...(req.writeScope === 'readonly' ? manifest.argv.readonly ?? [] : manifest.argv[req.role] ?? []));
+      const replacements: Record<string, string> = {
+        PROMPT: req.prompt, MODEL: req.model, CWD: req.cwd, WORKSPACE_DIR: req.workspaceDir,
+        SESSION_DIR: req.sessionDir, REPORT_DIR: req.reportDir,
+      };
+      return {
+        argv: argv.map(token => token.replace(/\{(PROMPT|MODEL|CWD|WORKSPACE_DIR|SESSION_DIR|REPORT_DIR)\}/g,
+          (_match, name: string) => replacements[name])),
+        cwd: req.cwd, env: baseDeltaSquadEnv(req),
+      };
+    },
+  };
+}
+
+export function loadUserAdapters(env = process.env): { adapters: Record<string, Adapter>; errors: string[] } {
+  const loaded: Record<string, Adapter> = {};
+  const errors: string[] = [];
+  const directory = path.join(configDir(env), 'adapters');
+  let files: string[];
+  try { files = readdirSync(directory).filter(file => file.endsWith('.json')).sort(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(`Cannot read adapters in ${directory}: ${String(error)}`);
+    return { adapters: loaded, errors };
+  }
+  for (const name of files) {
+    const file = path.join(directory, name);
+    try {
+      const manifest = validateManifest(JSON.parse(readFileSync(file, 'utf8')));
+      if (Object.hasOwn(loaded, manifest.id)) throw new Error(`Duplicate adapter id: ${manifest.id}`);
+      loaded[manifest.id] = compileAdapter(manifest, env);
+    } catch (error) { errors.push(`${file}: ${String(error)}`); }
+  }
+  return { adapters: loaded, errors };
+}
+export function listAdapters(env = process.env): Adapter[] {
+  return [...Object.values(adapters), ...Object.values(loadUserAdapters(env).adapters)];
+}
+export function adapterErrors(env = process.env): string[] {
+  return loadUserAdapters(env).errors;
+}
+export function getAdapter(id: string, env = process.env): Adapter {
+  if (Object.hasOwn(adapters, id)) return adapters[id];
+  const loaded = loadUserAdapters(env);
+  if (Object.hasOwn(loaded.adapters, id)) return loaded.adapters[id];
+  throw new Error(`Unsupported CLI: ${id}${loaded.errors.length ? `; ${loaded.errors.join('; ')}` : ''}`);
+}
+export function validateRoleConfig(config: RoleConfig, env = process.env): void {
+  getAdapter(config.cli, env).validateModel?.(config.model);
+}
+export async function authenticationStatus(id: string, env = process.env): Promise<AuthStatus> {
+  return getAdapter(id, env).checkAuth(env);
 }

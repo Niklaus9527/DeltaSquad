@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, mkdirSync, readFileSync, realpathSync,
   readdirSync, renameSync, rmSync, writeFileSync,
+  openSync, closeSync, fsyncSync, fstatSync, lstatSync, unlinkSync, type Stats,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -51,15 +52,46 @@ export interface BuiltCommand {
   cwd: string;
   env: Record<string, string>;
 }
+export type AuthStatus = 'verified' | 'required' | 'unknown';
+export interface AdapterInstallSpec {
+  readonly kind: 'npm' | 'manual';
+  readonly package?: string;
+  readonly minimumNode?: number;
+  readonly hint: string;
+  readonly login: string;
+  readonly docs?: string;
+}
+export interface DeclarativeAdapterManifest {
+  version: 1;
+  id: string;
+  displayName: string;
+  familyHint: string;
+  isolation: IsolationLevel;
+  binary: string;
+  install: AdapterInstallSpec;
+  auth?: { args: string[]; requiredPattern?: string };
+  models?: string[];
+  argv: {
+    base: string[];
+    modelFlag?: string;
+    lead?: string[];
+    builder?: string[];
+    auditor?: string[];
+    readonly?: string[];
+  };
+}
 export interface Adapter {
   readonly id: string;
   readonly displayName: string;
   readonly familyHint: string;
-  readonly installHint: string;
   readonly isolation: IsolationLevel;
+  readonly install: AdapterInstallSpec;
   readonly leadHint?: string;
-  checkBinary(model?: string): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
-  listModels(role: RoleId): Promise<ModelOption[]>;
+  readonly builtin?: boolean;
+  validateModel?(model: string): void;
+  checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
+  checkAuth(env?: NodeJS.ProcessEnv): Promise<AuthStatus>;
+  listModels(role: RoleId, env?: NodeJS.ProcessEnv): Promise<ModelOption[]>;
   build(req: BuildRequest): BuiltCommand;
 }
 export function baseDeltaSquadEnv(req: BuildRequest): Record<string, string> {
@@ -117,15 +149,28 @@ export function validateConfig(value: unknown): GlobalConfig {
   }
   return config;
 }
-export function atomicWriteJson(file: string, value: unknown): void {
+export function atomicWriteText(file: string, text: string): void {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    const descriptor = openSync(temp, 'wx', 0o600);
+    try {
+      writeFileSync(descriptor, text);
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
     renameSync(temp, file);
+    if (process.platform !== 'win32') {
+      const directory = openSync(path.dirname(file), 'r');
+      try { fsyncSync(directory); } finally { closeSync(directory); }
+    }
   } finally {
     rmSync(temp, { force: true });
   }
+}
+export function atomicWriteJson(file: string, value: unknown): void {
+  atomicWriteText(file, JSON.stringify(value, null, 2) + '\n');
 }
 export function readGlobalConfig(env = process.env): GlobalConfig {
   const file = path.join(configDir(env), 'config.json');
@@ -155,4 +200,108 @@ export function loadPresets(): Preset[] {
     if (!preset.name || !preset.title || !preset.description) throw new Error(`Invalid preset ${file}`);
     return preset;
   }).sort((a, b) => Number(Boolean(b.default)) - Number(Boolean(a.default)) || (a.order ?? 99) - (b.order ?? 99) || a.name.localeCompare(b.name));
+}
+
+interface StateLockHolder {
+  version: 1;
+  pid: number;
+  birth: number;
+  token: string;
+  createdAt: number;
+}
+function removeStateLock(file: string, identity: Stats, token: string): boolean {
+  try {
+    const current = lstatSync(file);
+    if (!current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino) return false;
+    if (JSON.parse(readFileSync(file, 'utf8'))?.token !== token) return false;
+    const checked = lstatSync(file);
+    if (checked.dev !== identity.dev || checked.ino !== identity.ino) return false;
+    unlinkSync(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
+export async function withStateLock<T>(lockFile: string, action: () => Promise<T>, keepWaiting?: () => boolean): Promise<T> {
+  const file = path.resolve(lockFile);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  return acquireStateLock(file, action, keepWaiting, Date.now() + 15000);
+}
+async function acquireStateLock<T>(file: string, action: () => Promise<T>, keepWaiting: (() => boolean) | undefined, deadline: number): Promise<T> {
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  let busyRetries = 0;
+  // Windows can keep a deleted lock busy until the last reader closes its handle.
+  const retryBusy = (error: unknown) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')
+      || busyRetries >= 10 || Date.now() >= deadline) throw error;
+    busyRetries++;
+    return pause(20);
+  };
+  for (;;) {
+    if (keepWaiting && !keepWaiting()) throw new Error('Background view reconciliation stopped');
+    let descriptor: number;
+    try { descriptor = openSync(file, 'wx', 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        await retryBusy(error);
+        continue;
+      }
+      let identity: Stats;
+      let holder: StateLockHolder;
+      try {
+        identity = lstatSync(file);
+        if (!identity.isFile()) throw new Error(`Legacy or unknown state lock requires inspection: ${file}`);
+        const record = readFileSync(file, 'utf8');
+        try {
+          holder = JSON.parse(record) as StateLockHolder;
+          if (!holder || holder.version !== 1 || !Number.isSafeInteger(holder.pid) || holder.pid < 1
+            || !Number.isFinite(holder.birth) || typeof holder.token !== 'string' || !holder.token
+            || !Number.isFinite(holder.createdAt)) throw new Error('Invalid holder record');
+        } catch {
+          const current = lstatSync(file);
+          if (current.dev !== identity.dev || current.ino !== identity.ino) continue;
+          if (Date.now() - current.mtimeMs >= 500) throw new Error(`Malformed state lock: ${file}`);
+          await pause(20);
+          continue;
+        }
+      } catch (inspectionError) {
+        if ((inspectionError as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        await retryBusy(inspectionError);
+        continue;
+      }
+      busyRetries = 0;
+      let alive = holder.pid !== process.pid || holder.birth === performance.timeOrigin;
+      if (holder.pid !== process.pid) {
+        try { process.kill(holder.pid, 0); }
+        catch (livenessError) { alive = (livenessError as NodeJS.ErrnoException).code !== 'ESRCH'; }
+      }
+      if (!alive) {
+        // Two reapers must never both pass the identity check before either
+        // unlinks. Recover an abandoned reaper the same way, on the same deadline.
+        if (Date.now() >= deadline) throw new Error(`State lock recovery timed out: ${file}`);
+        await acquireStateLock(file + '.reap', async () => {
+          removeStateLock(file, identity, holder.token);
+        }, keepWaiting, deadline);
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error(`State is locked by PID ${holder.pid}: ${file}`);
+      await pause(25);
+      continue;
+    }
+    const identity = fstatSync(descriptor);
+    const owner: StateLockHolder = {
+      version: 1, pid: process.pid, birth: performance.timeOrigin,
+      token: randomUUID(), createdAt: Date.now(),
+    };
+    try {
+      writeFileSync(descriptor, JSON.stringify(owner) + '\n');
+      fsyncSync(descriptor);
+    } finally { closeSync(descriptor); }
+    try { return await action(); }
+    finally {
+      if (!removeStateLock(file, identity, owner.token)) throw new Error(`State lock ownership changed: ${file}`);
+    }
+  }
 }

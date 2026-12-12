@@ -1,4 +1,4 @@
-import { binaryCheck } from '../hc.js';
+import { resolveExecutable, execSafe } from '../hc.js';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -14,14 +14,30 @@ export function tomlQuote(value: string): string {
 export const codex: Adapter = {
   id: 'codex', displayName: 'Codex',
   familyHint: 'openai', isolation: 'os-sandbox',
-  installHint: 'npm install -g @openai/codex',
-  checkBinary: () => binaryCheck('codex'),
-  async listModels(role) {
+  builtin: true,
+  install: {
+    kind: 'npm', package: '@openai/codex', minimumNode: 20,
+    hint: 'npm install -g @openai/codex',
+    login: 'Launch codex and complete its official sign-in',
+    docs: 'https://developers.openai.com/codex/auth/',
+  },
+  async checkBinary(_model, env = process.env) {
+    const path = resolveExecutable('codex', env);
+    return { ok: Boolean(path), path, bin: 'codex' };
+  },
+  async checkAuth(env = process.env) {
+    const result = await execSafe('codex', ['login', 'status'], { env, timeout: 5000 });
+    if (result.ok) return 'verified';
+    if (result.code === 1 && /not logged in|not authenticated/i.test(result.stdout + result.stderr)) return 'required';
+    return 'unknown';
+  },
+  async listModels(role, env = process.env) {
     const recommended = role === 'auditor'
       ? ['gpt-6.1-terra', 'gpt-6.1-sol'] : ['gpt-6.1-sol', 'gpt-6.1-terra'];
     let discovered: string[] = [];
     try {
-      const parsed = JSON.parse(readFileSync(path.join(homedir(), '.codex', 'models_cache.json'), 'utf8'));
+      const home = env.HOME || env.USERPROFILE || homedir();
+      const parsed = JSON.parse(readFileSync(path.join(home, '.codex', 'models_cache.json'), 'utf8'));
       const items: unknown = Array.isArray(parsed) ? parsed : parsed.models;
       if (Array.isArray(items)) {
         discovered = items.map(item => item?.slug ?? item?.id)

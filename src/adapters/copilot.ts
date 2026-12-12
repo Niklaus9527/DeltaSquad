@@ -1,9 +1,19 @@
-import { binaryCheck } from '../hc.js';
+import { resolveExecutable } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
 export const copilot: Adapter = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',
-  installHint: 'npm install -g @github/copilot',
-  checkBinary: () => binaryCheck('copilot'),
+  builtin: true,
+  install: {
+    kind: 'npm', package: '@github/copilot', minimumNode: 22,
+    hint: 'npm install -g @github/copilot',
+    login: 'Launch copilot and complete its official sign-in',
+    docs: 'https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli',
+  },
+  async checkBinary(_model, env = process.env) {
+    const path = resolveExecutable('copilot', env);
+    return { ok: Boolean(path), path, bin: 'copilot' };
+  },
+  async checkAuth() { return 'unknown'; },
   async listModels() { return modelOptions(['claude-sonnet-4.5', 'gpt-5', 'gemini-2.5-pro']); },
   build(req) {
     const argv = ['copilot', ...(req.model ? ['--model', req.model] : []), '--mode', 'interactive'];

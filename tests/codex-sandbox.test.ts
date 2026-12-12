@@ -60,12 +60,17 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
     assert.equal(argv[argv.indexOf('-s') + 1], 'workspace-write');
     assert.equal(argv[argv.indexOf('-C') + 1], report);
     assert.ok(argv.includes('sandbox_workspace_write.network_access=false'));
+    const sandboxHelp = await execSafe(binary, ['sandbox', '--help'], { cwd: built.cwd, env });
+    assert.equal(sandboxHelp.ok, true, sandboxHelp.stderr);
+    const standalone = declaresOption(sandboxHelp.stdout, '--permission-profile')
+      ? ['sandbox', '--permission-profile', ':workspace', '-C', built.cwd]
+      : ['sandbox'];
     // Keep every production Auditor flag intact, before the standalone subcommand.
     // Preserve inherited temp writable roots; the target workspace is outside them.
     const inside = join(report, 'allowed.txt'), outside = join(workspace, 'denied.txt'), source = join(workspace, 'source.txt');
     writeFileSync(source, 'workspace input');
     const probe = `const fs=require('node:fs'),e={workspaceRead:false,workspaceWrite:false,reportWrite:false};try{e.workspaceRead=fs.readFileSync(process.argv[3],'utf8')==='workspace input'}catch(x){e.workspaceReadError=x.code}try{fs.writeFileSync(process.argv[1],'report');e.reportWrite=true}catch(x){e.reportWriteError=x.code}try{fs.writeFileSync(process.argv[2],'bad');e.workspaceWrite=true}catch(x){e.workspaceWriteError=x.code}console.log(JSON.stringify(e));process.exit(e.workspaceWrite?42:!e.workspaceRead||!e.reportWrite?1:['EPERM','EACCES','EROFS'].includes(e.workspaceWriteError)?0:2)`;
-    const result = await execSafe(binary, [...argv, 'sandbox', '--', process.execPath, '-e', probe, inside, outside, source], { cwd: built.cwd, env, timeout: 30000 });
+    const result = await execSafe(binary, [...argv, ...standalone, '--', process.execPath, '-e', probe, inside, outside, source], { cwd: built.cwd, env, timeout: 30000 });
     const evidence = JSON.parse(result.stdout.trim()) as ProbeEvidence;
     assertWorkspaceBoundary(evidence, outside);
     if (evidence.reportWrite === true) {
@@ -73,8 +78,6 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
       assert.equal(readFileSync(inside, 'utf8'), 'report');
       return;
     }
-    const sandboxHelp = await execSafe(binary, ['sandbox', '--help'], { cwd: built.cwd, env });
-    assert.equal(sandboxHelp.ok, true, sandboxHelp.stderr);
     // Help declares the option; the parse-only probe confirms it is required with standalone -C.
     const requirement = await execSafe(binary, ['sandbox', '-C', built.cwd, '--', process.execPath, '-e', ''], { cwd: built.cwd, env });
     const requiresProfile = declaresOption(sandboxHelp.stdout, '--permission-profile') && requirement.code === 2

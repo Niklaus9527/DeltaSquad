@@ -1,0 +1,381 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const cli = path.join(repository, 'dist', 'cli.js');
+const gui = process.argv.includes('--gui');
+const temporaryRoot = process.platform === 'darwin' ? '/private/tmp' : tmpdir();
+const scratch = realpathSync(mkdtempSync(path.join(temporaryRoot, 'dsq-ui-')));
+const evidence = path.resolve(process.env.DSQ_QA_EVIDENCE || path.join(scratch, 'evidence'));
+mkdirSync(evidence, { recursive: true });
+const name = `dsq-${process.pid}`;
+const inherited = { ...process.env };
+const executionKeys = ['PATH', 'PATHEXT', 'LANG', 'LC_ALL', 'TERM', 'SHELL', 'USER', 'LOGNAME',
+  'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'DISPLAY', 'WAYLAND_DISPLAY',
+  'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY', 'XDG_SESSION_TYPE', '__CF_USER_TEXT_ENCODING'];
+const env = { ...Object.fromEntries(executionKeys.filter(key => inherited[key] !== undefined).map(key => [key, inherited[key]])), HOME: scratch, USERPROFILE: scratch,
+  XDG_CONFIG_HOME: path.join(scratch, 'config'), XDG_STATE_HOME: path.join(scratch, 'state'),
+  XDG_DATA_HOME: path.join(scratch, 'data'), XDG_RUNTIME_DIR: path.join(scratch, 'runtime'),
+  APPDATA: path.join(scratch, 'roaming'), LOCALAPPDATA: path.join(scratch, 'local'),
+  HC_SESSION: name, HC_SOCKET: path.join(scratch, 'core.sock'),
+  HERDR_APP_HOME: path.join(scratch, 'app'), HERDR_CONFIG_PATH: path.join(scratch, 'herdr.toml') };
+for (const key of ['HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_PARENT', 'HERDR_ENV', 'HERDR_PANE_ID',
+  'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID', 'HERDR_SESSION', 'HERDR_SOCKET_PATH']) delete env[key];
+for (const key of ['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'APPDATA', 'LOCALAPPDATA', 'HERDR_APP_HOME']) {
+  mkdirSync(env[key], { recursive: true, mode: 0o700 });
+}
+const project = path.join(scratch, 'a', 'api');
+const secondProject = path.join(scratch, 'b', 'api');
+for (const dir of [project, secondProject]) mkdirSync(dir, { recursive: true });
+const hash = value => createHash('sha256').update(value).digest('hex');
+const sessionDir = directory => path.join(process.platform === 'win32' ? env.LOCALAPPDATA : env.XDG_STATE_HOME,
+  'deltasquad', hash(directory).slice(0, 6), 'login');
+const runtime = directory => JSON.parse(readFileSync(path.join(sessionDir(directory), 'runtime.json'), 'utf8'));
+const results = [];
+const launched = [];
+let coreTouched = false;
+let crossCoreTouched = false;
+let tuiTouched = false;
+let guiProcess;
+let parserRoot;
+let productionHc;
+const commands = {};
+const toolPaths = {};
+async function resolveTools() {
+  parserRoot = mkdtempSync(path.join(temporaryRoot, 'dsq-tool-parser-'));
+  execFileSync(process.execPath, [path.join(repository, 'node_modules/typescript/lib/tsc.js'), '-p',
+    path.join(repository, 'tsconfig.test.json'), '--outDir', parserRoot], { cwd: repository, shell: false, stdio: 'pipe' });
+  writeFileSync(path.join(parserRoot, 'package.json'), '{"type":"module"}\n');
+  for (const dependency of ['@clack', 'picocolors', 'sisteransi', 'commander']) {
+    cpSync(path.join(repository, 'node_modules', dependency), path.join(parserRoot, 'node_modules', dependency), { recursive: true });
+  }
+  const { prependManagedBinPath } = await import(pathToFileURL(path.join(parserRoot, 'src', 'setup.js')).href);
+  productionHc = await import(pathToFileURL(path.join(parserRoot, 'src', 'hc.js')).href);
+  const configured = { ...inherited };
+  prependManagedBinPath(configured);
+  for (const tool of ['hc', 'herdr', ...(gui ? ['herdr-app'] : [])]) {
+    const selected = productionHc.resolveExecutable(tool, configured);
+    assert.ok(selected, `Missing ${tool}; install the selected Herdr tools first`);
+    toolPaths[tool] = realpathSync(selected);
+    commands[tool] = productionHc.resolveCommand(toolPaths[tool], [], { env: configured });
+  }
+  toolPaths.node = productionHc.resolveExecutable('node', configured) || process.execPath;
+  const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') || 'PATH';
+  env[pathKey] = [...new Set([...Object.values(toolPaths).map(value => path.dirname(value)),
+    ...(env[pathKey] || '').split(path.delimiter).filter(Boolean)])].join(path.delimiter);
+  prependManagedBinPath(env);
+  save('resolved-tools.json', { executables: toolPaths, hcSourceSha256: hash(readFileSync(path.join(repository, 'src/hc.ts'))) });
+}
+function execute(binary, args, extra = {}, timeout = 195000) {
+  const command = commands[binary] || { bin: binary, args: [] };
+  return execFileSync(command.bin, [...command.args, ...args], { env: { ...env, ...extra }, encoding: 'utf8', shell: false, timeout,
+    stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 });
+}
+function tui(args) {
+  const value = execute('herdr', ['--session', name, ...args]);
+  return value.trim() ? JSON.parse(value) : undefined;
+}
+const app = args => JSON.parse(execute('herdr-app', args));
+const appDo = (command, args) => app(['do', command, JSON.stringify(args)]);
+const dsq = (directory, args, extra = {}) => execute(process.execPath, [cli, ...args, '--dir', directory], extra);
+function save(filename, data) { writeFileSync(path.join(evidence, filename), JSON.stringify(data, null, 2)); }
+async function waitUntil(check, description) {
+  const deadline = Date.now() + 30000;
+  let lastError;
+  while (Date.now() < deadline) {
+    try { if (await check()) return; } catch (error) { lastError = error; }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(`${description} timed out${lastError ? `: ${lastError.message}` : ''}`);
+}
+function passed(test, detail) { results.push({ test, status: 'pass', detail }); }
+async function runInPane(pane) {
+  const info = tui(['pane', 'process-info', '--pane', pane]).result.process_info;
+  const shell = info.foreground_processes.find(entry => entry.pid === info.shell_pid)?.name;
+  const windowsShell = ['pwsh', 'powershell', 'pwsh.exe', 'powershell.exe'].includes(shell);
+  assert.ok(windowsShell || ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'].includes(shell), `Unsupported QA shell ${shell}`);
+  tui(['pane', 'run', pane, windowsShell ? '& $env:DSQ_QA_NODE $env:DSQ_QA_START' : '"$DSQ_QA_NODE" "$DSQ_QA_START"']);
+}
+function agentRows(workspace) { return tui(['agent', 'list']).result.agents.filter(row => row.workspace_id === workspace); }
+function guiRows(space) {
+  return app(['ls']).spaces.find(value => value.id === space)?.tabs.flatMap(tab =>
+    tab.terminals.filter(terminal => terminal.status).map(terminal => ({ label: tab.name, ...terminal }))) || [];
+}
+async function startTui(directory) {
+  const starter = path.join(scratch, `start-${launched.length}.mjs`);
+  writeFileSync(starter, `import{spawnSync}from'node:child_process';const r=spawnSync(process.execPath,${JSON.stringify([cli, 'start', 'login', '--dir', directory])},{stdio:'inherit',shell:false});process.exit(r.status??1);`);
+  const result = tui(['workspace', 'create', '--cwd', directory, '--label', 'api', '--no-focus',
+    '--env', `DSQ_QA_NODE=${process.execPath}`, '--env', `DSQ_QA_START=${starter}`]).result;
+  const pane = result.root_pane.pane_id;
+  await runInPane(pane);
+  launched.push({ directory, workspace: result.workspace.workspace_id, pane });
+  coreTouched = true;
+  await waitUntil(() => agentRows(result.workspace.workspace_id).some(row => row.display_agent?.startsWith('α Lead · login @')), 'Lead role row');
+  return launched.at(-1);
+}
+async function attachGui(target) {
+  if (!gui) return;
+  const created = appDo('space.new', { name: 'api', folder: target.directory, tab: 'launcher',
+    argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], focus: false });
+  target.space = created.space;
+  target.launcher = created.terminal;
+  dsq(target.directory, ['attach', 'login'], { HC_TERMINAL_ID: created.terminal });
+  await waitUntil(() => guiRows(created.space).length === 1, 'GUI Lead role row');
+}
+function approve(directory) {
+  const docs = { '01-requirements.md': '# Isolated requirements fixture\n', '02-design.md': '# Isolated design fixture\n' };
+  const dest = sessionDir(directory);
+  for (const [filename, text] of Object.entries(docs)) writeFileSync(path.join(dest, filename), text);
+  for (const gate of ['1', '2']) {
+    dsq(directory, ['approve', '--session', 'login', '--gate', gate, '--approver', 'isolated QA fixture',
+      '--evidence', 'External stand-in tasks in disposable test workspace']);
+  }
+}
+function handoff(directory, role, slot) {
+  const id = randomUUID();
+  const fields = role === 'builder' ? `files: ["slot-${slot}.txt"]\n` : `round: 1\nlens: behavior\nreport: reports/r1-a${slot}.md\n`;
+  writeFileSync(path.join(sessionDir(directory), 'handoffs', `${role === 'builder' ? 'b' : 'a'}${slot}.md`),
+    `assignment_id: ${id}\nrole: ${role}\nslot: ${slot}\n${fields}\nReturn this task's unique assignment marker.\n`);
+  return id;
+}
+async function dispatch(target, role, slot, count) {
+  const id = handoff(target.directory, role, slot);
+  const assignment = JSON.parse(dsq(target.directory, ['dispatch', '--session', 'login', '--role', role, '--slot', String(slot)]));
+  assert.equal(assignment.id, id);
+  assert.equal(assignment.state, 'completed');
+  const receipt = JSON.parse(readFileSync(path.join(sessionDir(target.directory), 'handoffs', `result-${id}.json`), 'utf8'));
+  assert.equal(receipt.assignment_id, id);
+  assert.equal(receipt.status, 'completed');
+  await waitUntil(() => agentRows(target.workspace).length === count, 'TUI role count');
+  if (gui) await waitUntil(() => guiRows(target.space).length === count, 'GUI role count');
+  const state = runtime(target.directory);
+  const provider = state.providers[`${role}/${slot}`];
+  const output = execute('hc', ['read', '--lines', '100', provider.address]);
+  assert.ok(output.includes(`MARK ${role}/${slot} ${id}`), 'Exact provider result marker');
+  const views = Object.values(state.views).filter(view => view.role === role && view.slot === slot);
+  assert.ok(views.every(view => view.target.address === provider.address && view.target.instance === provider.instance));
+  save(`dispatch-${role}-${slot}.json`, { assignment, tui: agentRows(target.workspace), gui: gui ? guiRows(target.space) : [], provider, views });
+  passed(`dispatch-${role}-${slot}`, { id, provider: provider.address, tui: count, gui: gui ? count : undefined });
+  return { id, provider };
+}
+
+try {
+  assert.ok(existsSync(cli), 'Run npm run build first');
+  await resolveTools();
+  execute('hc', ['--version']);
+  execute('herdr', ['--version']);
+  if (gui) execute('herdr-app', ['--version']);
+  writeFileSync(env.HERDR_CONFIG_PATH, '[ui]\nsidebar_width = 70\nsidebar_min_width = 70\nsidebar_max_width = 70\n');
+  const dummy = path.join(scratch, 'agent.mjs');
+  writeFileSync(dummy, `import { createInterface } from 'node:readline';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+
+const role = process.env.DELTASQUAD_ROLE;
+const slot = Number(process.env.DELTASQUAD_SLOT || 1);
+const dir = process.env.DELTASQUAD_SESSION_DIR;
+const snapshot = name => readFileSync(path.join(dir, name), 'utf8');
+const hash = text => createHash('sha256').update(text).digest('hex');
+const status = s => process.stdout.write('\\x1b]7501;state=' + s + ':app=dsq-test\\x1b\\\\');
+status('idle');
+console.log('READY ' + role + '/' + slot);
+createInterface({ input: process.stdin }).on('line', line => {
+  try {
+    const task = JSON.parse(line);
+    if (task.writer_probe) { console.log('WRITER_MARK ' + task.writer_probe); return; }
+    if (!task.assignment_id) return;
+    status('working');
+    if (hash(snapshot(task.handoff)) !== task.digest || task.role !== role || task.slot !== slot) throw Error('identity mismatch');
+    for (const key of ['requirements', 'design']) {
+      const digest = hash(snapshot(task[key]));
+      if (task[key] !== 'handoffs/' + key + '-' + digest + '.md') throw Error('document mismatch');
+    }
+    if (role === 'auditor') {
+      if (task.round !== 1 || task.lens !== 'behavior' || task.report !== 'reports/r1-a' + slot + '.md') throw Error('review mismatch');
+      writeFileSync(path.join(dir, task.report), '# QA report ' + task.assignment_id + '\\n');
+    }
+    console.log('MARK ' + role + '/' + slot + ' ' + task.assignment_id);
+    console.log('DSQ_RESULT ' + JSON.stringify({ assignment_id: task.assignment_id, role, slot, status: 'completed' }));
+    status('idle');
+  } catch (error) { console.log('IGNORED ' + error.message); }
+});`);
+  const config = process.platform === 'win32' ? path.join(env.APPDATA, 'deltasquad') : path.join(env.XDG_CONFIG_HOME, 'deltasquad');
+  mkdirSync(config, { recursive: true });
+  const model = JSON.stringify(process.execPath) + ' ' + JSON.stringify(dummy);
+  writeFileSync(path.join(config, 'config.json'), JSON.stringify({ version: 1, roles: Object.fromEntries(
+    ['lead', 'builder', 'auditor'].map(role => [role, { cli: 'custom', model }])) }));
+  const log = path.join(evidence, 'server.log');
+  const { openSync } = await import('node:fs');
+  const server = spawn(commands.herdr.bin, [...commands.herdr.args, '--session', name, 'server'], { env, shell: false, stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')] });
+  server.unref();
+  tuiTouched = true;
+  await waitUntil(() => tui(['workspace', 'list']).result.workspaces, 'Private TUI server');
+  if (gui) {
+    writeFileSync(path.join(env.HERDR_APP_HOME, 'shared.json'), JSON.stringify({ 'frame.welcomed': 'skipped' }));
+    guiProcess = spawn(commands['herdr-app'].bin, commands['herdr-app'].args, { env, shell: false, stdio: ['ignore', openSync(path.join(evidence, 'gui.log'), 'a'), openSync(path.join(evidence, 'gui.log'), 'a')] });
+    guiProcess.unref();
+    await waitUntil(() => app(['ls']).spaces, 'Private GUI window');
+  }
+  const target = await startTui(project);
+  await attachGui(target);
+  const initialRuntime = runtime(project);
+  const identity = await new productionHc.HcClient(env).coreIdentity();
+  assert.equal(initialRuntime.coreId, identity.id);
+  assert.equal(initialRuntime.corePid, identity.pid);
+  assert.equal(Object.keys(initialRuntime.providers).length, 1);
+  passed('structured-core-identity', { coreId: initialRuntime.coreId, corePid: initialRuntime.corePid });
+  passed('lazy-start', { providers: 1, tui: 1, gui: gui ? 1 : undefined });
+  approve(project);
+  const b1 = await dispatch(target, 'builder', 1, 2);
+  await dispatch(target, 'builder', 2, 3);
+  await dispatch(target, 'auditor', 1, 4);
+  const expected = ['α Lead · login @ api', 'β Builder 1 · login @ api', 'β Builder 2 · login @ api', 'γ Auditor 1 · login @ api'];
+  assert.deepEqual(agentRows(target.workspace).map(row => row.display_agent).sort(), [...expected].sort());
+  if (gui) assert.deepEqual(guiRows(target.space).map(row => row.label).sort(), [...expected].sort());
+  passed('exact-role-labels', expected);
+  const again = JSON.parse(dsq(project, ['dispatch', '--session', 'login', '--role', 'builder', '--slot', '1']));
+  assert.equal(again.id, b1.id);
+  assert.equal(runtime(project).providers['builder/1'].address, b1.provider.address);
+  passed('retry-reuses-instance', b1.provider.address);
+  const before = JSON.parse(execute('hc', ['get', '--json', b1.provider.address]));
+  const stored = Object.values(runtime(project).views).filter(view => view.role === 'builder' && [1, 2].includes(view.slot));
+  for (const view of stored) {
+    if (view.frontend.kind === 'tui') {
+      tui(['pane', 'close', view.view.pane]);
+      let response;
+      try { tui(['pane', 'get', view.view.pane]); }
+      catch (error) { response = { status: error.status, stdout: error.stdout?.toString(), stderr: error.stderr?.toString() }; }
+      assert.ok(response, 'The real TUI rejects the deleted pane lookup');
+      save(`missing-${view.slot}.json`, response);
+      assert.equal(await productionHc.getView(view.view, env), false, 'Real pane_not_found means an absent view');
+    }
+    else appDo('pane.close', { pane: view.view.pane });
+  }
+  const after = JSON.parse(execute('hc', ['get', '--json', b1.provider.address]));
+  assert.equal(after.state, 'live');
+  assert.equal(after.pid, before.pid);
+  assert.deepEqual([after.cols, after.rows], [before.cols, before.rows]);
+  await dispatch(target, 'builder', 1, 3);
+  assert.ok(!agentRows(target.workspace).some(row => row.display_agent.includes('Builder 2')));
+  if (gui) assert.ok(!guiRows(target.space).some(row => row.label.includes('Builder 2')));
+  passed('only-dispatched-slot-reopens', { reopened: 'builder/1', remainsClosed: 'builder/2' });
+  await dispatch(target, 'builder', 2, 4);
+  assert.equal(runtime(project).providers['builder/1'].address, b1.provider.address);
+  const observed = JSON.parse(execute('hc', ['get', '--json', b1.provider.address]));
+  assert.deepEqual([observed.cols, observed.rows], [before.cols, before.rows]);
+  passed('close-and-reopen-views', { address: after.address, pid: after.pid, size: [after.cols, after.rows] });
+  crossCoreTouched = true;
+  assert.throws(() => dsq(project, ['status', 'login'], { HC_SESSION: `${name}-other`, HC_SOCKET: path.join(scratch, 'other.sock') }), /core identity|runtime workspace/i);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', b1.provider.address])).pid, before.pid);
+  passed('cross-core-rejected', b1.provider.address);
+  const second = await startTui(secondProject);
+  await attachGui(second);
+  await waitUntil(() => agentRows(target.workspace).every(row => row.display_agent.endsWith('@ a/api'))
+    && agentRows(second.workspace).every(row => row.display_agent.endsWith('@ b/api')), 'Existing and new TUI label disambiguation');
+  if (gui) await waitUntil(() => guiRows(target.space).every(row => row.label.endsWith('@ a/api'))
+    && guiRows(second.space).every(row => row.label.endsWith('@ b/api')), 'Existing and new GUI label disambiguation');
+  save('names.json', { first: agentRows(target.workspace), second: agentRows(second.workspace),
+    guiFirst: gui ? guiRows(target.space) : [], guiSecond: gui ? guiRows(second.space) : [] });
+  passed('same-project-name-disambiguation', ['a/api', 'b/api']);
+  tui(['workspace', 'close', second.workspace]);
+  if (gui) appDo('space.close', { id: second.space, confirmed: true });
+  dsq(secondProject, ['stop', 'login']);
+  await waitUntil(() => agentRows(target.workspace).every(row => row.display_agent.endsWith('@ api')), 'Lifecycle TUI short-name restoration');
+  if (gui) await waitUntil(() => guiRows(target.space).every(row => row.label.endsWith('@ api')), 'Lifecycle GUI short-name restoration');
+  save('lifecycle-name-restoration.json', { tui: agentRows(target.workspace), gui: gui ? guiRows(target.space) : [] });
+  passed('lifecycle-short-name-restoration', 'Closing native views then stopping workers refreshes names without stopping either Lead');
+  if (gui) {
+    const output = execute('herdr-app', ['shot', path.join(evidence, 'gui.png')]);
+    save('gui-shot.json', { path: output.trim() });
+    for (const view of Object.values(runtime(project).views).filter(view => view.frontend.kind === 'gui')) {
+      appDo('agent.focus', { terminal: view.view.terminal });
+      const status = app(['status']);
+      assert.equal(status.focused_pane, view.view.pane);
+      const text = execute('hc', ['read', '--lines', '100', view.view.terminal]);
+      assert.ok(text.includes('READY ' + view.role + '/' + view.slot));
+    }
+    passed('GUI-actual-focus-and-output', 4);
+  }
+  const oldWriter = runtime(project).writer;
+  assert.ok(oldWriter && !oldWriter.revoked, 'The initial TUI writer is active');
+  const lead = runtime(project).providers['lead/1'];
+  const leadBefore = JSON.parse(execute('hc', ['get', '--json', lead.address]));
+  let writePane;
+  if (gui) {
+    dsq(project, ['attach', 'login', '--write'], { HC_TERMINAL_ID: target.launcher });
+  } else {
+    const starter = path.join(scratch, 'write-transfer.mjs');
+    writeFileSync(starter, `import{spawnSync}from'node:child_process';const r=spawnSync(process.execPath,${JSON.stringify([cli, 'attach', 'login', '--write', '--dir', project])},{stdio:'inherit',shell:false});process.exit(r.status??1);`);
+    const tab = tui(['tab', 'create', '--workspace', target.workspace, '--label', 'writer transfer', '--no-focus',
+      '--env', `DSQ_QA_NODE=${process.execPath}`, '--env', `DSQ_QA_START=${starter}`]);
+    writePane = tab.result.root_pane.pane_id;
+    await runInPane(writePane);
+  }
+  await waitUntil(() => {
+    const state = runtime(project);
+    return state.writer && !state.writer.revoked && state.writer.pid !== oldWriter.pid
+      && state.views[state.writer.id]?.target.observe === false;
+  }, 'Explicit write transfer');
+  const newState = runtime(project);
+  const writerView = newState.views[newState.writer.id];
+  assert.equal(writerView.frontend.kind, gui ? 'gui' : 'tui');
+  assert.equal(newState.providers['lead/1'].address, lead.address);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', lead.address])).pid, leadBefore.pid);
+  const former = tui(['pane', 'get', target.pane]).result.pane;
+  assert.equal(former.pane_id, target.pane, 'The original borrowed pane survives takeover');
+  const probe = randomUUID();
+  const input = JSON.stringify({ writer_probe: probe });
+  if (gui) execute('hc', ['send', writerView.view.terminal, input]);
+  else {
+    tui(['pane', 'send-text', writePane, input]);
+    tui(['pane', 'send-keys', writePane, 'enter']);
+  }
+  await waitUntil(() => execute('hc', ['read', '--lines', '100', lead.address]).includes(`WRITER_MARK ${probe}`), 'Input reaches the original Lead through the new writer');
+  save('writer-transfer.json', { oldWriter, writer: newState.writer, viewer: writerView.view,
+    provider: newState.providers['lead/1'], originalPane: former, probe });
+  passed('real-write-transfer', { from: 'tui', to: gui ? 'gui' : 'tui', provider: lead.address, probe });
+  const otherLead = runtime(secondProject).providers['lead/1'];
+  const otherBefore = JSON.parse(execute('hc', ['get', '--json', otherLead.address]));
+  const b2Before = JSON.parse(execute('hc', ['get', '--json', runtime(project).providers['builder/2'].address]));
+  dsq(project, ['worker', 'stop', '--session', 'login', '--role', 'builder', '--slot', '1']);
+  assert.equal(runtime(project).providers['builder/1'], undefined);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', b2Before.address])).pid, b2Before.pid);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', otherLead.address])).pid, otherBefore.pid);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', lead.address])).pid, leadBefore.pid);
+  passed('scoped-stop-preserves-other-roles-and-project', { removed: b1.provider.address, preserved: [b2Before.address, lead.address, otherLead.address] });
+} catch (error) {
+  for (const target of launched) {
+    try {
+      save(`failure-${hash(target.directory).slice(0, 6)}-runtime.json`, runtime(target.directory));
+      cpSync(path.join(sessionDir(target.directory), 'events.jsonl'), path.join(evidence, `failure-${hash(target.directory).slice(0, 6)}-events.jsonl`));
+    } catch { /* A failure before session creation has no session state to capture. */ }
+  }
+  results.push({ test: 'herdr-e2e', status: 'fail', error: String(error), stderr: error.stderr?.toString() });
+  process.exitCode = 1;
+} finally {
+  const cleanup = [];
+  for (const target of launched) {
+    try { dsq(target.directory, ['stop', 'login', '--include-lead']); cleanup.push({ directory: target.directory, stopped: true }); }
+    catch (error) { cleanup.push({ directory: target.directory, error: String(error) }); process.exitCode = 1; }
+  }
+  if (guiProcess) { try { appDo('app.quit', {}); } catch { guiProcess.kill('SIGTERM'); } }
+  if (tuiTouched) { try { tui(['server', 'stop']); } catch (error) { cleanup.push({ tui: String(error) }); process.exitCode = 1; } }
+  if (coreTouched) { try { execute('hc', ['server', 'stop']); } catch (error) { cleanup.push({ core: String(error) }); process.exitCode = 1; } }
+  if (crossCoreTouched) { try { execute('hc', ['server', 'stop'], { HC_SESSION: `${name}-other`, HC_SOCKET: path.join(scratch, 'other.sock') }); } catch (error) { cleanup.push({ crossCore: String(error) }); process.exitCode = 1; } }
+  if (cleanup.some(item => item.error || item.tui || item.core || item.crossCore)) {
+    results.push({ test: 'owned-resource-cleanup', status: 'fail', detail: cleanup });
+  }
+  save('summary.json', { gui, packageVersion: JSON.parse(readFileSync(path.join(repository, 'package.json'), 'utf8')).version,
+    cliSha256: existsSync(cli) ? hash(readFileSync(cli)) : undefined, results, cleanup,
+    pass: results.filter(result => result.status === 'pass').length, fail: results.filter(result => result.status === 'fail').length, skip: 0 });
+  console.log(JSON.stringify({ pass: results.filter(result => result.status === 'pass').length,
+    fail: results.filter(result => result.status === 'fail').length, skip: 0, evidence }, null, 2));
+  if (!process.exitCode && !evidence.startsWith(scratch + path.sep)) rmSync(scratch, { recursive: true, force: true });
+  if (parserRoot) rmSync(parserRoot, { recursive: true, force: true });
+}

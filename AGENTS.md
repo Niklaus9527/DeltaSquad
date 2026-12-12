@@ -1,9 +1,12 @@
 # DeltaSquad repository conventions
 
-Use TypeScript 5, Node.js 20+, and ESM. Keep production code in exactly 12
-`src/**/*.ts` files, targeting 950–1,150 total lines. Runtime dependencies are
-`commander` and `@clack/prompts`; development dependencies are `typescript`,
-`tsup`, and `@types/node`.
+Use TypeScript 5, Node.js 20+, and ESM. Keep production code under `src/`.
+Organize modules by responsibility, with no file or line quotas. Keep related
+logic together and extract shared behavior behind small, testable interfaces.
+Introduce a strategy or factory when it simplifies a real choice of behavior
+or construction. Verify behavior with the approved test matrix and independent
+review. Runtime dependencies are `commander` and `@clack/prompts`. Development
+dependencies are `typescript`, `tsup`, and `@types/node`.
 
 Keep the dependency direction: CLI → setup/doctor/session → config/process
 utilities and the adapter registry → individual adapters. Adapters translate

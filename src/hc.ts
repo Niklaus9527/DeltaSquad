@@ -4,9 +4,11 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 export interface ProcessOptions {
-  cwd?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; timeout?: number;
+  cwd?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; timeout?: number; signal?: AbortSignal;
 }
 export interface ExecResult { ok: boolean; code: number; stdout: string; stderr: string }
+export interface CoreIdentity { id: string; pid: number }
+export const formatCoreIdentity = (core: CoreIdentity) => `${core.id}/pid-${core.pid}`;
 export interface Terminal {
   address: string; labels: Record<string, string>; cwd: string; state: string;
   status?: string; [key: string]: unknown;
@@ -14,6 +16,7 @@ export interface Terminal {
 export interface WorkerInput {
   name: string; cwd: string; labels: Record<string, string>;
   argv: string[]; env: Record<string, string>;
+  parentTerminalId?: string | null;
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const modelFingerprint = (model: string) => hash(model).slice(0, 12);
@@ -40,8 +43,8 @@ export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv = process.
   }
   return undefined;
 }
-export async function binaryCheck(bin: string) {
-  const path = resolveExecutable(bin);
+export async function binaryCheck(bin: string, env = process.env) {
+  const path = resolveExecutable(bin, env);
   return { ok: Boolean(path), path, bin };
 }
 export function resolveCommand(bin: string, args: string[], opts: ProcessOptions = {}): { bin: string; args: string[] } {
@@ -58,7 +61,9 @@ export function resolveCommand(bin: string, args: string[], opts: ProcessOptions
   }
   const target = path.resolve(path.dirname(found), ...targets[0].split(/[/\\]/));
   if (!statSync(target).isFile()) throw new Error(`Missing shim target: ${target}`);
-  return /\.[cm]?js$/i.test(target) ? { bin: process.execPath, args: [target, ...args] } : { bin: target, args };
+  const runtime = resolveExecutable('node', opts.env, platform) || process.execPath;
+  if (/\.(?:cmd|bat)$/i.test(runtime)) throw new Error(`Unsupported Node runtime wrapper: ${runtime}`);
+  return /\.[cm]?js$/i.test(target) ? { bin: runtime, args: [target, ...args] } : { bin: target, args };
 }
 export async function execSafe(bin: string, args: string[], opts: ProcessOptions = {}): Promise<ExecResult> {
   try {
@@ -79,8 +84,8 @@ export async function execSafe(bin: string, args: string[], opts: ProcessOptions
 export async function spawnInteractive(bin: string, args: string[], opts: ProcessOptions = {}): Promise<number> {
   const command = resolveCommand(bin, args, opts);
   return new Promise((resolve, reject) => {
-    const child = spawn(command.bin, command.args, { cwd: opts.cwd, env: opts.env, shell: false, stdio: 'inherit' });
-    child.once('error', reject);
+    const child = spawn(command.bin, command.args, { cwd: opts.cwd, env: opts.env, shell: false, stdio: 'inherit', signal: opts.signal });
+    child.once('error', error => opts.signal?.aborted ? resolve(0) : reject(error));
     child.once('exit', code => resolve(code ?? 1));
   });
 }
@@ -104,6 +109,13 @@ class HcError extends Error {
   constructor(command: string, readonly result: ExecResult) {
     super(`hc ${command} failed (${result.code}): ${diagnostics(result)}`);
   }
+}
+export function isTerminalNotFound(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !('result' in error)) return false;
+  const result = error.result as Partial<ExecResult> | null;
+  return Boolean(result && result.ok === false && result.code === 3
+    && typeof result.stdout === 'string' && typeof result.stderr === 'string'
+    && expectedTerminalError(result as ExecResult, false));
 }
 export class HcClient {
   readonly env: NodeJS.ProcessEnv;
@@ -130,31 +142,71 @@ export class HcClient {
       if (!address) throw new Error('hc ls returned a terminal without an address');
       try { terminals.push(await this.getTerminal(address)); }
       catch (error) {
-        if (!(error instanceof HcError && expectedTerminalError(error.result, false))) throw error;
+        if (!isTerminalNotFound(error)) throw error;
       }
     }
     return terminals.filter(t => Object.entries(filters).every(([k, v]) => t.labels[k] === v));
   }
   async runWorker(input: WorkerInput): Promise<Terminal> {
     if (!input.argv.length) throw new Error('Worker command is empty');
-    for (const [key, value] of Object.entries(input.env)) {
+    const inheritedPathKey = Object.keys(this.env).find(key => key.toUpperCase() === 'PATH');
+    const builtPathKey = Object.keys(input.env).find(key => key.toUpperCase() === 'PATH');
+    const childEnv: Record<string, string> = { ...input.env };
+    const childPath = builtPathKey ? input.env[builtPathKey] : inheritedPathKey ? this.env[inheritedPathKey] : undefined;
+    if (childPath !== undefined) {
+      for (const key of Object.keys(childEnv).filter(key => key.toUpperCase() === 'PATH')) delete childEnv[key];
+      childEnv.PATH = childPath;
+    }
+    for (const [key, value] of Object.entries(childEnv)) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes('\0')) {
         throw new Error('Invalid worker environment');
       }
     }
-    const command = resolveCommand(input.argv[0], input.argv.slice(1), { env: { ...this.env, ...input.env }, cwd: input.cwd });
+    const command = resolveCommand(input.argv[0], input.argv.slice(1), { env: { ...this.env, ...childEnv }, cwd: input.cwd });
     let argv = [command.bin, ...command.args];
-    if (Object.keys(input.env).length) {
+    if (Object.keys(childEnv).length) {
       argv = process.platform === 'win32'
-        ? [process.execPath, '-e', `const{spawnSync}=require('node:child_process');const[e,,b,...a]=process.argv.slice(1);const r=spawnSync(b,a,{env:{...process.env,...JSON.parse(e)},stdio:'inherit',shell:false});process.exit(r.status??1)`, JSON.stringify(input.env), '--', ...argv]
-        : ['env', ...Object.entries(input.env).map(([k, v]) => `${k}=${v}`), ...argv];
+        ? [process.execPath, '-e', `const { spawnSync } = require('node:child_process');
+const [encoded, , executable, ...args] = process.argv.slice(1);
+const environment = { ...process.env };
+for (const [key, value] of Object.entries(JSON.parse(encoded))) {
+  for (const existing of Object.keys(environment)) {
+    if (existing.toUpperCase() === key.toUpperCase()) delete environment[existing];
+  }
+  environment[key] = value;
+}
+const result = spawnSync(executable, args, { env: environment, stdio: 'inherit', shell: false });
+process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
+        : ['env', ...Object.entries(childEnv).map(([k, v]) => `${k}=${v}`), ...argv];
     }
     const raw = await this.call([
       'run', '--bg', '--json', '--outlive-parent', '--name', input.name, '--cwd', input.cwd,
+      ...(input.parentTerminalId === null ? ['--no-parent'] : input.parentTerminalId ? ['--parent', input.parentTerminalId] : []),
       ...Object.entries(input.labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]), '--', ...argv
     ]);
     const started = terminal(raw as Record<string, unknown>, input.name);
     return this.getTerminal(started.address);
+  }
+  async coreIdentity(): Promise<CoreIdentity> {
+    const status = await this.call(['server', 'status', '--json']) as { core?: { id?: string }; pid?: number };
+    if (typeof status.core?.id !== 'string' || !status.core.id || !Number.isInteger(status.pid) || status.pid! <= 0) throw new Error('Core identity is unavailable');
+    return { id: status.core.id, pid: status.pid! };
+  }
+  async runRole(input: WorkerInput, parent?: string): Promise<Terminal> {
+    return this.runWorker({ ...input, parentTerminalId: parent ?? null });
+  }
+  async sendAssignment(address: string, message: string, timeoutMs = Number(this.env.DELTASQUAD_DISPATCH_TIMEOUT_MS) || 600000): Promise<ExecResult> {
+    return execSafe('hc', ['send', '--json',
+      ...(timeoutMs > 0 ? ['--wait', '--timeout', String(Math.max(10, Math.floor(timeoutMs / 1000)))] : []), address, message],
+    { env: this.env, timeout: timeoutMs > 0 ? timeoutMs + 15000 : 20000 });
+  }
+  async readOutput(address: string): Promise<string> {
+    const result = await execSafe('hc', ['read', '--lines', '1000', address], { env: this.env });
+    if (!result.ok) throw new HcError('read', result);
+    return result.stdout;
+  }
+  async attach(address: string, observe = true, signal?: AbortSignal): Promise<number> {
+    return spawnInteractive('hc', ['attach', ...(observe ? ['--observe'] : []), address], { env: this.env, signal });
   }
   async killAndRemove(address: string): Promise<void> {
     const failures: string[] = [];
@@ -163,5 +215,225 @@ export class HcClient {
       if (!result.ok && !expectedTerminalError(result, command === 'kill')) failures.push(`${command} failed (${result.code}): ${diagnostics(result)}`);
     }
     if (failures.length) throw new Error(`hc cleanup failed: ${failures.join('; ')}`);
+  }
+}
+
+export interface Frontend {
+  kind: 'tui' | 'gui'; endpoint: string; container: string; caller: string; session?: string;
+}
+export interface ViewRecord {
+  context: Frontend; tab: string; pane: string; terminal: string; marker: string; managed: boolean;
+  argv?: string[]; created?: number; processId?: number;
+}
+export interface ViewerTarget {
+  address: string; instance: string; core: string; observe?: boolean; marker?: string; label?: string;
+}
+type UiObject = Record<string, any>;
+class FrontendError extends Error {
+  constructor(readonly context: Frontend, readonly operation: string, readonly result: ExecResult) {
+    super(`Herdr ${context.kind} operation failed: ${diagnostics(result)}`);
+  }
+}
+function missingPane(error: unknown): boolean {
+  if (!(error instanceof FrontendError) || error.context.kind !== 'tui' || error.result.code !== 1) return false;
+  const id = error.operation === 'pane get' ? 'cli:pane:get'
+    : error.operation === 'pane process-info' ? 'cli:pane:process_info' : undefined;
+  if (!id) return false;
+  const outputs = [error.result.stdout, error.result.stderr].filter(output => output.trim());
+  return outputs.length > 0 && outputs.every(output => {
+    try {
+      const response = JSON.parse(output);
+      return response.id === id && response.error?.code === 'pane_not_found';
+    } catch { return false; }
+  });
+}
+function frontendEnv(context: Frontend, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, ...(context.kind === 'gui' ? { HERDR_APP_HOME: context.endpoint }
+    : { HERDR_SOCKET_PATH: context.endpoint, HERDR_ENV: '1' }) };
+}
+async function frontendCall(context: Frontend, args: string[], env = process.env): Promise<UiObject> {
+  const prefix = context.kind === 'tui' && context.session ? ['--session', context.session] : [];
+  const result = await execSafe(context.kind === 'tui' ? 'herdr' : 'herdr-app', [...prefix, ...args], { env: frontendEnv(context, env) });
+  if (!result.ok) throw new FrontendError(context, args.slice(0, 2).join(' '), result);
+  if (!result.stdout.trim()) return {};
+  return JSON.parse(result.stdout);
+}
+function guiTabs(snapshot: UiObject): UiObject[] {
+  return (snapshot.spaces ?? []).flatMap((space: UiObject) => (space.tabs ?? []).map((tab: UiObject) => ({ ...tab, space: space.id })));
+}
+async function awaitViewProcess(read: () => Promise<number | undefined>): Promise<number> {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const pid = await read();
+    if (pid) return pid;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error('Role viewer did not enter the expected foreground process');
+}
+export async function detectFrontend(env = process.env): Promise<Frontend | undefined> {
+  if (env.HERDR_ENV === '1') {
+    if (!env.HERDR_SOCKET_PATH || !env.HERDR_PANE_ID || !env.HERDR_WORKSPACE_ID) throw new Error('Incomplete Herdr TUI caller identity');
+    const context: Frontend = { kind: 'tui', endpoint: env.HERDR_SOCKET_PATH, container: env.HERDR_WORKSPACE_ID,
+      caller: env.HERDR_PANE_ID, ...(env.HERDR_SESSION ? { session: env.HERDR_SESSION } : {}) };
+    const pane = (await frontendCall(context, ['pane', 'get', context.caller], env)).result?.pane;
+    if (pane?.workspace_id !== context.container) throw new Error('Herdr TUI caller workspace mismatch');
+    return context;
+  }
+  if (!env.HC_TERMINAL_ID) return undefined;
+  const endpoint = env.HERDR_APP_HOME || path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || env.USERPROFILE || '', '.config'), 'herdr-app');
+  const context: Frontend = { kind: 'gui', endpoint, container: '', caller: env.HC_TERMINAL_ID };
+  const result = await execSafe('herdr-app', ['ls'], { env: frontendEnv(context, env) });
+  if (!result.ok) return undefined;
+  const tab = guiTabs(JSON.parse(result.stdout)).find(tab => tab.terminals?.some((terminal: UiObject) => terminal.terminal === context.caller));
+  return tab ? { ...context, container: tab.space } : undefined;
+}
+export async function createView(context: Frontend, input: { label: string; argv: string[]; marker: string; useCaller?: boolean }, env = process.env): Promise<ViewRecord> {
+  if (input.argv.length < 2 || !input.marker || /[\0\r\n\x1b]/.test(input.label)) throw new Error('Invalid role view command or label');
+  if (context.kind === 'gui') {
+    const snapshot = await frontendCall(context, ['ls'], env);
+    if (!snapshot.spaces?.some((space: UiObject) => space.id === context.container)) throw new Error('GUI target space disappeared');
+    const created = await frontendCall(context, ['do', 'tab.new', JSON.stringify({ space: context.container,
+      name: input.label, argv: input.argv, focus: false })], env);
+    const tab = guiTabs(await frontendCall(context, ['ls'], env)).find(tab => tab.id === created.tab && tab.space === context.container);
+    const pane = tab?.terminals?.find((terminal: UiObject) => terminal.terminal === created.terminal);
+    if (!pane?.pane) throw new Error('GUI role view could not be verified');
+    const hc = new HcClient(env);
+    const processId = await awaitViewProcess(async () => {
+      const terminal = await hc.getTerminal(created.terminal);
+      const foreground = terminal.foreground as { argv?: string[]; pid?: number } | undefined;
+      return JSON.stringify(foreground?.argv) === JSON.stringify(input.argv) ? foreground?.pid : undefined;
+    });
+    const terminal = await hc.getTerminal(created.terminal);
+    return { context, tab: created.tab, pane: pane.pane, terminal: created.terminal, marker: input.marker,
+      managed: true, argv: input.argv, created: terminal.created_ms as number, processId };
+  }
+  if (input.useCaller) {
+    const pane = (await frontendCall(context, ['pane', 'get', context.caller], env)).result?.pane;
+    if (pane?.workspace_id !== context.container) throw new Error('TUI caller pane moved');
+    return { context, tab: pane.tab_id, pane: pane.pane_id, terminal: pane.terminal_id, marker: input.marker,
+      managed: false, processId: process.pid };
+  }
+  const variables = { DELTASQUAD_VIEW_NODE: input.argv[0], DELTASQUAD_VIEW_ENTRY: input.argv[1],
+    DELTASQUAD_VIEW_ARGS: Buffer.from(JSON.stringify(input.argv.slice(2))).toString('base64') };
+  const created = await frontendCall(context, ['tab', 'create', '--workspace', context.container, '--label', input.label, '--no-focus',
+    ...Object.entries(variables).flatMap(([key, value]) => ['--env', `${key}=${value}`])], env);
+  const pane = created.result?.root_pane;
+  if (!pane?.pane_id || pane.workspace_id !== context.container) throw new Error('TUI role pane could not be verified');
+  const info = (await frontendCall(context, ['pane', 'process-info', '--pane', pane.pane_id], env)).result?.process_info;
+  const shell = info?.foreground_processes?.find((entry: UiObject) => entry.pid === info.shell_pid)?.name;
+  const posix = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'].includes(shell);
+  const powershell = ['pwsh', 'powershell', 'powershell.exe', 'pwsh.exe'].includes(shell);
+  if (!posix && !powershell) throw new Error(`Unsupported TUI bootstrap shell: ${shell}`);
+  const text = posix ? '"$DELTASQUAD_VIEW_NODE" "$DELTASQUAD_VIEW_ENTRY" _view-env'
+    : '& $env:DELTASQUAD_VIEW_NODE $env:DELTASQUAD_VIEW_ENTRY _view-env';
+  await frontendCall(context, ['pane', 'run', pane.pane_id, text], env);
+  const argv = [input.argv[0], input.argv[1], '_view-env'];
+  const processId = await awaitViewProcess(async () => {
+    const info = (await frontendCall(context, ['pane', 'process-info', '--pane', pane.pane_id], env)).result?.process_info;
+    return info?.foreground_processes?.find((entry: UiObject) => JSON.stringify(entry.argv) === JSON.stringify(argv))?.pid;
+  });
+  await awaitViewProcess(async () => {
+    const current = (await frontendCall(context, ['pane', 'get', pane.pane_id], env)).result?.pane;
+    return current?.agent === 'dsq' && current.display_agent === input.label ? processId : undefined;
+  });
+  return { context, tab: pane.tab_id, pane: pane.pane_id, terminal: pane.terminal_id,
+    marker: input.marker, managed: true, argv, processId };
+}
+export async function getView(view: ViewRecord, env = process.env): Promise<boolean> {
+  if (view.context.kind === 'gui') {
+    const tab = guiTabs(await frontendCall(view.context, ['ls'], env)).find(tab => tab.id === view.tab && tab.space === view.context.container);
+    if (!tab?.terminals?.some((terminal: UiObject) => terminal.pane === view.pane && terminal.terminal === view.terminal)) return false;
+    const terminal = await new HcClient(env).getTerminal(view.terminal);
+    const foreground = terminal.foreground as { pid?: number; argv?: string[] } | undefined;
+    return terminal.created_ms === view.created && foreground?.pid === view.processId
+      && JSON.stringify(foreground?.argv) === JSON.stringify(view.argv);
+  }
+  try {
+    const pane = (await frontendCall(view.context, ['pane', 'get', view.pane], env)).result?.pane;
+    if (pane?.terminal_id !== view.terminal || pane.workspace_id !== view.context.container || pane.tab_id !== view.tab) return false;
+    const info = (await frontendCall(view.context, ['pane', 'process-info', '--pane', view.pane], env)).result?.process_info;
+    return info?.foreground_processes?.some((entry: UiObject) => entry.pid === view.processId
+      && (!view.managed || JSON.stringify(entry.argv) === JSON.stringify(view.argv))) ?? false;
+  } catch (error) {
+    if (missingPane(error)) return false;
+    throw error;
+  }
+}
+export async function renameView(view: ViewRecord, label: string, env = process.env): Promise<void> {
+  if (!await getView(view, env)) throw new Error('View ownership changed before rename');
+  if (view.context.kind === 'gui') await frontendCall(view.context, ['do', 'tab.rename', JSON.stringify({ id: view.tab, name: label })], env);
+  else await frontendCall(view.context, ['pane', 'report-metadata', view.pane, '--source', `${view.marker}-display`,
+    '--applies-to-source', view.marker, '--display-agent', label, '--seq', String(Date.now())], env);
+}
+export async function closeView(view: ViewRecord, env = process.env): Promise<void> {
+  if (!await getView(view, env)) throw new Error('View ownership changed before close');
+  if (view.context.kind === 'gui') await frontendCall(view.context, ['do', 'pane.close', JSON.stringify({ pane: view.pane })], env);
+  else if (view.managed) await frontendCall(view.context, ['pane', 'close', view.pane], env);
+  else await frontendCall(view.context, ['pane', 'release-agent', view.pane, '--source', view.marker, '--agent', 'dsq'], env);
+}
+export async function runViewer(target: ViewerTarget, frontend?: Frontend, observe = true, signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted) return 0;
+  const hc = new HcClient();
+  const targetCore = target.core.split('/pid-')[0];
+  if ((await hc.coreIdentity()).id !== targetCore) throw new Error('Viewer core identity mismatch');
+  const initial = await hc.getTerminal(target.address);
+  if (initial.labels.ds_instance !== target.instance) throw new Error('Viewer provider instance mismatch');
+  const context = frontend ?? await detectFrontend();
+  const source = target.marker || `dsq-${process.pid}`;
+  let seq = 0;
+  let previous = '';
+  let failed = false;
+  let active = true;
+  const report = async () => {
+    let terminal: Terminal;
+    try {
+      terminal = await hc.getTerminal(target.address);
+      if (terminal.labels.ds_instance !== target.instance) throw new Error('Viewer target identity changed');
+    } catch (error) {
+      if ((await hc.coreIdentity()).id !== targetCore) throw new Error('Viewer core identity changed');
+      throw error;
+    }
+    if (!active) return;
+    const state = terminal.status || 'unknown';
+    if (state === previous) return;
+    previous = state;
+    if (context?.kind === 'tui') {
+      const lifecycle = state === 'done' ? 'idle' : state === 'error' ? 'blocked' : state;
+      await frontendCall(context, ['pane', 'report-agent', context.caller, '--source', source,
+        '--agent', 'dsq', '--state', ['idle', 'working', 'blocked'].includes(lifecycle) ? lifecycle : 'unknown', '--seq', String(++seq)]);
+      if (target.label && seq === 1) await frontendCall(context, ['pane', 'report-metadata', context.caller,
+        '--source', `${source}-display`, '--applies-to-source', source, '--display-agent', target.label, '--seq', String(Date.now())]);
+    } else if (['idle', 'working', 'done', 'blocked', 'error'].includes(state)) {
+      process.stdout.write(`\x1b]7501;state=${state}:app=dsq-view\x1b\\`);
+    } else {
+      process.stdout.write('\x1b]7501;state=clear\x1b\\\r\nDSQ viewer: provider status is unknown. This GUI cannot list unknown-status providers in Agents.\r\n');
+    }
+  };
+  await report();
+  const command = resolveCommand('hc', ['attach', ...((target.observe ?? observe) ? ['--observe'] : []), target.address]);
+  const child = spawn(command.bin, command.args, { stdio: 'inherit', shell: false, signal });
+  let reporting = false;
+  const timer = setInterval(() => {
+    if (reporting) return;
+    reporting = true;
+    void report().catch(error => {
+      failed = true;
+      console.error(String(error));
+      child.kill('SIGTERM');
+      clearInterval(timer);
+    }).finally(() => { reporting = false; });
+  }, 1000);
+  try {
+    const code = await new Promise<number>((resolve, reject) => {
+      child.once('error', error => signal?.aborted ? resolve(0) : reject(error));
+      child.once('exit', code => resolve(code ?? 1));
+    });
+    return code || (failed ? 1 : 0);
+  }
+  finally {
+    active = false;
+    clearInterval(timer);
+    if (context?.kind === 'tui') await frontendCall(context, ['pane', 'release-agent', context.caller,
+      '--source', source, '--agent', 'dsq', '--seq', String(++seq)]).catch(() => {});
   }
 }
