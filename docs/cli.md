@@ -161,8 +161,13 @@ Choose either `--gate` or `--lightweight` for each request. By default
 `request-approval` prints the complete approval command, including the
 current executable and project path. Add `--json` to
 `request-approval` for its `id`, `gate`, `digest`, `summary` and `approved`
-flag. Each new request supersedes the pending one. A lightweight request
-still requires both documents, a plan, checks, independent review and Gate 3.
+flag. Only a successfully created request supersedes a pending one.
+
+Replace the default `01-requirements.md` before Gate 1 and `02-design.md`
+before Gate 2. Use `--lightweight` only after editing both. Rejection for
+a default draft writes no request snapshot and leaves any pending request
+intact. [Edit the named drafts and request again](troubleshooting.md#an-approval-is-missing-or-stale).
+Lightweight still requires a plan, checks, independent review and Gate 3.
 
 In a **separate interactive terminal** in the same project, inspect the
 request ID and summary. Type `APPROVE` only to accept. DeltaSquad rejects

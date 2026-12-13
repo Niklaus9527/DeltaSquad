@@ -48,7 +48,7 @@ flowchart LR
 
 ### Future browser client and local service
 
-In v0.6.0, the CLI runs the workflow and approvals require a separate
+In v0.7.0, the CLI runs the workflow and approvals require a separate
 interactive terminal. A future browser client would let you work with the
 Advisor, inspect changes and confirm decisions through a service running
 on your machine.
@@ -155,6 +155,11 @@ sequenceDiagram
     User->>CLI: Confirm the exact candidate
     CLI->>State: Recompute and record acceptance if still valid
 ```
+
+For Gates 1 and 2 and lightweight approval, the [approval module](src/control/approvals.ts)
+checks drafts against the session templates when creating, previewing or
+confirming a pending request. Only this comparison normalizes CRLF and trims
+outer whitespace. Historical decisions retain their original snapshots.
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
 document contents. Gate 1 resets prior design and lightweight approval.

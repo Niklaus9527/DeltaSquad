@@ -50,13 +50,22 @@ provider's CLI. Update the plan and renew approval after a role change.
 
 ## An approval is missing or stale
 
+If the CLI reports a default draft, ask the Advisor to replace the named
+placeholder with the agreed requirements or design and request approval
+again. A request left pending with a default draft before v0.7.0 cannot
+be confirmed. Look for `staleRequest` in `dsq status feature-search --json`.
+
+If an earlier Gate 1 approved the default draft, edit `01-requirements.md`
+and obtain fresh Gate 1 approval before requesting Gate 2 again. Existing
+decisions remain readable. Even whitespace edits can invalidate them.
+
 Ask the Advisor to request a new decision. Under the standard workflow,
 changed requirements need fresh Gates 1 and 2. A revised design,
 `plan.json` or saved role choice needs a new Gate 2. After a lightweight
 approval, request another lightweight decision or restart at Gate 1.
 
-Check `approvals.pending.id` in `dsq status feature-search --json`. Each
-request supersedes the pending one. Run the matching approval command in
+Check `approvals.pending.id` in `dsq status feature-search --json`. A failed
+draft check leaves that ID in place. Run the matching approval command in
 your own interactive terminal, inspect the summary and type `APPROVE` only
 if you agree. Leave snapshots and prior decisions intact.
 

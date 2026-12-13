@@ -26,9 +26,18 @@ verification. Expand the examples below to inspect the underlying protocol.
 
 ## Approve the requirements
 
-Agree on one tricky case first. After a search returns no matches, clearing
-the category must keep the keyword. The Advisor records the behavior in
-`01-requirements.md` and requests Gate 1.
+The Advisor first checks project and subdirectory rules, docs, code, tests
+and CI without making changes. If the sort tests already define the price
+order, the Advisor can cite them and focus on the open question. Should
+clearing a category after a search returns no matches keep the keyword?
+Here you decide to keep it. The Advisor records that in `01-requirements.md`
+and requests Gate 1.
+
+In v0.7.0, Gate 1 rejects the default requirements draft. The design can
+wait until Gate 2, which checks the approved requirements, `02-design.md`
+and `plan.json`. Lightweight requests need both drafts edited. A single
+line can suffice. Changing only line endings or outer whitespace leaves
+the placeholder intact. The Advisor can [revise and request again](troubleshooting.md#an-approval-is-missing-or-stale).
 
 Check the executable, project and request ID in the approval command.
 Run it in **your own interactive terminal**. From the same project, the
@@ -42,8 +51,9 @@ dsq approve --session feature-search --request <request-id>
 
 Check the session, request ID, contents and changes from the previous
 decision. Type `APPROVE` only if you agree. Otherwise cancel and ask the
-Advisor to revise the draft and request a new decision. A newer request
-replaces any pending one. Edits during confirmation invalidate the request.
+Advisor to revise the draft and request a new decision. Only a successfully
+created request replaces a pending one. Edits during confirmation invalidate
+the request.
 
 The status output shows the **session directory**. All documents, handoffs,
 reports and check logs below live there, outside the project.
@@ -139,8 +149,9 @@ role: builder
 slot: 1
 files: ["src/search.ts", "tests/search.test.ts"]
 
-Combine both filters without changing sort order. Test clearing one
-filter after a zero-result search. Report the changes and any blockers.
+Check project rules and guidance for src/ and tests/ in DELTASQUAD_PROJECT_DIR.
+Combine both filters without changing sort order. Test clearing one filter
+after a zero-result search. Report the changes and any blockers.
 ```
 
 ```sh
@@ -263,6 +274,7 @@ round: 1
 lens: Filter combinations and empty state
 report: reports/round-1-r1.md
 
+Even from reports/, read the project, src/ and tests/ rules in DELTASQUAD_PROJECT_DIR.
 Check the diff, the test for clearing a filter and the raw test output.
 ```
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, unlinkSync, renameSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, unlinkSync, renameSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -359,6 +359,53 @@ function approvalFixture(f: ReturnType<typeof fixture>, dir: string) {
   writePlan();
   return { ctx, plan, writePlan, request, approve, status };
 }
+
+test('the built CLI reports the v0.7.0 package version', t => {
+  const f = fixture();
+  t.after(f.clean);
+  const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+  assert.equal(version, '0.7.0');
+  assert.equal(f.ok('--version').stdout.trim(), version);
+});
+
+test('CLI placeholder rejection leaves snapshots and the pending request in local status intact', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const ctx: Context = { ...JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8')), dir };
+  const req = path.join(dir, '01-requirements.md'), placeholder = readFileSync(req);
+  const control = path.join(dir, 'control');
+  const files = () => existsSync(control) ? readdirSync(control).sort().map(name => [name, readFileSync(path.join(control, name))]) : [];
+  const status = () => JSON.parse(f.ok('status', 'task', '--json').stdout);
+  const args = ['request-approval', '--session', 'task', '--json'];
+  const reject = (error: RegExp, ...choice: string[]) => {
+    const before = files(), approvals = status().approvals;
+    const attempt = f.run(...args, ...choice);
+    assert.notEqual(attempt.status, 0);
+    assert.match(attempt.stderr, error);
+    assert.deepEqual(status().approvals, approvals);
+    assert.deepEqual(files(), before);
+  };
+  reject(/01-requirements\.md/, '--gate', '1');
+  reject(/01-requirements\.md.*02-design\.md/, '--lightweight');
+  assert.equal(status().approvals.pending, undefined);
+  writeFileSync(req, 'Retain edits.');
+  writeFileSync(path.join(dir, 'plan.json'), JSON.stringify({ ...planTemplate(ctx), files: ['change.ts'],
+    checks: [{ id: 'test', command: 'npm test' }] }));
+  const request = () => JSON.parse(f.ok(...args, '--gate', '1').stdout);
+  const first = request();
+  assert.equal(first.approved, false);
+  assert.equal(status().approvals.gate1, false);
+  confirmApproval(ctx, first.id, undefined, first.digest);
+  const pending = request();
+  reject(/02-design\.md/, '--gate', '2');
+  reject(/02-design\.md/, '--lightweight');
+  assert.equal(status().approvals.pending.id, pending.id);
+  assert.equal(status().staleRequest, undefined);
+  writeFileSync(req, placeholder);
+  assert.match(status().staleRequest, /01-requirements\.md/);
+});
 
 test('M11 approval requests bind exact documents and refuse scripted, managed or legacy decisions', () => {
   const f = fixture();

@@ -22,7 +22,7 @@ type WorkerCommandOptions = Options & { role?: WorkerRole };
 const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.`)
-  .version('0.6.0');
+  .version('0.7.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
