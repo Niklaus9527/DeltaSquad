@@ -40,10 +40,11 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
   const contract = roleContract(role, env);
   const reportDir = path.join(session.dir, 'reports');
   const handoff = role === 'advisor' ? undefined : path.join(session.dir, handoffPath(role, slot));
-  const startup = role === 'advisor'
-    ? `Begin Stage 0 immediately: establish task scope and human-gate state. Read the session's requirements and design.\nPrepare an exact-slot handoff with assignment_id UUID, role, slot and concrete files (or review round/lens/report), and a plan.json. Use ${dsqCommand} request-approval and ask the user to approve the request in an independent terminal. Never approve your own request. Dispatch with ${dsqCommand} dispatch --session ${session.sessionId} --role <builder|reviewer> --slot <n>. This command initializes the role and wraps hc send --wait <worker> with durable intent, identity and UI reconciliation. Optional ${dsqCommand} worker start only prewarms a waiting process. Reviewer assignments require round, slot, review lens, and exact report path.`
-    : `Worker startup only: load the role contract and await Advisor dispatch via hc send --wait.\nRole: ${role}\nSlot: ${slot}\nHandoff path: ${handoff}\nDo not edit source or write reports on startup, even if this handoff exists. Read the assignment only after explicit dispatch.\nRemain in this interactive session while waiting; do not exit for lack of an assignment.\nThe dispatch and handoff must agree on scope; Reviewer assignments require round, slot, review lens, and exact report path.`;
-  const prompt = `${contract.text}\n\nWorkspace: ${workspace}\nSession: ${session.sessionId}\nSession directory: ${session.dir}\nReport directory: ${reportDir}\n${startup}\n`;
+  const prompt = [
+    contract.text, `Workspace: ${workspace}`, `Session: ${session.sessionId}`, `Session directory: ${session.dir}`,
+    `Report directory: ${reportDir}`, `Role: ${role}`, `CLI: ${selected.cli} (${selected.isolation})`,
+    handoff ? `Slot: ${slot}\nHandoff path: ${handoff}` : `DeltaSquad command: ${dsqCommand}`, '',
+  ].join('\n');
   const command = buildAdapterCommand(adapter, { role, mode: ROLE_DEFS[role].mode, writeScope: ROLE_DEFS[role].writeScope,
     model: selected.model, prompt,
     cwd: workspace, workspaceDir: workspace,
@@ -175,6 +176,8 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
         || (parent && runtime.providers['advisor/1']?.instance !== parent.instance)) throw new Error('Provider changed during startup');
       current.address = terminal.address;
       current.phase = 'running';
+      // A recovered launch or a pre-existing process has no attested argv.
+      current.approvalPolicy = built.approvalPolicy;
       appendEvent(session, 'provider_start', { role, slot, address: terminal.address, instance, core: runtime.core });
       return terminal;
     });

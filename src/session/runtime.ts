@@ -52,10 +52,12 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
   }
   return <T>(action: (runtime: Runtime) => Promise<T>) => withStateLock(path.join(session.dir, '.state.lock'), async () => {
     const project = sha256(canonicalWorkspace(session.workspace));
-    const runtime: Runtime = existsSync(runtimePath(session)) ? JSON.parse(readFileSync(runtimePath(session), 'utf8')) : {
+    const saved = existsSync(runtimePath(session)) ? readFileSync(runtimePath(session), 'utf8') : undefined;
+    const runtime: Runtime = saved !== undefined ? JSON.parse(saved) : {
       version: 1, project, coreId: liveCore.id, corePid: liveCore.pid, core: formatCoreIdentity(liveCore),
       stopping: false, providers: {}, assignments: {}, views: {}, frontends: [],
     };
+    let before = saved === undefined ? undefined : JSON.stringify(runtime);
     if (runtime.version !== 1 || runtime.project !== project) throw new Error('Runtime workspace mismatch');
     if (!runtime.coreId && typeof runtime.core === 'string') {
       const legacy = /^(.*)\/pid-(\d+)$/.exec(runtime.core);
@@ -81,9 +83,10 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
       }
       appendEvent(session, 'core_restarted', { coreId: liveCore.id, previousPid, corePid: liveCore.pid });
       persistRuntime(session, runtime);
+      before = JSON.stringify(runtime);
     }
     const result = await action(runtime);
-    persistRuntime(session, runtime);
+    if (before !== JSON.stringify(runtime)) persistRuntime(session, runtime);
     return result;
   });
 }

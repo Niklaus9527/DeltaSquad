@@ -38,19 +38,21 @@ you learn something new. Track elapsed time separately.
 - Passed / failed / skipped, missed scenarios, severe defects and remaining risk
 - Human minutes for setup, decisions, tool operation, review and repairs
 - Elapsed time, waiting time, model usage and verified cost if available
-- Repeated explanations, manual handoffs, direction corrections, failed starts
+- Repeated explanations, terminal switches, worker takeovers, prompts to continue
+- External help, manual reruns, copied results, duplicate dispatches
+- Extra permission decisions and what happened after a refusal
 - Rework after seven days, minutes and reopened defects
 - Would I choose this workflow again for a similar task? Why?
 - One change to try next, and the observation that would justify keeping it
 ```
 
-When using v0.6.0 to work on v0.7.0, record v0.6.0 as the running
-version and v0.7.0 as the target. Focus on one question at a time.
+For example, when using v0.8.0 to build v0.9.0, record v0.8.0 as the
+running version. Focus on one question at a time.
 
 | Target | What to look for |
 | --- | --- |
 | v0.7.0 | Which open question changed the plan before implementation? What had to be explained twice? |
-| v0.8.0 | Which acceptance criteria had current, independently checkable evidence? What did the human still have to verify? |
+| v0.8.0 | Could you stay in the Advisor view through acceptance? Which checks or decisions still needed outside help? |
 | v0.9.0 | After a break or a change of plan, which decisions survived? What work was repeated or delivered twice? |
 
 For comparisons, use similar tasks with the same acceptance checks, starting

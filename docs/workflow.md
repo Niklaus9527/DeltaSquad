@@ -21,8 +21,8 @@ Tell the **α Advisor** what you need.
 | Gate 2 · Is this a sound plan? | The Advisor proposes files, role choices, checks and review criteria. |
 | Gate 3 · Can I accept the result? | The Advisor presents the β Builder's changes, the checks and the γ Reviewer's independent assessment of the same revision. |
 
-You run the approval commands. The Advisor handles dispatch and coordinates
-verification. Expand the examples below to inspect the underlying protocol.
+You decide at each gate. The Advisor handles dispatch, verification and
+review. Expand the examples below to inspect the underlying protocol.
 
 ## Approve the requirements
 
@@ -33,36 +33,29 @@ clearing a category after a search returns no matches keep the keyword?
 Here you decide to keep it. The Advisor records that in `01-requirements.md`
 and requests Gate 1.
 
-In v0.7.0, Gate 1 rejects the default requirements draft. The design can
+Gate 1 rejects the default requirements draft. The design can
 wait until Gate 2, which checks the approved requirements, `02-design.md`
 and `plan.json`. Lightweight requests need both drafts edited. A single
 line can suffice. Changing only line endings or outer whitespace leaves
 the placeholder intact. The Advisor can [revise and request again](troubleshooting.md#an-approval-is-missing-or-stale).
 
-Check the executable, project and request ID in the approval command.
-Run it in **your own interactive terminal**. From the same project, the
-short form is shown below. Replace `<request-id>` with the current ID.
-Use the same procedure at each gate.
+In a writable Advisor view on macOS or Linux, choose **View details** to
+inspect the frozen request. Use ← and → to page through long documents.
+**Approve and continue** returns the decision to the waiting Advisor.
+**Return to discussion** withdraws this request so you can revise the
+proposal. Esc leaves the decision pending. If no prompt appears, see
+[approval options](cli.md#record-decisions-and-dispatch-work).
 
-```text
-dsq status feature-search --local
-dsq approve --session feature-search --request <request-id>
-```
-
-Check the session, request ID, contents and changes from the previous
-decision. Type `APPROVE` only if you agree. Otherwise cancel and ask the
-Advisor to revise the draft and request a new decision. Only a successfully
-created request replaces a pending one. Edits during confirmation invalidate
-the request.
-
-The status output shows the **session directory**. All documents, handoffs,
-reports and check logs below live there, outside the project.
+Use `dsq status feature-search --local` to locate the **session directory**.
+The documents, handoffs, reports and logs below live outside the project.
 
 ## Approve the design and plan
 
 The Advisor writes `02-design.md` and completes `plan.json`. At **Gate 2**,
 check the files to change, the models that will handle your code and how
-the squad will verify each case.
+the squad will verify each case. Agree on who can run each check and what
+access it needs. The Advisor can [preflight the checks](#record-checks-for-the-current-candidate)
+without running project code. Resolve gaps before approving.
 
 | Case | Expected behavior |
 | --- | --- |
@@ -73,7 +66,9 @@ the squad will verify each case.
 <details>
 <summary>Inspect a sample plan and its review policy</summary>
 
-The example assumes a project at `/work/shop` with an `npm test` script.
+This example assumes a trusted project at `/work/shop` with a lockfile
+and an `npm test` script that prints Node.js TAP totals. A [local batch](#trusted-local-checks)
+needs your permission again once the exact candidate is known.
 Keep the actual workspace and role choices from the session template unless
 you explicitly choose different ones.
 
@@ -86,7 +81,14 @@ you explicitly choose different ones.
     "reviewer": { "cli": "claude", "model": "claude-opus-5-5" }
   },
   "checks": [
-    { "id": "unit", "command": "npm test" }
+    {
+      "id": "deps", "action": "local", "counts": false,
+      "argv": ["npm", "ci", "--ignore-scripts"], "command": "npm ci --ignore-scripts"
+    },
+    {
+      "id": "unit", "action": "local", "counts": true,
+      "argv": ["npm", "test"], "command": "npm test"
+    }
   ],
   "review": { "required": true }
 }
@@ -107,8 +109,9 @@ you explicitly choose different ones.
   Missing, unknown or matching sources cannot establish independence.
   Check the declarations against the actual models, including earlier
   Builders on the worktree. A CLI name alone cannot establish provenance.
-- **Checks and review.** Give each command a unique ID. Include at least one
-  mandatory check. Mark an optional one with `"optional": true`. A standard
+- **Checks and review.** Give each check a unique ID. Include at least one
+  mandatory check. Managed actions are mandatory. Reported checks can
+  use `"optional": true` to allow a documented skip. A standard
   plan can explicitly set `review.required` to `false` if it also omits or
   disables `review.differentProvider`.
 
@@ -130,10 +133,9 @@ plan requires a new lightweight decision or both standard gates.
 
 ## Dispatch and recover a Builder
 
-The Builder works on the approved files. Check `dsq status feature-search`
-for pending work and the next step. If the worker times out, ask the Advisor
-to [recover the original assignment](troubleshooting.md#an-assignment-timed-out)
-before sending another.
+The Builder works on the approved files. DeltaSquad sends each assignment
+once and waits for its receipt. If the wait times out, the Advisor can
+[recover the original assignment](troubleshooting.md#an-assignment-timed-out).
 
 <details>
 <summary>Inspect the Builder handoff, dispatch and recovery</summary>
@@ -183,10 +185,71 @@ records the worker's reply. Acceptance still depends on the current files.
 
 ## Record checks for the current candidate
 
-After the Builder finishes, the Advisor captures the code revision
-**before the checks run**. Confirm who ran each check and which revision
-it covered. DeltaSquad records reported results and hashes the logs.
-It cannot verify who ran a command.
+DeltaSquad can run a trusted local batch or one isolated Node test action.
+Choose either mode without a push, a CI service or changes to the Builder's
+permissions. You can also use [reported checks](#reported-checks) alone
+or alongside either mode.
+
+1. For checks that DeltaSquad will run, the Advisor uses
+   `dsq verify --session feature-search --preflight` before Gate 2
+   with your writable view open. This checks the draft's execution conditions
+   without running project code. It cannot guarantee that the checks will work.
+2. After the Builder finishes, the Advisor captures the revision with
+   `dsq candidate --session feature-search` **before running checks**, then
+   uses the returned ID with `dsq verify --session feature-search --candidate <id>`.
+3. DeltaSquad records each result and its log digest. Review can begin once
+   every mandatory check passes for this candidate.
+
+Use a trusted DeltaSquad installation and Node runtime outside the target
+Git worktree. Keep secrets out of the candidate, arguments and logs. Both
+modes require regular files without symlinks, nested repositories or
+submodules. Inputs such as `.env`, `.npmrc` and private keys can block a run.
+
+### Trusted local checks
+
+On macOS and Linux, the writable Advisor view asks once for the exact
+candidate and batch. **Only approve code you trust.** Project scripts can
+access files, credentials and networks available to your OS account. The
+temporary copy keeps build outputs separate but provides no security sandbox.
+Inspect the commands, dependencies and changed scripts before choosing
+**Trust and run this batch**. Declining leaves the checks incomplete.
+
+In the sample plan, DeltaSquad installs dependencies and then runs the tests
+in the same fresh copy. List preparation steps explicitly. Checks start with
+a temporary home and filtered environment, without your existing
+`node_modules` or personal registry settings.
+
+- Each `local` check supplies an `argv` array. Start with the name of a tool
+  on `PATH` outside the worktree. Give each literal argument its own entry.
+  Set `command` to those entries joined with single spaces.
+- Set `counts` to `true` for tests. End stdout with Node.js TAP totals or
+  a JSON line such as `{"passed":12,"failed":0,"skipped":0}`. Missing counts,
+  zero tests and skips cannot pass. Use `false` for setup and build steps.
+- Checks run in order and stop at the first failure. An authorized
+  [retry](troubleshooting.md#an-automatic-check-cannot-run) rebuilds the
+  entire batch in a fresh copy.
+
+### Automatic Node tests
+
+For self-contained Node tests on macOS, the Advisor can propose one
+required action in the plan's `checks` array.
+
+```json
+{ "id": "unit", "action": "node-test", "command": "node --test --test-reporter=tap" }
+```
+
+This fixed action uses a read-only copy and allows writes only to temporary
+storage. It has no installed dependencies, network or socket access. If the
+isolation probe fails, DeltaSquad stops. It never switches to trusted local
+execution automatically.
+
+### Reported checks
+
+For a separate authorized executor, omit `action` and `argv` from that check.
+For example, replace the sample batch with
+`{ "id": "unit", "command": "npm test", "counts": true }` in the checks array
+before approving the plan. Verify the source and tested revision yourself.
+DeltaSquad cannot authenticate the author of imported results.
 
 <details>
 <summary>Inspect a candidate, the check manifest and saved logs</summary>
@@ -282,7 +345,9 @@ Check the diff, the test for clearing a filter and the raw test output.
 dsq dispatch --session feature-search --role reviewer --slot 1
 ```
 
-Dispatch binds the review to a candidate ID. The Reviewer writes the assigned
+All required checks must pass before dispatch. The Reviewer verifies
+`handoffs/evidence-<hash>.json` against the dispatch digest and compares
+the recorded results with the original logs. The Reviewer writes the assigned
 report under `reports/`, including evidence and exactly one `DSQ_REVIEW` line
 matching the dispatch. For a clean review, substitute the actual candidate ID
 in the following example.
@@ -301,6 +366,10 @@ A prose report with only the assignment UUID can be retained as unverified
 history. It cannot satisfy a required review. Check the latest review for
 each lens on this candidate. Compare the report and preserved original
 in `delivery.reports` with the [Reviewer contract](../assets/roles/reviewer.md).
+
+If required evidence changes, request a follow-up for the affected review
+with the complete current evidence. An earlier report remains available
+but cannot establish that the Reviewer examined later results.
 
 </details>
 
@@ -325,11 +394,11 @@ This resumes repairs. The Reviewer still needs to verify the fixes.
 
 ## Accept delivery
 
-The Advisor summarizes the results in `03-review.md`. When `delivery.ready`
-is true in `dsq status feature-search --json`, the Advisor can request
-**Gate 3**. Review the actual changes, original reports, test outputs and
-limitations. If satisfied, run the approval command for this final request.
-Check that `approvals.gate3` is true in the same status output.
+When `delivery.ready` is true in `dsq status feature-search --json`, the
+Advisor can request **Gate 3**. Check the actual changes, original reports,
+test outputs and limitations before accepting. The Advisor's `03-review.md`
+is a summary. The decision binds the code and evidence. A current acceptance
+sets `approvals.gate3` to true.
 
 If the code changes after review, earlier assignments can still show
 `completed` while their evidence becomes stale. For an in-scope edit, capture

@@ -8,7 +8,25 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const metadata = JSON.parse(readFileSync(path.join(source, 'package.json'), 'utf8'));
-const checksum = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+const archive = `${metadata.name}-${metadata.version}.tgz`;
+const installers = ['install.sh', 'install.ps1'];
+const checksum = contents => createHash('sha256').update(contents).digest('hex');
+
+function withTemp(prefix, run) {
+  const directory = mkdtempSync(path.join(tmpdir(), prefix));
+  try {
+    return run(directory);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function npmEnvironment(directory) {
+  return {
+    ...process.env, TMPDIR: directory, TMP: directory, TEMP: directory,
+    npm_config_cache: path.join(directory, 'npm-cache'), npm_config_userconfig: path.join(directory, 'npmrc'),
+  };
+}
 
 export function resolveNpmCli(env = process.env) {
   const nodeDir = path.dirname(process.execPath);
@@ -51,67 +69,74 @@ function execute(binary, args, options = {}) {
   return result.stdout;
 }
 
-export function verifyArtifact(tarball) {
-  const name = path.basename(tarball);
-  assert.equal(name, `${metadata.name}-${metadata.version}.tgz`, 'Unexpected package name or version');
-  const sums = readFileSync(path.join(path.dirname(tarball), 'SHA256SUMS'), 'utf8').trim().split(/\r?\n/);
-  const matching = sums.filter(line => line === `${checksum(tarball)}  ${name}`);
-  assert.equal(matching.length, 1, 'Package checksum missing, duplicated or incorrect');
-  return checksum(tarball);
+export function verifyArtifact(tarball, { release = false } = {}) {
+  assert.equal(path.basename(tarball), archive, 'Unexpected package name or version');
+  const directory = path.dirname(tarball);
+  const sums = readFileSync(path.join(directory, 'SHA256SUMS'), 'utf8').trim().split(/\r?\n/);
+  function verify(name) {
+    const contents = readFileSync(path.join(directory, name));
+    const digest = checksum(contents);
+    const matching = sums.filter(line => line.endsWith(`  ${name}`));
+    assert.deepEqual(matching, [`${digest}  ${name}`], `Invalid or duplicate ${name} checksum`);
+    if (name !== archive) assert.doesNotMatch(contents.toString(), /@[A-Z0-9_]+@/, `Unexpanded ${name} token`);
+    return digest;
+  }
+  const digest = verify(archive);
+  if (release) installers.forEach(verify);
+  return digest;
 }
 
 export function packCandidate(directory) {
   const destination = path.resolve(directory);
   mkdirSync(destination, { recursive: true });
   assert.equal(readdirSync(destination).length, 0, 'Candidate output directory must be empty');
-  const temporary = mkdtempSync(path.join(tmpdir(), 'dsq-pack-'));
-  try {
-    const env = { ...process.env, npm_config_cache: path.join(temporary, 'cache'), npm_config_userconfig: path.join(temporary, 'npmrc') };
+  return withTemp('dsq-pack-', temporary => {
+    const env = npmEnvironment(temporary);
     const output = execute(process.execPath, [resolveNpmCli(), 'pack', '--json', '--pack-destination', destination], { cwd: source, env });
     const entries = JSON.parse(output);
     assert.equal(entries.length, 1, 'Expected exactly one package');
-    const tarball = path.join(destination, entries[0].filename);
-    const digest = checksum(tarball);
+    assert.equal(entries[0].filename, archive, 'Unexpected npm pack output');
+    const tarball = path.join(destination, archive);
+    const digest = checksum(readFileSync(tarball));
+    const sums = [`${digest}  ${archive}`];
     const runtime = JSON.parse(readFileSync(path.join(source, 'assets/install/node.json'), 'utf8'));
     const values = { DSQ_VERSION: metadata.version, DSQ_SHA256: digest, NODE_VERSION: runtime.version };
     for (const [platform, target] of Object.entries(runtime.targets)) values[`NODE_${platform.replaceAll('-', '_').toUpperCase()}_SHA`] = target.sha256;
-    const files = [path.basename(tarball)];
-    for (const name of ['install.sh', 'install.ps1']) {
+    for (const name of installers) {
       const template = readFileSync(path.join(source, 'assets/install', name), 'utf8');
       const text = template.replace(/@([A-Z0-9_]+)@/g, (token, key) => {
         assert.ok(Object.hasOwn(values, key), `Unknown installer token ${token}`);
         return values[key];
       });
       writeFileSync(path.join(destination, name), text, { flag: 'wx' });
-      files.push(name);
+      sums.push(`${checksum(text)}  ${name}`);
     }
-    writeFileSync(path.join(destination, 'SHA256SUMS'), files.map(name => `${checksum(path.join(destination, name))}  ${name}\n`).join(''), { flag: 'wx' });
-    verifyArtifact(tarball);
-    console.log(JSON.stringify({ tarball, sha256: digest }));
-  } finally {
-    rmSync(temporary, { recursive: true, force: true });
-  }
+    writeFileSync(path.join(destination, 'SHA256SUMS'), sums.join('\n') + '\n', { flag: 'wx' });
+    return { tarball, sha256: verifyArtifact(tarball, { release: true }) };
+  });
 }
 
-export function smokeCandidate(input) {
+export function candidatePath(input) {
   const requested = path.resolve(input);
-  const tarball = statSync(requested).isDirectory() ? path.join(requested, `${metadata.name}-${metadata.version}.tgz`) : requested;
-  const digest = verifyArtifact(tarball);
+  return statSync(requested).isDirectory() ? path.join(requested, archive) : requested;
+}
+
+export function smokeCandidate(input, options) {
+  const tarball = candidatePath(input);
+  const sha256 = verifyArtifact(tarball, options);
   const npmCli = resolveNpmCli();
-  const temporary = mkdtempSync(path.join(tmpdir(), 'dsq-package-smoke-'));
-  const prefix = path.join(temporary, 'prefix');
-  const work = path.join(temporary, 'outside-source');
-  mkdirSync(work);
-  const bin = process.platform === 'win32' ? prefix : path.join(prefix, 'bin');
-  const env = {
-    ...process.env, HOME: temporary, USERPROFILE: temporary,
-    XDG_CONFIG_HOME: path.join(temporary, 'config'), XDG_STATE_HOME: path.join(temporary, 'state'),
-    XDG_DATA_HOME: path.join(temporary, 'data'), XDG_RUNTIME_DIR: path.join(temporary, 'runtime'),
-    APPDATA: path.join(temporary, 'roaming'), LOCALAPPDATA: path.join(temporary, 'local'),
-    npm_config_cache: path.join(temporary, 'npm-cache'), npm_config_userconfig: path.join(temporary, 'npmrc'),
-    PATH: [bin, path.dirname(process.execPath), process.env.PATH || ''].join(path.delimiter),
-  };
-  try {
+  return withTemp('dsq-package-smoke-', temporary => {
+    const prefix = path.join(temporary, 'prefix');
+    const work = path.join(temporary, 'outside-source');
+    mkdirSync(work);
+    const bin = process.platform === 'win32' ? prefix : path.join(prefix, 'bin');
+    const env = {
+      ...npmEnvironment(temporary), HOME: temporary, USERPROFILE: temporary,
+      XDG_CONFIG_HOME: path.join(temporary, 'config'), XDG_STATE_HOME: path.join(temporary, 'state'),
+      XDG_DATA_HOME: path.join(temporary, 'data'), XDG_RUNTIME_DIR: path.join(temporary, 'runtime'),
+      APPDATA: path.join(temporary, 'roaming'), LOCALAPPDATA: path.join(temporary, 'local'),
+      PATH: [bin, path.dirname(process.execPath), process.env.PATH || ''].join(path.delimiter),
+    };
     execute(process.execPath, [npmCli, 'install', '--global', '--prefix', prefix, '--no-audit', '--no-fund', tarball], { cwd: work, env });
     const packageDir = process.platform === 'win32' ? path.join(prefix, 'node_modules', metadata.name) : path.join(prefix, 'lib/node_modules', metadata.name);
     const installed = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8'));
@@ -131,19 +156,20 @@ export function smokeCandidate(input) {
     const setup = execute(command.binary, [...command.args, 'setup', '--preset', name, '--yes'], { cwd: work, env });
     assert.match(setup, /Saved:/);
     assert.equal(existsSync(path.join(work, '.workflow')), false);
-    console.log(JSON.stringify({ tarball, sha256: digest, platform: process.platform, node: process.version, version: metadata.version, checks: 6, failedChecks: 0 }));
-  } finally {
-    rmSync(temporary, { recursive: true, force: true });
-  }
+    return { tarball, sha256, platform: process.platform, node: process.version, version: metadata.version, checks: 6, failedChecks: 0 };
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const [, , first, directory] = process.argv;
-  assert.ok(first, 'Usage: node tests/package-smoke.mjs <absolute tarball or directory> | --pack <empty directory>');
+  assert.ok(first, 'Usage: node tests/package-smoke.mjs <tarball or directory> | --pack <empty directory> | --roundtrip');
   if (first === '--pack') {
     assert.ok(directory, 'Packing requires an output directory');
-    packCandidate(directory);
+    console.log(JSON.stringify(packCandidate(directory)));
+  } else if (first === '--roundtrip') {
+    const { tarball, ...result } = withTemp('dsq-roundtrip-', output => smokeCandidate(packCandidate(output).tarball));
+    console.log(JSON.stringify({ archive: path.basename(tarball), ...result, passed: result.checks, failed: result.failedChecks, skipped: 0 }));
   } else {
-    smokeCandidate(first);
+    console.log(JSON.stringify(smokeCandidate(first)));
   }
 }

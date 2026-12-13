@@ -39,7 +39,7 @@
 
 从你常用的[编程工具](docs/adapters.md#built-in-choices)开始。DeltaSquad 支持 Codex CLI、Claude Code、Antigravity（`agy`）和 GitHub Copilot CLI。
 
-支持 macOS、Linux 和 Windows。[通过 npm 安装](docs/getting-started.md)需要 Node.js 20+。
+支持 macOS、Linux 和 Windows。[通过 npm 安装](docs/getting-started.md)需要 Node.js 24+。
 下文使用 v0.6.0+ 的角色名和参数。[从源码运行](docs/getting-started.md#try-the-source-build)时，将 `dsq` 替换为 `node /绝对路径/dist/cli.js`。
 
 1. 如果安装脚本没有打开向导，运行 `dsq setup`，选择 **Terminal → Custom per-role**。
@@ -53,10 +53,11 @@ dsq doctor
 dsq start feature-search
 ```
 
-可以试试上面的需求。在 v0.7.0 中，Advisor 会先核对项目约定、代码和测试，标明已有结论的出处，在开工前请你确认尚未明确的行为。其他角色按需启动。
+可以试试上面的需求。Advisor 会先核对项目约定、代码和测试，标明已有结论的出处，在开工前请你确认尚未明确的行为。其他角色按需启动。
 
-每次需要你决定时，Advisor 会给出完整审批命令。在**另一个交互终端**里核对项目、请求 ID 和变更内容，
-同意后再输入 `APPROVE`。[小而可逆的改动](docs/workflow.md#lightweight-alternative)可以合并需求和方案两次确认，仍需检查、独立审查和最终验收。
+在 v0.8.0 中，支持此功能的 POSIX 交互终端会在可写的 Advisor 窗口显示审批选项。你可以**通过并继续、查看详情或返回讨论**。
+若当前窗口无法安全接收选择，可在[独立终端审批](docs/cli.md)。
+[小而可逆的改动](docs/workflow.md#lightweight-alternative)可以合并需求和方案两次确认，仍需检查、独立审查和最终验收。
 
 ## 随时回来继续
 

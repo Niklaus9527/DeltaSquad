@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { sha256 } from './shared/hash.js';
 import { roleIds } from './config.js';
@@ -83,13 +83,24 @@ export async function execSafe(bin: string, args: string[], opts: ProcessOptions
     return { ok: false, code: 1, stdout: '', stderr: String(error) };
   }
 }
-export async function spawnInteractive(bin: string, args: string[], opts: ProcessOptions = {}): Promise<number> {
-  const command = resolveCommand(bin, args, opts);
+// An abort emits "error" before the process has released the TTY. Never let
+// another reader take over until the actual child has closed its descriptors.
+function closed(child: ChildProcess, signal?: AbortSignal): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command.bin, command.args, { cwd: opts.cwd, env: opts.env, shell: false, stdio: 'inherit', signal: opts.signal });
-    child.once('error', error => opts.signal?.aborted ? resolve(0) : reject(error));
-    child.once('exit', code => resolve(code ?? 1));
+    let failure: Error | undefined;
+    child.once('error', error => { if (!signal?.aborted || error.name !== 'AbortError') failure = error; });
+    child.once('close', code => {
+      if (failure) return reject(failure);
+      // SIGTERM without a graceful exit is fine on lease loss, but cannot
+      // prove restoration of the terminal for a same-window approval.
+      resolve(code ?? (signal?.aborted && signal.reason !== 'handoff' ? 0 : 1));
+    });
   });
+}
+export async function spawnInteractive(bin: string, args: string[], opts: ProcessOptions = {}): Promise<number> {
+  if (opts.signal?.aborted) return 0;
+  const command = resolveCommand(bin, args, opts);
+  return closed(spawn(command.bin, command.args, { cwd: opts.cwd, env: opts.env, shell: false, stdio: 'inherit', signal: opts.signal }), opts.signal);
 }
 function terminal(raw: Record<string, unknown>, fallback = ''): Terminal {
   const value = (raw.terminal ?? raw) as Record<string, unknown>;
@@ -107,7 +118,7 @@ function expectedTerminalError(result: ExecResult, finished: boolean): boolean {
   });
   return kinds.length > 0 && kinds.every(kind => (result.code === 3 && kind === 'not_found') || (finished && result.code === 11 && kind === 'finished'));
 }
-class HcError extends Error {
+export class HcError extends Error {
   constructor(command: string, readonly result: ExecResult) {
     super(`hc ${command} failed (${result.code}): ${diagnostics(result)}`);
   }
@@ -197,10 +208,14 @@ process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
   async runRole(input: WorkerInput, parent?: string): Promise<Terminal> {
     return this.runWorker({ ...input, parentTerminalId: parent ?? null });
   }
-  async sendAssignment(address: string, message: string, timeoutMs = Number(this.env.DELTASQUAD_DISPATCH_TIMEOUT_MS) || 600000): Promise<ExecResult> {
-    return execSafe('hc', ['send', '--json',
-      ...(timeoutMs > 0 ? ['--wait', '--timeout', String(Math.max(10, Math.floor(timeoutMs / 1000)))] : []), address, message],
-    { env: this.env, timeout: timeoutMs > 0 ? timeoutMs + 15000 : 20000 });
+  async sendAssignment(address: string, message: string): Promise<ExecResult> {
+    return execSafe('hc', ['send', '--json', address, message], { env: this.env });
+  }
+  async waitForOutput(address: string, timeoutMs: number): Promise<void> {
+    // This signal only covers output after the wait starts. Always re-read the terminal.
+    await execSafe('hc', ['wait', '--json', '--output', 'DSQ_RESULT',
+      '--timeout', String(Math.max(1, Math.floor(timeoutMs / 1000))), address],
+    { env: this.env, timeout: Math.ceil(timeoutMs) });
   }
   async readOutput(address: string): Promise<string> {
     const result = await execSafe('hc', ['read', '--lines', '1000', address], { env: this.env });
@@ -412,6 +427,7 @@ export async function runViewer(target: ViewerTarget, frontend?: Frontend, obser
     }
   };
   await report();
+  if (signal?.aborted) return 0;
   const command = resolveCommand('hc', ['attach', ...((target.observe ?? observe) ? ['--observe'] : []), target.address]);
   const child = spawn(command.bin, command.args, { stdio: 'inherit', shell: false, signal });
   let reporting = false;
@@ -426,10 +442,7 @@ export async function runViewer(target: ViewerTarget, frontend?: Frontend, obser
     }).finally(() => { reporting = false; });
   }, 1000);
   try {
-    const code = await new Promise<number>((resolve, reject) => {
-      child.once('error', error => signal?.aborted ? resolve(0) : reject(error));
-      child.once('exit', code => resolve(code ?? 1));
-    });
+    const code = await closed(child, signal);
     return code || (failed ? 1 : 0);
   }
   finally {

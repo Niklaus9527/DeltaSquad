@@ -1,11 +1,13 @@
 import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { roleIds, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, isTerminalNotFound, type Terminal } from './hc.js';
+import { HcClient, HcError, isTerminalNotFound, type Terminal } from './hc.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline, sealReport } from './control/evidence.js';
 import { dispatchScope, prepareDispatch, readHandoff } from './dispatch.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
+import { escapeTerminalText } from './shared/validation.js';
 import { collectReceipt, reportMatches } from './receipts.js';
 import { appendEvent, isLive } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider } from './session/runtime.js';
@@ -64,10 +66,12 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const key = providerKey(role, slot);
   const handoff = readHandoff(session, role, slot);
   const { id, report, round, lens } = handoff;
+  const configured = Number((options.env ?? hc.env ?? process.env).DELTASQUAD_DISPATCH_TIMEOUT_MS);
+  const timeout = options.noWait ? 0 : options.timeoutMs ?? (Number.isSafeInteger(configured) && configured > 0 ? configured : 600000);
   // Collect previously sent work even if the next task would require fresh approval.
   const prior = existsSync(runtimePath(session))
     ? existingTask(JSON.parse(readFileSync(runtimePath(session), 'utf8')), handoff) : undefined;
-  if (prior) return recoverAssignment(session, id, hc);
+  if (prior) return recoverAssignment(session, id, hc, timeout);
   const builderId = role === 'builder' ? id : undefined;
   const approval = approvedPlan(session, builderId);
   function recheckApproval(when: string) {
@@ -95,17 +99,18 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (report && tasks.some(a => a.report === report && a.state !== 'failed')) throw new Error('Use a fresh review round and report path');
     ensureBaseline(session, fresh);
     if (role === 'builder') assertCanBuild(session, fresh);
-    const candidateId = role === 'reviewer' ? captureCandidate(session, fresh).id : undefined;
+    const candidate = role === 'reviewer' ? captureCandidate(session, fresh) : undefined;
     // Baseline and candidate capture can run Git while the drafts remain editable.
-    const prepared = prepareDispatch(session, handoff, recheckApproval('during reservation'), candidateId);
+    const prepared = prepareDispatch(session, handoff, recheckApproval('during reservation'), candidate);
     runtime.assignments[id] = { id, role, slot, digest: handoff.hash, scope, workspace, approvalId: approval.id,
-      builderProvider: role === 'builder' ? plan.roles.builder.provider : undefined, candidateId, report, round, lens,
+      builderProvider: role === 'builder' ? plan.roles.builder.provider : undefined, candidateId: candidate?.id, report, round, lens,
       owner: process.pid, state: 'preparing' };
     return prepared;
   });
   const task = await (role === 'builder' ? reserveWorkspace(session, workspace, reserve) : reserve());
-  if (!task) return recoverAssignment(session, id, hc);
+  if (!task) return recoverAssignment(session, id, hc, timeout);
 
+  let deadline = 0;
   try {
     // resolveWorker matched this selection to the live slot or explicit overrides.
     // Probe only new assignments, outside the reservation and runtime locks.
@@ -140,13 +145,14 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       assignment.documents = task.documents;
       return assignment;
     });
+    deadline = performance.now() + timeout;
     const [sent] = await Promise.all([
-      hc.sendAssignment(provider.address, task.message, options.noWait ? 0 : options.timeoutMs),
+      hc.sendAssignment(provider.address, task.message),
       'viewerArgv' in options && syncSessionViews(session, { ...options, reopenRole: key }, hc, false)
         .catch(error => appendEvent(session, 'view_failed', { role, slot, message: String(error) })),
     ]);
     if (!sent.ok) throw new Error('Dispatch acknowledgement unavailable');
-    return options.noWait ? intent : await recoverAssignment(session, id, hc);
+    if (options.noWait) return intent;
   } catch (error) {
     const result = await updateRuntime(session, hc, async runtime => {
       const assignment = runtime.assignments[id];
@@ -154,13 +160,48 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       assignment.state = assignment.state === 'preparing' ? 'failed' : 'dispatch_unknown';
       assignment.error = String(error);
       appendEvent(session, assignment.state, { assignment_id: id, role, slot, message: String(error) });
+      return assignment.state === 'dispatch_unknown' ? assignment : undefined;
     });
-    if (result && result.state !== 'dispatch_unknown') return result;
-    throw error;
+    if (!result) throw error;
+    if (result.state !== 'dispatch_unknown') return result;
+    if (options.noWait) throw error;
+    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now());
+    if (recovered.state === 'dispatch_unknown') throw error;
+    return recovered;
+  }
+  return recoverAssignment(session, id, hc, deadline - performance.now());
+}
+
+export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0): Promise<Assignment> {
+  const deadline = performance.now() + timeoutMs;
+  let interval = 1000;
+  let useSignal = true;
+  for (;;) {
+    const final = performance.now() >= deadline;
+    let task: Assignment | undefined;
+    try {
+      task = await readAssignment(session, id, hc, final);
+      if (final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
+    } catch (error) {
+      if (final || !(error instanceof HcError) || isTerminalNotFound(error)) throw error;
+    }
+    // No lock spans a wait. An early wakeup may be an unrelated notification
+    // or a Core without output matching. Fall back to polling after a fast wakeup.
+    const start = performance.now();
+    const wait = Math.min(interval, deadline - start);
+    if (wait <= 0) continue;
+    if (useSignal && hc.waitForOutput && task?.provider && wait >= 1000) {
+      await hc.waitForOutput(task.provider.address, wait);
+      useSignal = performance.now() - start >= 100;
+    } else {
+      await delay(wait);
+      useSignal = true;
+    }
+    interval = Math.min(5000, interval * 2);
   }
 }
 
-export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient()): Promise<Assignment> {
+async function readAssignment(session: Session, id: string, hc: RuntimeHc, final: boolean): Promise<Assignment> {
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');
@@ -171,28 +212,35 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
   // different assignment, a stop operation or a human decision.
   const reply = await withStateLock(path.join(session.dir, '.receipt-' + id + '.lock'), () =>
     collectReceipt(session.dir, prior, async () => {
-      await verifyProvider(session, hc, snapshot, providerKey(prior.role, prior.slot), provider, true);
-      return hc.readOutput(provider.address);
+      const key = providerKey(prior.role, prior.slot);
+      await verifyProvider(session, hc, snapshot, key, provider, true);
+      const output = await hc.readOutput(provider.address);
+      await verifyProvider(session, hc, snapshot, key, provider, true);
+      return output;
     }));
+  if (!reply && !final) return prior;
   return updateRuntime(session, hc, async runtime => {
     const task = runtime.assignments[id];
     if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
       || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
     if (!pending(task)) return task;
+    const previous = task.state;
     if (reply?.status === 'completed' && task.role === 'reviewer' && !reportMatches(session.dir, task)) {
       task.state = 'dispatch_unknown';
       task.error = 'Reviewer completion requires the exact report with matching assignment identity';
     } else if (reply) {
       const { report, candidateId, approvalId, round, lens } = task;
       if (reply.status === 'completed' && task.role === 'reviewer' && report && candidateId && approvalId && round && lens) {
-        sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens });
+        sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens, evidence: task.documents?.evidence });
       }
       task.state = reply.status;
-      delete task.error;
+      if (reply.status !== 'completed' && typeof reply.summary === 'string') {
+        task.error = escapeTerminalText(reply.summary.replace(/\s+/g, ' ').trim().slice(0, 400));
+      } else delete task.error;
     } else if (task.state === 'intent') {
       task.state = 'dispatch_unknown';
     }
-    appendEvent(session, 'dispatch_result', { assignment_id: id, role: task.role, slot: task.slot, state: task.state });
+    if (previous !== task.state) appendEvent(session, 'dispatch_result', { assignment_id: id, role: task.role, slot: task.slot, state: task.state });
     return task;
   });
 }

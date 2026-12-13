@@ -69,21 +69,19 @@ test('runtime core methods use literal argv and explicit role parent ownership',
   const calls: string[][] = f.read().calls;
   assert.ok(calls.find(args => args[1] === 'run' && args.includes('--no-parent')));
   assert.ok(calls.find(args => args[1] === 'run' && args.includes('--parent') && args.includes('t-advisor')));
-  assert.deepEqual(calls.find(args => args[1] === 'send'), ['hc', 'send', '--json', '--wait', '--timeout', '600', 't-view', message]);
+  assert.deepEqual(calls.find(args => args[1] === 'send'), ['hc', 'send', '--json', 't-view', message]);
 });
 
-test('dispatch honors configured and explicit timeouts and supports nonblocking delivery', async () => {
+test('receipt wakeups have an independent timeout and never type into the terminal', async () => {
   const f = fixture();
   const hc = new HcClient({ ...f.env, DELTASQUAD_DISPATCH_TIMEOUT_MS: '123456' });
   await hc.sendAssignment('t-view', 'configured');
-  await hc.sendAssignment('t-view', 'short', 1000);
-  await hc.sendAssignment('t-view', 'async', 0);
-  await hc.sendAssignment('t-view', 'negative', -1);
-  assert.deepEqual(f.read().calls.filter((args: string[]) => args[1] === 'send'), [
-    ['hc', 'send', '--json', '--wait', '--timeout', '123', 't-view', 'configured'],
-    ['hc', 'send', '--json', '--wait', '--timeout', '10', 't-view', 'short'],
-    ['hc', 'send', '--json', 't-view', 'async'],
-    ['hc', 'send', '--json', 't-view', 'negative'],
+  await hc.waitForOutput('t-view', 2900);
+  await hc.waitForOutput('t-view', 1000);
+  assert.deepEqual(f.read().calls, [
+    ['hc', 'send', '--json', 't-view', 'configured'],
+    ['hc', 'wait', '--json', '--output', 'DSQ_RESULT', '--timeout', '2', 't-view'],
+    ['hc', 'wait', '--json', '--output', 'DSQ_RESULT', '--timeout', '1', 't-view'],
   ]);
 });
 

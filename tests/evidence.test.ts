@@ -16,7 +16,7 @@ import { reportMatches } from '../src/receipts.js';
 import { reviewDecision, type Finding } from '../src/control/decisions.js';
 import {
   assertCanBuild, ensureBaseline, captureCandidate, recordChecks, sealReport, deliveryStatus,
-  retrospectiveRequest, acknowledgeRetrospective,
+  retrospectiveRequest, acknowledgeRetrospective, reviewBasis,
 } from '../src/control/evidence.js';
 
 const major: Finding = { id: 'F1', category: 'ownership', severity: 'Major', status: 'open', summary: 'Two writers got the lock.' };
@@ -103,7 +103,9 @@ test('Builder and Reviewer seals recheck drafts after the pre-intent workspace s
       ['assignment_id: ' + id, 'role: ' + role, 'slot: 1', fields].join('\n'));
     const handoff = readHandoff(f.ctx, role, 1);
     const approval = approvedPlan(f.ctx, builder ? id : undefined);
-    const task = prepareDispatch(f.ctx, handoff, approval, builder ? undefined : f.candidate().id);
+    const candidate = builder ? undefined : f.candidate();
+    if (candidate) f.record(candidate.id);
+    const task = prepareDispatch(f.ctx, handoff, approval, candidate);
     writeFileSync(f.session(builder ? '02-design.md' : 'plan.json'), 'Changed during scan');
     assert.throws(task.seal, /approval is stale/);
     assert.equal(existsSync(f.session('handoffs/dispatch-' + id + '.md')), false);
@@ -118,8 +120,8 @@ test('local status preserves accepted evidence and only shows detailed records o
     version: 1 as const, ws6: 'abcdef', createdAt: '', updatedAt: '' };
   f.before();
   const { id } = f.candidate();
-  f.review(id).seal();
   f.record(id);
+  f.review(id).seal();
   const evidence = f.status();
   const gate3 = requestApproval(session, 3, evidence);
   confirmApproval(session, gate3.id, evidence);
@@ -420,8 +422,8 @@ test('a damaged historical resolution never erases a severe finding, even with a
   closure.seal();
   writeFileSync(f.file('x.ts'), 'B');
   const b = f.candidate();
-  f.review(b.id).seal();
   f.record(b.id);
+  f.review(b.id).seal();
   assert.equal(f.status().ready, true);
   for (const file of [closure.report, f.session(f.status().reports[1].original)]) {
     writeFileSync(file, 'damaged');
@@ -526,8 +528,8 @@ test('in-flight assignments exclude Gate 3 and active writes exclude capture, wi
   const f = fixture(t);
   f.before();
   const { id } = f.candidate();
-  f.review(id).seal();
   f.record(id);
+  f.review(id).seal();
   for (const state of ['preparing', 'intent', 'dispatch_unknown', 'blocked']) {
     f.runtime([{ id: 'b1', role: 'builder', state }]);
     assert.throws(f.candidate, /active/);
@@ -547,8 +549,8 @@ test('strict review compares the Reviewer with every contributing Builder includ
   f.plan.review.differentProvider = true;
   f.before();
   const { id } = f.candidate();
-  f.review(id).seal();
   f.record(id);
+  f.review(id).seal();
   const b = { role: 'builder', state: 'completed', builderProvider: 'another' };
   f.runtime([b]);
   assert.equal(f.status().ready, true);
@@ -646,4 +648,82 @@ test('a later opinion cannot undo an already required retrospective', () => {
   const final = reviewDecision([...attempts, correction]);
   assert.deepEqual(final.unresolved, []);
   assert.match(final.blocked!, /Retrospective/);
+});
+
+test('final review binds mandatory results, keeps old findings and requires explicit re-resolution', t => {
+  const f = fixture(t);
+  f.plan.checks[0].counts = true;
+  f.before();
+  const candidate = f.candidate();
+  const record = (passed: number) => f.record(candidate.id, { ...f.check, passed, failed: 0, skipped: 0 });
+  assert.throws(() => f.record(candidate.id), /counts/);
+  assert.throws(() => reviewBasis(f.ctx, candidate), /mandatory/);
+  record(2);
+  mkdirSync(f.session('handoffs'));
+  function bind(findings: Finding[]) {
+    const { digest, contents } = reviewBasis(f.ctx, candidate);
+    const snapshot = f.session('handoffs/evidence-' + digest + '.json');
+    writeFileSync(snapshot, contents);
+    const review = f.review(candidate.id, findings);
+    return { snapshot, seal: () => sealReport(f.ctx, { ...review.task, evidence: digest }) };
+  }
+  const resolved = { ...major, status: 'resolved' as const };
+  bind([major]).seal();
+  bind([resolved]).seal();
+  const accepted = f.status();
+  assert.ok(accepted.ready);
+  const inFlight = bind([resolved]);
+  record(3);
+  assert.equal(f.status().reports[1].status, 'evidence changed');
+  inFlight.seal();
+  assert.equal(f.status().reports[2].status, 'stale on receipt');
+  bind([]).seal();
+  assert.deepEqual(f.status().unresolved, [major]);
+  assert.equal(f.status().ready, false);
+  const last = bind([resolved]);
+  last.seal();
+  assert.equal(f.status().rounds, 0);
+  assert.equal(f.status().ready, true);
+  assert.notEqual(f.status().digest, accepted.digest);
+  writeFileSync(last.snapshot, 'edited after review');
+  assert.equal(f.status().ready, false);
+  assert.deepEqual(f.status().unresolved, [major]);
+  writeFileSync(f.file('x.ts'), 'Candidate B');
+  const second = f.candidate();
+  f.record(second.id, { ...f.check, passed: 4, failed: 0, skipped: 0 });
+  f.review(second.id).seal();
+  assert.deepEqual(f.status().unresolved, [major], 'A new candidate cannot restore invalidated resolutions');
+  assert.equal(f.status().ready, false);
+  f.review(second.id, [resolved]).seal();
+  assert.equal(f.status().ready, true);
+});
+
+test('old approvals remain readable but new results invalidate reports without an evidence snapshot', t => {
+  const f = fixture(t);
+  f.before();
+  const { id } = f.candidate();
+  f.record(id);
+  f.review(id).seal();
+  assert.equal(f.status().ready, true);
+  f.record(id, { ...f.check, passed: 3, failed: 0, skipped: 0 });
+  assert.equal(f.status().reports[0].status, 'evidence changed');
+  assert.equal(f.status().ready, false);
+});
+
+test('new code cannot revive a legacy resolution superseded by a later check', t => {
+  const f = fixture(t);
+  f.before();
+  const first = f.candidate();
+  f.record(first.id);
+  f.review(first.id, [major]).seal();
+  f.review(first.id, [{ ...major, status: 'resolved' }]).seal();
+  assert.equal(f.status().ready, true);
+  f.record(first.id, { ...f.check, passed: 2, failed: 0, skipped: 0 });
+  assert.deepEqual(f.status().unresolved, [major]);
+  writeFileSync(f.file('x.ts'), 'Modified');
+  const next = f.candidate();
+  f.record(next.id);
+  f.review(next.id).seal();
+  assert.deepEqual(f.status().unresolved, [major]);
+  assert.equal(f.status().ready, false);
 });

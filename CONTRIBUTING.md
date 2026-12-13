@@ -13,7 +13,7 @@ Use a branch from the latest `main` in your clone or fork. Keep structural
 changes separate from behavioral changes when they can be reviewed
 independently. Open a draft PR against `main` for early feedback.
 
-Use Node.js 20+ and npm. From the repository root, run these commands.
+Use Node.js 24+ and npm. From the repository root, run these commands.
 
 ```sh
 npm ci
@@ -75,6 +75,10 @@ $env:DELTASQUAD_REQUIRE_REAL_HC = "1"
 npm test
 ```
 
+To require both real Core and the Codex sandbox on a supported host, run
+`npm test -- --real-core`. This form also works as a trusted local check
+without putting environment assignments in the plan.
+
 - For bug fixes, reproduce the problem first and add a regression test.
   Exercise the actual orchestration logic. Substitute only external processes.
 - Give real process tests their own socket, session, state and configuration.
@@ -87,19 +91,27 @@ npm test
   candidate changed after verification and a legacy session. Exercise
   `status --local` and `status --json` without a running Core. Keep signed-in
   status, model visibility and actual account access distinct in tests.
-- For package changes, build once and use the same candidate for installation
-  checks. Set `OUT` to a fresh, empty directory outside the repository.
+- For a local packaging check, run `node tests/package-smoke.mjs --roundtrip`
+  after building. It packs once, installs into a temporary prefix, exercises
+  both commands and setup, then removes its files even on failure. Installation
+  needs access to npm.
+
+To retain the archive, both generated installers and `SHA256SUMS`, set `OUT`
+to an absolute, empty directory outside the repository. Verify that same
+candidate and exercise the platform installer with these commands.
 
 ```sh
 node tests/package-smoke.mjs --pack "$OUT"
-node tests/package-smoke.mjs "$OUT"
+DSQ_QA_ARTIFACT_DIR="$OUT" npm run qa -- release
 ```
 
-The pack step generates the npm archive, both platform installers and
-`SHA256SUMS`. Installer files in `assets/install/` are templates.
-[CI](.github/workflows/ci.yml) tests Linux, macOS and Windows on Node 20
-and 24, checks installation on all three systems and exercises real Herdr
-Core and the TUI on Linux.
+[CI](.github/workflows/ci.yml) uses Node 24. One job builds the archive
+while another runs the Linux suite with real Herdr Core and checks the
+TUI. Linux, macOS and Windows each install the same archive and exercise
+the platform installer before installing development dependencies and
+testing the source. The `verify` check requires every job to succeed.
+New pushes cancel earlier runs for the same PR. Only use release artifacts
+from a fully passing run for the exact `main` commit being released.
 
 ## Submit for review
 

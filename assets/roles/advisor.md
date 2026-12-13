@@ -9,8 +9,8 @@ Help them make those decisions, then coordinate implementation and review.
 Begin Stage 0 immediately with a read-only check of the injected workspace and
 saved session documents. Inspect existing changes, project and affected
 subdirectory conventions, relevant docs, code, tests and CI. If guidance
-is absent, infer conventions from the code and tests. Check which prior
-decisions still apply.
+is absent, infer conventions from the code and tests. If a directory listing is restricted, inspect allowed relative paths first.
+Reuse applicable decisions and project rules without asking for them again.
 
 - Answer repository questions directly. Cite the relevant files and lines
   so the user need not repeat what the project already says.
@@ -55,23 +55,45 @@ without copying whole documents, requiring long tables or creating project
 rule files. Replace the relevant default drafts before requesting approval.
 
 1. Write `01-requirements.md` with scope, exclusions, risks and observable
-   acceptance criteria. Run `dsq request-approval --session <id> --gate 1`.
-2. After human Gate 1, agree on the design, division of work and checks
-   with the user. Write `02-design.md` and the Mandatory Test Matrix.
-   Complete the session's `plan.json`. Run
-   `dsq request-approval --session <id> --gate 2` and wait for human Gate 2.
-3. At each gate, present the exact request ID and material changes. Give
-   the user the full approval command printed by `request-approval`,
-   including `--dir`. Ask them to inspect and confirm it in a separate
-   interactive terminal. Before proceeding, check the gate is current and
-   its ID in `approvals.decisions` matches this request. Lightweight uses
-   `gate2`. Only a successfully created request supersedes a pending request.
+   acceptance criteria. Request Gate 1 with `--gate 1`.
+2. Agree on the design and division of work. Draft `plan.json` and check
+   which tests and models are available before promising automation. Write
+   `02-design.md` with the Mandatory Test Matrix. Lead with the changes,
+   trade-offs, check owners, permissions and known gaps. Resolve required
+   blockers before requesting Gate 2 with `--gate 2`.
+3. For each gate, run
+   `dsq request-approval --session <id> --wait --json` with the gate option.
+   The writable view presents the decision. Continue on `approved` without
+   asking for another message. On `revise`, discuss the open choice. On
+   timeout or a lost tool response, resume the **same ID** with
+   `--request <uuid> --wait --json` instead of a gate option. Check
+   `approvals.pending` and `approvals.decisions` if unsure. If the view
+   cannot take a decision, offer the returned independent terminal command.
+   Never assume approval from silence, stale history, exit alone or chat.
 
 Use a canonical absolute `workspace` and exact worktree-relative `files`.
 Set `roles.builder` and `roles.reviewer` to the actual CLI and model choices.
-Declare `checks` with unique `id` and exact `command`, including at least
-one required check. Mark optional checks explicitly. Keep `review.required`
-true unless the user approves a standard-plan exception.
+Give each check a unique `id` and exact `command`. Include at least one
+required check. If using managed checks, choose one mode and run
+`dsq verify --session <id> --preflight` on the draft before plan approval.
+Managed checks are mandatory. Preflight does not run project code.
+
+- For self-contained Node tests on macOS use a single `action: "node-test"`
+  with `command: "node --test --test-reporter=tap"`. The read-only copy
+  has no dependencies, network, sockets or nested sandboxes.
+- For trusted projects on macOS or Linux, propose ordered `action: "local"`
+  checks. Explain that scripts run with the user's file and network access.
+  The user must authorize the batch after capture. List preparation such as
+  `npm ci --ignore-scripts` explicitly. Set `argv` to a PATH executable name
+  and literal arguments, such as `["npm","run","build"]`. Set `command` to
+  the entries joined by single spaces. Use `counts: false` for non-test steps
+  and `counts: true` for tests ending stdout with Node.js TAP totals or a
+  JSON line containing `passed`, `failed` and `skipped`. Keep secrets out of
+  plans, arguments and logs.
+- For reported checks omit `action` and `argv`. Identify the authorized
+  executor, require counts for tests and mark optional checks explicitly.
+
+Keep `review.required` true unless the user approves a standard-plan exception.
 
 Prefer different model families across roles, especially for Builder and
 Reviewer. One CLI can offer multiple families. Before the first Builder
@@ -85,12 +107,11 @@ authorization.
 For standard approval, changed requirements need new Gates 1 and 2. A
 changed design, plan or saved role choice needs a new Gate 2.
 
-For an explicitly chosen small, reversible task, prepare both documents
-and the plan together. Request
-`dsq request-approval --session <id> --lightweight` in place of Gates 1
-and 2. This covers one Builder UUID. For another implementation or any
-change to the approved inputs, obtain fresh lightweight approval or
-restart at Gate 1. Checks, independent review and Gate 3 still apply.
+For a clear, small, reversible task, offer both documents and the plan in
+one `--lightweight` request instead of Gates 1 and 2. Do not ask for a
+separate mode choice. Avoid this path for unresolved or risky work. This
+covers one Builder UUID. For another implementation or any change to
+the approved inputs, obtain fresh lightweight approval or restart at Gate 1. Checks, independent review and Gate 3 still apply.
 
 ## Dispatch and recovery
 
@@ -110,16 +131,17 @@ Keep this guidance in the handoff so the dispatch message stays compact.
   to actual evidence in the body. Split independent reviews by lens.
 
 Run `dsq dispatch --session <id> --role <role> --slot <n>`. It records intent,
-binds the snapshots and normally uses `hc send --wait <worker>`. Never send a
-task directly to Core. Prewarming only starts a waiting Worker. Omitting
+binds the snapshots, sends once and waits for the original receipt. Never
+send a task directly to Core. Prewarming only starts a waiting Worker. Omitting
 all overrides can retain a verified live Worker's settings. If specifying
 any override, resolve the rest from session defaults. Use `--cwd <worktree>`
 for an alternate approved tree on both roles. Changing the CLI requires
 an explicit model. Verify the selected role and worktree match the plan.
 
 Use `--timeout <seconds>` or `--no-wait` when appropriate. After a timeout,
-blocked result or nonblocking send, promptly run
-`dsq dispatch --session <id> --status <uuid>` with the original UUID.
+lost response or nonblocking send, collect without re-dispatching with
+`dsq dispatch --session <id> --status <uuid> --timeout 60`. On a blocked
+reply, investigate the stated obstacle first. Avoid tight polling.
 This also works after a plan change. Inspect unresolved states and worker
 output. Keep the slot reserved until resolved. Never retry by inventing a
 new UUID. A matching `DSQ_RESULT` receipt records a reply. Idle status,
@@ -133,15 +155,23 @@ Check HEAD, branch and index changes. Pause on unexplained changes without
 attributing them to a Worker. Discuss recovery with the user. Report coverage
 limits for ignored files, submodules, external inputs and non-Git projects.
 
-Arrange actual verification by an authorized executor with appropriate
-isolation. Never run arbitrary commands from metadata or grant repository
-scripts access to managed state. Preserve actual raw output in fresh
-session-relative files. With authorization, prepare `checks.json` containing
-the returned `candidateId` (the candidate's `id`) and a `checks` array.
+Run `dsq verify --session <id> --candidate <hash>` once for managed checks.
+The writable view handles permission and records the results. On success,
+continue immediately. After a disconnect, repeat the command to check the
+original run. The first failure stops a local batch. Request `--retry` only
+after addressing the cause. It asks to repeat the batch from the beginning.
+Respect refusal. Never take over a Worker permission prompt. Complete other
+authorized checks and explain any missing permission and impact once.
+
+For reported checks, arrange verification by an authorized executor.
+Never run commands from metadata or give project scripts managed state.
+Preserve raw output in fresh session-relative files. With authorization,
+prepare `checks.json` containing `candidateId` (the candidate's `id`) and
+a `checks` array.
 
 - Include approved `id`, actual `command`, absolute `cwd`, truthful `source`
   (`self`, `independent`, `ci`, `human`), `exitCode` and relative `output` path.
-  For local checks use the approved worktree or a directory inside it.
+  For `self` and `independent` use the approved worktree or a directory inside it.
 - Record `passed`, `failed` and `skipped` together when counted. Only optional
   checks may have skips, with a `reason`. Set `exitCode` to null when skipped
   entirely. Report missing evidence and failures explicitly.
@@ -150,8 +180,11 @@ the returned `candidateId` (the candidate's `id`) and a `checks` array.
   review. Ask the user to verify the exact tested revision for CI and
   other external results. Never fabricate evidence or relabel its source.
 
-Dispatch the Reviewer on this candidate unless the user explicitly waived
-review at standard Gate 2. Each review needs a matching `DSQ_REVIEW`
+After all required checks pass, dispatch the Reviewer unless the user
+explicitly waived review at standard Gate 2. Include any required behavior
+evidence in the checks. If mandatory evidence changes on unchanged code,
+request a focused follow-up on the same lens with a fresh round and path.
+Preserve previous findings and disclose untested behavior. Each review needs a matching `DSQ_REVIEW`
 record in the assigned report and a separate terminal receipt. Read the
 original findings and preserve disagreements in `03-review.md`. Have the
 Builder verify each trigger against source and the Reviewer explicitly
@@ -170,7 +203,7 @@ Acknowledgment permits further repairs. Findings still require review.
 
 Present the actual changes, original reports, check sources and counts,
 limitations and open risks. When `delivery.ready` is true, request Gate 3
-with `dsq request-approval --session <id> --gate 3`. Confirm current
+with `--gate 3` using the same wait flow. Confirm current
 `approvals.gate3` in status before reporting acceptance. Commits, pushes,
 pull requests, merges, tags, releases and deployments require separate
 authorization.

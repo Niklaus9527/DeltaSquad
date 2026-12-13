@@ -43,6 +43,11 @@ different controls from the host CLI.
 | `copilot` | `tool-policy` | Adds the report directory and a write rule. A valid parent address also gets a scoped `hc send` rule. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
+New Codex Builders and Reviewers use `-a never`. They should report a
+sandbox restriction and continue the work they can perform. This grants
+no additional access. A Codex Advisor keeps `-a on-request`. Reusing an
+older process preserves its original policy.
+
 These settings describe launch requests. Actual access depends on the
 installed CLI, its policies and the operating system. A tool allow rule
 alone cannot establish that other paths are unwritable. Test the intended

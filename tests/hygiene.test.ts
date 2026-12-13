@@ -32,7 +32,9 @@ test('M12 npm package contract and clean replacement', () => {
   const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies).sort(), ['@clack/prompts', 'commander']);
   assert.deepEqual(Object.keys(pkg.devDependencies).sort(), ['@types/node', 'tsup', 'typescript']);
-  assert.equal(pkg.type, 'module'); assert.equal(pkg.engines.node, '>=20');
+  assert.equal(pkg.type, 'module'); assert.equal(pkg.engines.node, '>=24');
+  assert.ok(readFileSync('assets/install/install.sh', 'utf8').includes('>= 24 ?'));
+  assert.ok(readFileSync('assets/install/install.ps1', 'utf8').includes('-ge 24'));
   assert.deepEqual(pkg.bin, { dsq: 'dist/cli.js', deltasquad: 'dist/cli.js' });
   assert.deepEqual(pkg.files, ['dist', 'assets']);
   for (const file of ['LICENSE', 'assets/roles/advisor.md', 'assets/roles/builder.md', 'assets/roles/reviewer.md']) assert.ok(existsSync(file), file);

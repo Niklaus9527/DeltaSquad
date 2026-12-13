@@ -6,7 +6,8 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { canonicalWorkspace, withStateLock } from '../src/config.js';
 import {
-  approvalStatus, approvedPlan, bindLightweight, confirmApproval, parsePlan, planTemplate, previewApproval, requestApproval,
+  approvalOutcome, approvalStatus, approvedPlan, bindLightweight, confirmApproval, parsePlan, planTemplate, planSummary,
+  previewApproval, requestApproval, returnForDiscussion, setApprovalWait,
   type Context, type Delivery, type Gate, type Plan,
 } from '../src/control/approvals.js';
 
@@ -228,6 +229,47 @@ test('replaced or modified requests fail closed and remain scoped to their sessi
   write(`control/request-${next.id}.json`, '{}');
   assert.throws(() => confirmApproval(ctx, next.id), /snapshot changed/);
   assert.equal(approvalStatus(ctx).gate1, false);
+});
+
+test('return to discussion withdraws only the previewed request and never grants permission', t => {
+  const { ctx, approve, write } = fixture(t);
+  const prior = approve(1);
+  const one = requestApproval(ctx, 2);
+  const two = requestApproval(ctx, 2);
+  const outcome = () => approvalOutcome(ctx, two, () => assert.fail('no Gate 3 evidence expected'));
+  assert.throws(() => returnForDiscussion(ctx, one.id, one.digest), /superseded/);
+  assert.throws(() => returnForDiscussion(ctx, two.id, one.digest), /changed/);
+  assert.equal(setApprovalWait(ctx, two.id, Date.now() + 1000)?.id, two.id);
+  write(design, 'Edited.');
+  assert.throws(() => returnForDiscussion(ctx, two.id, two.digest), /stale/);
+  assert.equal(outcome(), 'stale');
+  write(design, 'Save atomically.\n');
+  returnForDiscussion(ctx, two.id, two.digest);
+  assert.equal(outcome(), 'revise');
+  assert.equal(approvalStatus(ctx).decisions?.gate1, prior.id);
+  assert.equal(approvalStatus(ctx).pending, undefined);
+  assert.throws(() => confirmApproval(ctx, two.id), /superseded/);
+});
+
+test('short preview uses the frozen plan and waits only succeed for a still effective decision', t => {
+  const { ctx, approve, write } = fixture(t);
+  const plan = approve('lightweight');
+  const ready = { ready: true, digest: 'A', summary: 'Current' };
+  const outcome = (ref: typeof plan, digest = ready.digest) => approvalOutcome(ctx, ref, () => ({ ...ready, digest }));
+  const acceptance = approve(3, ready);
+  assert.equal(outcome(acceptance), 'approved');
+  assert.equal(outcome(acceptance, 'B'), 'stale');
+  assert.equal(outcome({ ...plan, digest: 'wrong' }), 'stale');
+  write(design, 'New version');
+  assert.equal(outcome(plan), 'stale');
+  const card = planSummary(ctx, plan);
+  assert.match(card, /Save atomically/);
+  assert.match(card, /src\/a\.ts/);
+  assert.doesNotMatch(card, /New version|SHA-256/);
+  write(design, 'Save atomically.\n');
+  approve(1);
+  assert.equal(outcome(plan), 'stale');
+  assert.equal(outcome(acceptance), 'stale');
 });
 
 test('each new Gate 1 supersedes its descendants, even for equal text, without reviving old decisions', t => {

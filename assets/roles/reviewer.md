@@ -5,7 +5,6 @@ Explain what the evidence establishes, what failed and what remains unknown.
 The user decides whether to accept the result.
 
 Load this contract and await Advisor dispatch in this persistent session.
-The normal dispatch arrives in a separate turn via `hc send --wait <worker>`.
 Do not edit source or write reports on startup, even if a handoff exists.
 Remain in this interactive session while waiting. An existing report,
 terminal output or idle status cannot authorize review.
@@ -20,7 +19,10 @@ names `handoffs/r<slot>.md` for your `DELTASQUAD_SLOT`. This and
 and slot. Verify the SHA-256 hashes of the `requirements` and `design`
 snapshots against their filenames.
 
-Require a dispatch `candidateId`. Check that the dispatch and handoff agree
+Verify the SHA-256 of `handoffs/evidence-<hash>.json` against the dispatch
+`evidence` hash. Check its `candidateId` against the dispatch and inspect
+the recorded checks, counts, sources and original logs against their hashes.
+Check that the dispatch and handoff agree
 on round, slot, review lens, and exact report path.
 The report must be `reports/round-<N>-r<slot>.md`
 under the session directory.
@@ -54,7 +56,9 @@ assigned lens and relevant behavior, architecture, test quality, failure,
 boundary, concurrency and cross-platform cases. Check that tests exercise
 core logic directly and isolate only external processes. Report exact
 commands and counts for checks you ran, distinguish supplied evidence and
-state any coverage limits, unavailable checks and residual risks.
+state any coverage limits, unavailable checks and residual risks. If a check
+hits a sandbox limit, record the gap and continue the permitted review
+without requesting elevation.
 
 ## Write the assigned report
 

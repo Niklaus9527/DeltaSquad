@@ -36,9 +36,11 @@ for (const alias of ['dsq', 'deltasquad']) {
   fs.writeFileSync(path.join(prefix, 'bin', alias), body, {mode:0o755});
 }
 `);
+  const oldRuntime = path.join(root, 'old-node.cjs');
+  writeFileSync(oldRuntime, "Object.defineProperty(process.versions, 'node', { value: '23.0.0' });");
   writeProgram('node', `
 const args=process.argv.slice(2);
-if(process.env.DSQ_TEST_OLD_NODE==='1' && args[0]==='-e') process.exit(1);
+if(process.env.DSQ_TEST_OLD_NODE==='1' && args[0]==='-e') args.unshift('--require',${JSON.stringify(oldRuntime)});
 const result=require('node:child_process').spawnSync(${JSON.stringify(process.execPath)},args,{stdio:'inherit',shell:false});
 process.exit(result.status ?? 1);
 `);
@@ -82,13 +84,14 @@ test('POSIX bootstrap verifies package and invokes both aliases before setup', {
     assert.equal(result.status, 0, result.stderr);
     const events = readFileSync(f.events, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.equal(events.filter(item => item.tool === 'npm').length, 1);
+    assert.equal(events.some(item => item.url?.includes('nodejs.org')), false);
     assert.deepEqual(events.find(item => item.tool === 'dsq').args, ['setup', '--preset', 'agy-codex', '--ui', 'tui', '--install-deps', '--yes']);
     assert.equal(existsSync(path.join(f.root, '.zprofile')), false);
     assert.ok(result.stdout.includes('Installed DeltaSquad ' + version));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('POSIX bootstrap provisions a managed Node when current Node is incompatible', { skip: !posix }, () => {
+test('POSIX bootstrap provisions a managed Node 24 when only Node 23 is available', { skip: !posix }, () => {
   const f = fixture({ DSQ_TEST_OLD_NODE: '1' });
   try {
     const result = f.run();

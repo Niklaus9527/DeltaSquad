@@ -1,4 +1,4 @@
-import type { RoleId, RoleConfig, IsolationLevel } from '../config.js';
+import type { RoleId, RoleConfig, IsolationLevel, BuiltCommand } from '../config.js';
 import type { HcClient, CoreIdentity, Terminal, Frontend, ViewRecord, ViewerTarget, WorkerInput } from '../hc.js';
 
 export type RoleOverrides = Partial<Record<RoleId, Partial<RoleConfig>>>;
@@ -30,7 +30,8 @@ export interface RuntimeHc extends HcApi {
   coreIdentity(): Promise<CoreIdentity>;
   getTerminal(address: string): Promise<Terminal>;
   runRole(input: WorkerInput, parent?: string): Promise<Terminal>;
-  sendAssignment(address: string, message: string, timeoutMs?: number): Promise<{ ok: boolean; stdout: string; stderr: string }>;
+  sendAssignment(address: string, message: string): Promise<{ ok: boolean; stdout: string; stderr: string }>;
+  waitForOutput?(address: string, timeoutMs: number): Promise<void>;
   readOutput(address: string): Promise<string>;
 }
 export interface ProviderRecord {
@@ -41,6 +42,7 @@ export interface ProviderRecord {
   cwd: string;
   workspace?: string;
   selection?: string;
+  approvalPolicy?: BuiltCommand['approvalPolicy'];
   phase: 'starting' | 'running' | 'stopping';
   legacy?: boolean;
   proof?: string;
@@ -59,7 +61,7 @@ export interface Assignment {
   candidateId?: string;
   lens?: string;
   round?: number;
-  documents?: { requirements: string; design: string };
+  documents?: { requirements: string; design: string; evidence?: string };
   state: 'preparing' | 'intent' | 'dispatch_unknown' | 'completed' | 'failed' | 'blocked' | 'interrupted';
   provider?: ProviderRecord;
   error?: string;
@@ -85,6 +87,7 @@ export interface StoredView {
   frontend: Frontend;
   view?: ViewRecord;
   closed?: boolean;
+  warning?: string;
   error?: string;
 }
 export interface AttachOptions extends WorkerOptions {

@@ -4,6 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -136,7 +137,17 @@ function approve(directory) {
   const ctx = { ...JSON.parse(readFileSync(path.join(dest, 'session.json'), 'utf8')), dir: dest };
   const plan = { ...approvals.planTemplate(ctx), files: ['slot-1.txt', 'slot-2.txt'],
     checks: [{ id: 'runtime', command: 'node --version' }] };
+  if (process.platform === 'darwin') {
+    execute('git', ['init', '--quiet', directory]);
+    writeFileSync(path.join(directory, 'example.test.cjs'), "require('node:test')('sample', () => {})");
+    const { action, command } = approvals.nodeTest;
+    plan.checks.push({ id: 'unit', action, command });
+  }
   writeFileSync(path.join(dest, 'plan.json'), JSON.stringify(plan));
+  if (process.platform === 'darwin') {
+    const probe = JSON.parse(dsq(directory, ['verify', '--session', 'login', '--preflight']));
+    assert.equal(probe.status, 'available');
+  }
   for (const gate of ['1', '2']) {
     const request = JSON.parse(dsq(directory, ['request-approval', '--session', 'login', '--gate', gate, '--json']));
     assert.equal(request.approved, false);
@@ -210,6 +221,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (role === 'reviewer') {
       if (task.round !== 1 || task.lens !== 'behavior' || task.report !== 'reports/round-1-r' + slot + '.md') throw Error('review mismatch');
       if (!task.candidateId) throw Error('missing review candidate');
+      const evidence = snapshot('handoffs/evidence-' + task.evidence + '.json');
+      const basis = JSON.parse(evidence);
+      if (hash(evidence) !== task.evidence || basis.candidateId !== task.candidateId ||
+        !basis.checks.every(c => c.status === 'passed' && hash(snapshot(c.output)) === c.digest)) throw Error('evidence mismatch');
       const {assignment_id, candidateId, round, lens} = task;
       writeFileSync(path.join(dir, task.report), 'DSQ_REVIEW ' + JSON.stringify({
         assignment_id, candidateId, round, lens, slot, findings: []
@@ -249,10 +264,29 @@ createInterface({ input: process.stdin }).on('line', line => {
   approve(project);
   const b1 = await dispatch(target, 'builder', 1, 2);
   await dispatch(target, 'builder', 2, 3);
+  const candidate = JSON.parse(dsq(project, ['candidate', '--session', 'login']));
+  const beforeReview = JSON.parse(dsq(project, ['status', 'login', '--json'])).delivery;
+  assert.equal(beforeReview.ready, false, 'Unrecorded test evidence must prevent delivery');
+  assert.equal(beforeReview.checks[0].status, 'missing');
+  const output = 'node-version.log';
+  writeFileSync(path.join(sessionDir(project), output), execute(process.execPath, ['--version']));
+  writeFileSync(path.join(sessionDir(project), 'checks.json'), JSON.stringify({
+    candidateId: candidate.id, checks: [{ id: 'runtime', command: 'node --version', cwd: project,
+      source: 'independent', exitCode: 0, output }],
+  }));
+  dsq(project, ['record-checks', '--session', 'login', '--file', 'checks.json']);
+  if (process.platform === 'darwin') {
+    const run = JSON.parse(dsq(project, ['verify', '--session', 'login', '--candidate', candidate.id]));
+    assert.equal(run.status, 'passed');
+    assert.equal(run.details.source, 'dsq');
+    assert.equal(run.details.passed, 1);
+    passed('writable-verified-candidate', run.details.digest);
+  }
   const review = await dispatch(target, 'reviewer', 1, 4);
   const local = JSON.parse(dsq(project, ['status', 'login', '--json']));
   assert.equal(local.delivery.reports.find(row => row.assignmentId === review.id)?.status, 'verified');
-  assert.equal(local.delivery.ready, false, 'Unrecorded test evidence must prevent delivery');
+  assert.equal(local.delivery.ready, true, JSON.stringify(local.delivery.issues));
+  assert.equal(local.approvals.gate3, false);
   const expected = ['α Advisor · login @ api', 'β Builder 1 · login @ api', 'β Builder 2 · login @ api', 'γ Reviewer 1 · login @ api'];
   assert.deepEqual(agentRows(target.workspace).map(row => row.display_agent).sort(), [...expected].sort());
   if (gui) assert.deepEqual(guiRows(target.space).map(row => row.label).sort(), [...expected].sort());
@@ -347,6 +381,34 @@ createInterface({ input: process.stdin }).on('line', line => {
   assert.equal(JSON.parse(execute('hc', ['get', '--json', advisor.address])).pid, advisorBefore.pid);
   const former = tui(['pane', 'get', target.pane]).result.pane;
   assert.equal(former.pane_id, target.pane, 'The original borrowed pane survives takeover');
+  if (process.platform !== 'win32') {
+    // Observe the real writable frontend without sending any approval input.
+    const screen = () => gui ? execute('hc', ['read', writerView.view.terminal])
+      : execute('herdr', ['--session', name, 'pane', 'read', writePane, '--source', 'visible', '--raw']);
+    await waitUntil(() => screen().includes('READY advisor/1'), 'Attached Advisor before approval');
+    const request = spawn(process.execPath, [cli, 'request-approval', '--session', 'login', '--dir', project,
+      '--gate', '3', '--wait', '--timeout', '5', '--json'], {
+      env: { ...env, DELTASQUAD_ROLE: 'advisor' }, shell: false, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let response = '', error = '';
+    request.stdout.on('data', bytes => { response += bytes; });
+    request.stderr.on('data', bytes => { error += bytes; });
+    const closed = once(request, 'close');
+    await waitUntil(() => request.exitCode !== null || screen().includes('Approve and continue'), 'Approval panel');
+    const visible = request.exitCode === null;
+    const [code] = await closed;
+    assert.equal(code, 1, error);
+    const decision = JSON.parse(response);
+    assert.equal(decision.status, 'timeout');
+    assert.equal(decision.approved, false);
+    assert.ok(visible, 'The writable Advisor view must display the approval panel');
+    await waitUntil(() => screen().includes('READY advisor/1'), 'Original Advisor restored after timeout');
+    const current = JSON.parse(dsq(project, ['status', 'login', '--json'])).approvals;
+    assert.equal(current.pending.id, decision.id);
+    assert.equal(current.gate3, false);
+    assert.equal(runtime(project).writer.pid, newState.writer.pid);
+    passed('writable-approval-timeout', { frontend: writerView.frontend.kind, request: decision.id });
+  }
   const probe = randomUUID();
   const input = JSON.stringify({ writer_probe: probe });
   if (gui) execute('hc', ['send', writerView.view.terminal, input]);

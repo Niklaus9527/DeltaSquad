@@ -137,7 +137,9 @@ Windows falls back to the user's roaming and local AppData directories.
 - `<configDir>/config.json` holds the CLI and model for `roles.advisor`,
   `roles.builder` and `roles.reviewer`. Under the same root, a file named
   `roles/advisor.md`, `roles/builder.md` or `roles/reviewer.md` replaces the
-  corresponding [role contract](../assets/roles/). Use `adapters/*.json`
+  corresponding [role contract](../assets/roles/). Compare local overrides
+  with the bundled contracts after updating, especially the approval and
+  review instructions. Use `adapters/*.json`
   to add [CLI adapters](adapters.md).
 - `<stateRoot>/<workspace-hash>/<session>` holds [session records](workflow.md),
   including `plan.json`, approval snapshots, handoffs, reports and evidence.
