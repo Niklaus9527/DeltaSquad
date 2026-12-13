@@ -2,7 +2,7 @@
 
 [DeltaSquad](../README.md) · [First task](getting-started.md) · [Troubleshooting](troubleshooting.md)
 
-This reference covers [v0.4.0](getting-started.md#choose-one-installation-path).
+This reference covers [v0.5.0](getting-started.md#choose-one-installation-path).
 Check `dsq --version` in every terminal you use. For a local build, substitute
 `node /absolute/path/to/dist/cli.js` for `dsq`. Installed packages also expose
 `deltasquad`. Use `dsq --help` or, for example, `dsq dispatch --help`.
@@ -25,16 +25,17 @@ Choose the command that matches your situation. These are independent examples.
 | Continue a specific task | `dsq resume feature-search` | Reuses or starts the managed Lead using the saved role choices. |
 | Connect from another terminal | `dsq attach feature-search` | Connects to existing roles. If another view owns Lead input, this one observes. |
 | Move Lead input here | `dsq attach feature-search --write` | Requests input transfer and waits for the previous writer to release it. |
-| Inspect a task | `dsq status feature-search` | Shows decisions, evidence, next steps, live roles and up to eight recent events. |
+| Inspect a task | `dsq status feature-search` | Summarizes gates, outstanding work, blockers, next action and live roles. |
+| Investigate a task | `dsq status feature-search --details` | Adds approved scope, assignment IDs, full evidence summary, runtime, terminals and up to eight recent events. Add `--local` for the saved details only. |
 | Check offline | `dsq status feature-search --local` | Shows the session directory and a local summary without contacting Core. |
 | Inspect structured evidence | `dsq status feature-search --json` | Returns local status as JSON, including the current candidate and blockers when available. |
 
 Both `resume` and `attach` offer a picker in an interactive terminal when you
 omit the name. In scripts, `resume` requires a name. Bare `attach` selects the
 most recently updated live session or fails when none is live.
-For [legacy sessions](troubleshooting.md#legacy-sessions), `start` and
-`resume` accept `--confirm-legacy-lead-stopped`. Only use it after verifying
-that the previous foreground Lead has exited.
+If a session lacks `runtime.json`, see [Recover a session without runtime
+metadata](troubleshooting.md#recover-a-session-without-runtime-metadata)
+before starting or resuming it.
 
 **Scope of `--all`** varies by command. `dsq sessions --all --json` returns
 structured summaries across workspaces. `dsq status --all` and `dsq stop --all`
@@ -47,6 +48,24 @@ pending request, `assignments` for existing UUIDs and `next` for a suggested
 action. When `delivery` is available, inspect `delivery.issues` before requesting
 Gate 3. If it is null, check `approvals.reason` and `problem`. With `--all`,
 `status --json` returns an array.
+
+## Check or install an update
+
+`dsq update --check` reads the latest stable release metadata from GitHub.
+It exits successfully whether or not an update is available. Session
+commands never check for updates in the background.
+
+To install an update, collect outstanding results and stop active roles
+in each session. Run `dsq update` in a separate interactive terminal.
+If a newer version is available, review the release link and the global
+npm installation path. Type `UPDATE` to proceed. Any other answer cancels.
+
+DeltaSquad verifies the archive against `SHA256SUMS` and checks its package
+name, version and CLI entry. npm may fetch dependencies from its configured
+registry. Your settings and saved sessions stay in place.
+
+Run `dsq --version` and `dsq doctor` to verify the result. If installation
+fails, follow the [recovery steps](troubleshooting.md#an-update-did-not-complete).
 
 ## Configure tools and roles
 
@@ -173,18 +192,6 @@ If a [repair pause](workflow.md#resolve-findings) requires a human decision,
 read the Lead's `retrospective.md` and run
 `dsq acknowledge-retrospective --session feature-search` in your terminal.
 Type `APPROVE` to authorize further repairs. Open findings remain in effect.
-
-## Migrate a v0.3.0 session
-
-Keep the same workspace, session name and state directory. Collect outstanding
-replies with their original assignment UUIDs and stop the old roles before
-switching versions. Check [legacy session guidance](troubleshooting.md#legacy-sessions).
-On resume, ask the Lead to fill in `plan.json` and request fresh decisions.
-Old `approval.json` records and receipts remain historical evidence.
-Replace calls to `approve --gate ... --evidence ...` or
-`approve --lightweight --evidence ...` with the two-step request and
-interactive confirmation above. Neither `--evidence` nor `--approver` grants
-approval.
 
 ## Stop a task
 

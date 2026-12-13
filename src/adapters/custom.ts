@@ -1,4 +1,4 @@
-import { resolveExecutable } from '../hc.js';
+import { binaryCheck } from '../hc.js';
 import { baseDeltaSquadEnv, type Adapter } from '../config.js';
 export function tokenizeCommand(raw: string): string[] {
   const args: string[] = [];
@@ -47,8 +47,7 @@ export const custom: Adapter = {
     try {
       const [bin] = tokenizeCommand(model);
       if (!bin) return { ok: false };
-      const path = resolveExecutable(bin, env);
-      return { ok: Boolean(path), path, bin };
+      return await binaryCheck(bin, env);
     } catch {
       return { ok: false };
     }

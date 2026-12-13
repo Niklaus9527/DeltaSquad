@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getAdapter, listAdapters, validateRoleConfig, type ModelOption } from './adapters/index.js';
 import { configDir, loadPresets, resolveAssetsDir, roleIds, ROLE_DEFS, stateRoot, writeGlobalConfig, type AuthStatus, type GlobalConfig, type RoleId } from './config.js';
 import { catalogReader, diagnostics } from './doctor.js';
+import { compareVersions, isInstallableNpmName } from './shared/validation.js';
 import { execSafe, resolveExecutable } from './hc.js';
 
 export type InterfaceMode = 'plain' | 'tui' | 'gui';
@@ -51,11 +52,6 @@ export const applyToolPaths = prependManagedBinPath;
 
 function coreRecipes(): Record<string, Recipe> {
   return JSON.parse(readFileSync(path.join(resolveAssetsDir(), 'install/core.json'), 'utf8'));
-}
-function compareVersions(left: string, right: string): number {
-  const lhs = left.split('.').map(Number);
-  const rhs = right.split('.').map(Number);
-  return lhs[0] - rhs[0] || lhs[1] - rhs[1] || lhs[2] - rhs[2];
 }
 async function versionOf(executable: string | undefined, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   if (!executable) return undefined;
@@ -186,7 +182,7 @@ export async function installDependencies(plan: Dependency[], authorized: boolea
     else if (item.installKind === 'npm') {
       const minimum = item.minimumNode ?? 20;
       if (Number(process.versions.node.split('.')[0]) < minimum) throw new Error(`${item.id} requires Node.js ${minimum}+; upgrade Node.js before installing it`);
-      if (!item.package || !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(item.package)) throw new Error(`Invalid npm package for ${item.id}`);
+      if (!isInstallableNpmName(item.package)) throw new Error(`Invalid npm package for ${item.id}`);
       const npm = resolveExecutable('npm', env);
       if (!npm) throw new Error('npm is required; rerun the bootstrap to prepare Node.js and npm');
       const result = await execSafe(npm, ['install', '--global', '--prefix', path.join(stateRoot(env), 'npm'), '--no-audit', '--no-fund', item.package], { env, timeout: 300000 });

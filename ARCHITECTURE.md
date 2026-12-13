@@ -2,7 +2,7 @@
 
 [User guide](README.md) · [Task walkthrough](docs/workflow.md) · [Contributing](CONTRIBUTING.md)
 
-This describes the **v0.4.0 source tree**. A task can outlive the terminal
+This describes the **v0.5.0 source tree**. A task can outlive the terminal
 that started it. Its result can also outlive the code that was reviewed.
 DeltaSquad tracks the user's decision, the worker's reply and the evidence
 for the current code separately. For example, changing a file after review
@@ -51,7 +51,11 @@ flowchart LR
 A **session** belongs to a canonical workspace path and a session name.
 The first six hex digits of the path's SHA-256 digest select a storage
 bucket. Session loading also checks the workspace and metadata to detect
-collisions. See [paths and overrides](docs/configuration.md#locate-settings-and-state).
+collisions. History reads each metadata file once per listing, sorts validated
+records in memory and can add live roles with one Core query. Implicit
+mutation targets and batch stops reject ambiguous or damaged histories.
+A named session is checked independently, including sibling workspace claims.
+See [paths and overrides](docs/configuration.md#locate-settings-and-state).
 
 A **slot** identifies a role within that session, such as `builder/1`.
 A **provider instance** is the process serving the slot. An **assignment**
@@ -194,7 +198,10 @@ terminal reads, view operations and interactive prompts run outside the
 session lock. The coordinator rechecks the selected instance and approval
 before committing send intent. It can recover an interrupted launch from the
 persisted instance labels. [File utilities](src/config.ts) replace JSON atomically and acquire
-locks by exclusive creation. Cleanup checks process identity, serializes
+locks by writing the owner record privately, then publishing it with an
+exclusive hard link on the same filesystem. A process interrupted during the
+write can leave a private temporary file, while the lock name stays available.
+Cleanup checks process identity, serializes
 stale-lock removal with a temporary `.reap` lock and rechecks the inode and
 token before deletion. This relies on local filesystem semantics. Network
 filesystems remain unverified.
@@ -245,20 +252,36 @@ Closing a viewer and stopping an agent are separate operations.
 | Write scope | Check the declared paths, reserve the worktree, verify the launch directory and compare observable changes. | Review isolation and CLI permission settings. Other editors, state roots and machines do not participate in the registry. |
 | Role independence | Separate processes and contexts. An optional provider constraint compares declared model providers. | Verify provider declarations and model routing. The same CLI can serve several providers. |
 | Evidence | Recheck snapshots, report originals and log digests. | Check external CI revisions, the origin of output and any coverage gaps. Local files are mutable by their owner. |
-| Upgrade | Preserve legacy sessions and recover existing assignments by UUID. Old `approval.json` and unbound evidence cannot authorize new work. | Use one CLI version per session. Keep a separate backup or state root for rollback. |
+| CLI updates | Verify the release archive and both launchers, then use the confirmed npm prefix. | Stop active roles first. The archive and checksum share a release source. Recovery is manual. |
+
+## Dispatch and acceptance
+
+Builder admission checks the authorized files, worktree and repair policy.
+A failing check can lead to an in-scope repair. Final acceptance also needs
+current checks and reports, a clean review outcome and no outstanding work.
+The system rechecks approval after expensive scans and before sealing a
+dispatch. A status query can reuse its verified inputs within that query.
+A later confirmation or send must read them again.
 
 ## Code map
 
 - [CLI](src/cli.ts) handles commands and terminal interaction.
+  [Update](src/update.ts) checks stable release metadata on demand, verifies
+  the archive and serializes installation with a lock in the npm prefix.
   [Setup](src/setup.ts) and [doctor](src/doctor.ts) share model discovery.
 - [Session operations](src/session.ts) coordinate [storage](src/session/store.ts),
   [runtime transitions](src/session/runtime.ts), [provider lifecycle](src/session/providers.ts)
-  and [views](src/session/views.ts). [Dispatch](src/dispatch.ts) seals instructions
+  and [views](src/session/views.ts). Preflight, launch and dispatch resolve the
+  same effective role selection. Runtime identity is checked against Core.
+  [Dispatch](src/dispatch.ts) seals instructions
   and [receipts](src/receipts.ts) collect replies.
 - The [adapter registry](src/adapters/index.ts) selects a
   [contract](src/config.ts) that translates a role into arguments, environment
   and launch directory. Vendor-specific behavior stays inside adapters.
   See [extending the CLI](docs/adapters.md).
+- [Shared hash](src/shared/hash.ts) and [validation](src/shared/validation.ts)
+  have no orchestration dependencies. Each caller owns its serialization
+  format, identity and authorization checks.
 - [Process utilities](src/hc.ts) use literal arguments and `shell: false`.
   Windows command resolution recognizes supported shims and rejects
   unsupported wrappers.

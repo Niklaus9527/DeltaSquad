@@ -337,6 +337,10 @@ test('npm plugins use managed prefix and literal package arguments and recheck a
   ].join('\n'));
   try {
     const item = (await dependencyPlan(config, 'plain', env)).find(item => item.id === 'fixture-plugin')!;
+    for (const invalid of ['--global', '--prefix', 'file:other', 'name@latest', '../local']) {
+      await assert.rejects(installDependencies([{ ...item, package: invalid }], true, env), /Invalid npm package/);
+      assert.equal(existsSync(log), false);
+    }
     await installDependencies([item], true, env);
     assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), ['install', '--global', '--prefix', path.join(stateRoot(env), 'npm'), '--no-audit', '--no-fund', '@fixture/agent']);
     assert.equal(item.available, true);

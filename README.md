@@ -2,8 +2,6 @@
 
 [简体中文](README.zh-CN.md) · [Get started](docs/getting-started.md) · [CLI reference](docs/cli.md) · [Releases](https://github.com/Niklaus9527/DeltaSquad/releases)
 
-> [Install v0.4.0](docs/getting-started.md#choose-one-installation-path) · [Upgrade from an earlier release](docs/getting-started.md#upgrade-an-existing-installation)
-
 **Plan a change with one coding agent, have a second implement it, and ask a third to review it.**
 
 DeltaSquad runs the coding CLIs you already use in a shared task session.
@@ -30,7 +28,7 @@ models through those CLIs. Their sign-in, data handling and usage charges apply.
 
 ### 1. Install and choose your tools
 
-[Download and verify a v0.4.0 package](docs/getting-started.md#choose-one-installation-path).
+[Download and verify a release package](docs/getting-started.md#choose-one-installation-path).
 The installer opens setup automatically. If you installed the npm package,
 run `dsq setup` to select your tools.
 
@@ -80,7 +78,8 @@ From the same project, choose the command that fits.
 | I want to… | Command |
 | --- | --- |
 | Find a session | `dsq sessions` |
-| Inspect the running roles and find the review directory | `dsq status feature-search` |
+| Check progress, blockers and the next action | `dsq status feature-search` |
+| Inspect assignments, live roles and recent events | `dsq status feature-search --details` |
 | Read saved decisions and evidence without connecting to Core | `dsq status feature-search --json` |
 | Connect another terminal to the live session | `dsq attach feature-search` |
 | Resume the saved task | `dsq resume feature-search` |
@@ -113,10 +112,12 @@ authorization under the [role contracts](docs/workflow.md).
 
 | Goal | Guide |
 | --- | --- |
-| Install, upgrade or remove DeltaSquad | [Getting started](docs/getting-started.md) |
+| Install or remove DeltaSquad | [Getting started](docs/getting-started.md) |
+| Check for and install updates | [Update commands](docs/cli.md#check-or-install-an-update) |
 | Follow a task through review and acceptance | [Workflow](docs/workflow.md) |
 | Find a command or recover a session | [CLI reference](docs/cli.md) · [Troubleshooting](docs/troubleshooting.md) |
 | Choose tools or add a CLI | [Configuration](docs/configuration.md) · [Adapters](docs/adapters.md) |
+| Compare time, rework and outcomes across tasks | [Field notes template](docs/field-notes.md) |
 | Understand the design or make a change | [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) |
 
 [MIT license](LICENSE)

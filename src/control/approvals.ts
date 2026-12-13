@@ -1,8 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace, roleIds, type RoleConfig, type RoleId } from '../config.js';
-import { assertScopedFile, overlaps, worktreeRoot } from '../scope.js';
+import { scopedFiles, worktreeRoot } from '../scope.js';
+import { sha256 as hash } from '../shared/hash.js';
+import { escapeTerminalText, isAdapterId, isSingleLineText as text, isUuid } from '../shared/validation.js';
 
 export type Context = { dir: string; workspace: string; sessionId: string; roles: Record<RoleId, RoleConfig> };
 export type Gate = 1 | 2 | 3 | 'lightweight';
@@ -26,12 +28,9 @@ function fields(value: unknown, allowed: string[], name: string): asserts value 
     throw new Error(`Invalid plan.json ${name}. Expected fields: ${allowed.join(', ')}`);
   }
 }
-function text(value: unknown, empty = false): value is string {
-  return typeof value === 'string' && (empty || value.trim().length > 0) && !/[\x00-\x1f\x7f]/.test(value);
-}
 
 // Commands are descriptive evidence requirements. Nothing in this module executes them.
-export function parsePlan(raw: string): Plan {
+function validatedPlan(raw: string) {
   const plan: unknown = JSON.parse(raw);
   fields(plan, ['workspace', 'files', 'roles', 'checks', 'review'], 'root');
   const workspace = plan.workspace;
@@ -44,15 +43,12 @@ export function parsePlan(raw: string): Plan {
   if (!Array.isArray(plan.files) || !plan.files.length || !plan.files.every(file => text(file) && !/[?*]/.test(file))) {
     throw new Error('plan.json files must list exact workspace-relative files');
   }
-  const paths = plan.files.map(file => assertScopedFile(workspace, file));
-  if (paths.some((file, index) => paths.some((other, prior) => prior < index && overlaps(file, other)))) {
-    throw new Error('Duplicate or overlapping plan.json files');
-  }
+  const scope = scopedFiles(workspace, plan.files);
   fields(plan.roles, ['builder', 'auditor'], 'roles');
   for (const name of ['builder', 'auditor']) {
     const role = plan.roles[name];
     fields(role, ['cli', 'model', 'provider'], name);
-    if (!text(role.cli) || !/^[a-z][a-z0-9-]*$/.test(role.cli) || !text(role.model, true)
+    if (!isAdapterId(role.cli) || !text(role.model, true)
       || (role.provider !== undefined && !text(role.provider))) throw new Error(`Invalid plan.json ${name} role`);
   }
   fields(plan.review, ['required', 'differentProvider'], 'review');
@@ -77,7 +73,11 @@ export function parsePlan(raw: string): Plan {
     ids.add(check.id);
   }
   if (!plan.checks.some(check => !check.optional)) throw new Error('plan.json needs at least one mandatory check');
-  return plan as unknown as Plan;
+  return { plan: plan as unknown as Plan, scope };
+}
+
+export function parsePlan(raw: string): Plan {
+  return validatedPlan(raw).plan;
 }
 
 type Reference = { id: string; gate: Gate; digest: string };
@@ -111,8 +111,6 @@ interface View extends Reference {
 const req = '01-requirements.md';
 const design = '02-design.md';
 const manifest = 'plan.json';
-const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
 const control = (ctx: Context, file: string) => path.join(realpathSync(ctx.dir), 'control', file);
 const indexPath = (ctx: Context) => control(ctx, 'approvals.json');
 
@@ -137,7 +135,7 @@ function ledger(ctx: Context): Ledger {
   return state;
 }
 function snapshot(ctx: Context, ref: Reference): Snapshot {
-  if (!uuid.test(ref.id)) throw new Error('Invalid approval request ID');
+  if (!isUuid(ref.id)) throw new Error('Invalid approval request ID');
   const value = read(control(ctx, `request-${ref.id}.json`));
   const saved: Snapshot = JSON.parse(value);
   if (ref.digest !== hash(value) || saved.id !== ref.id || saved.gate !== ref.gate
@@ -180,16 +178,17 @@ function verify(saved: Snapshot, inputs: Record<string, string>): void {
   if (changes.length) throw new Error(`Human ${saved.gate === 'lightweight' ? saved.gate : 'Gate ' + saved.gate} approval is stale. Changed: ${changes.join(', ')}`);
 }
 
-function currentPlan(ctx: Context, state: Ledger, assignmentId?: string) {
+function currentPlan(ctx: Context, state: Ledger, assignmentId?: string, requirements?: Snapshot) {
   if (!state.gate2 && !state.gate1) active(ctx, state, 1);
   const saved = active(ctx, state, 2);
   const lightweight = saved.gate === 'lightweight';
-  if (!lightweight) verify(active(ctx, state, 1), drafts(ctx, 1));
-  verify(saved, drafts(ctx, 2));
+  const inputs = drafts(ctx, 2);
+  if (!lightweight) verify(requirements ?? active(ctx, state, 1), { [req]: inputs[req] });
+  verify(saved, inputs);
   if (lightweight && assignmentId && state.assignmentId && state.assignmentId !== assignmentId) {
     throw new Error('Lightweight approval already used for another assignment');
   }
-  return { id: saved.id, plan: parsePlan(saved.inputs[manifest]), lightweight, assignmentId: state.assignmentId,
+  return { id: saved.id, ...validatedPlan(saved.inputs[manifest]), lightweight, assignmentId: state.assignmentId,
     requirements: saved.inputs[req], design: saved.inputs[design] };
 }
 
@@ -201,7 +200,7 @@ export function approvedPlan(ctx: Context, assignmentId?: string) {
 export function bindLightweight(ctx: Context, id: string, assignmentId: string): void {
   const state = ledger(ctx);
   const plan = currentPlan(ctx, state, assignmentId);
-  if (!plan.lightweight || plan.id !== id || !uuid.test(assignmentId)) throw new Error('Invalid lightweight approval or assignment');
+  if (!plan.lightweight || plan.id !== id || !isUuid(assignmentId)) throw new Error('Invalid lightweight approval or assignment');
   if (!state.assignmentId) atomicWriteJson(indexPath(ctx), { ...state, assignmentId });
 }
 
@@ -257,8 +256,7 @@ function preview(ref: Reference, saved: Snapshot): View {
     } else lines.push(value);
   }
   // Never render active terminal control sequences from a draft in an approval prompt.
-  const summary = lines.join('\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
-    character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+  const summary = escapeTerminalText(lines.join('\n'));
   return { ...ref, approved: false, summary };
 }
 
@@ -329,20 +327,26 @@ interface ApprovalStatus {
   pending?: Reference;
   reason?: string;
 }
-export function approvalStatus(ctx: Context, delivery?: Delivery): ApprovalStatus {
+// Evaluate evidence against the plan we just verified, without another ledger read.
+export function inspectApprovals<T extends Delivery>(ctx: Context,
+  evaluate: (approval: ReturnType<typeof approvedPlan>) => T | undefined) {
+  let plan: Plan | undefined, delivery: T | undefined, problem: string | undefined;
   const result: ApprovalStatus = { gate1: false, gate2: false, gate3: false };
   try {
     const state = ledger(ctx);
     result.pending = state.pending;
     result.decisions = { gate1: state.gate1, gate2: state.gate2, gate3: state.gate3 };
-    if (state.gate1) {
-      verify(active(ctx, state, 1), drafts(ctx, 1));
+    const requirements = state.gate1 ? active(ctx, state, 1) : undefined;
+    if (requirements) {
+      verify(requirements, drafts(ctx, 1));
       result.gate1 = true;
     }
-    const plan = currentPlan(ctx, state);
+    const current = currentPlan(ctx, state, undefined, requirements);
+    plan = current.plan;
     result.gate2 = true;
-    result.lightweight = plan.lightweight;
-    result.assignmentId = plan.assignmentId;
+    result.lightweight = current.lightweight;
+    result.assignmentId = current.assignmentId;
+    try { delivery = evaluate(current); } catch (error) { problem = String(error); }
     if (state.gate3) {
       const saved = active(ctx, state, 3);
       if (!delivery?.ready || delivery.digest !== saved.inputs['Candidate and evidence']) {
@@ -351,5 +355,9 @@ export function approvalStatus(ctx: Context, delivery?: Delivery): ApprovalStatu
       result.gate3 = true;
     }
   } catch (error) { result.reason = (error as Error).message; }
-  return result;
+  return { approvals: result, delivery, problem, plan };
+}
+
+export function approvalStatus(ctx: Context, delivery?: Delivery): ApprovalStatus {
+  return inspectApprovals(ctx, () => delivery).approvals;
 }

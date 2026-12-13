@@ -1,4 +1,4 @@
-import { resolveExecutable, execSafe } from '../hc.js';
+import { binaryCheck, execSafe } from '../hc.js';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -35,10 +35,7 @@ export const codex: Adapter = {
     login: 'Launch codex and complete its official sign-in',
     docs: 'https://developers.openai.com/codex/auth/',
   },
-  async checkBinary(_model, env = process.env) {
-    const path = resolveExecutable('codex', env);
-    return { ok: Boolean(path), path, bin: 'codex' };
-  },
+  checkBinary: (_model, env) => binaryCheck('codex', env),
   async checkAuth(env = process.env) {
     const result = await execSafe('codex', ['login', 'status'], { env, timeout: 5000 });
     if (result.ok) return 'verified';

@@ -1,22 +1,21 @@
 import type { Command } from 'commander';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { modelFingerprint } from '../hc.js';
 import { withStateLock } from '../config.js';
 import { loadSession, appendEvent } from '../session/store.js';
-import type { Session, Runtime } from '../session/types.js';
+import type { Session, Assignment } from '../session/types.js';
 import { pending } from '../scope.js';
-import { approvalStatus, approvedPlan, confirmApproval, previewApproval, requestApproval, type Gate } from './approvals.js';
+import { escapeTerminalText as clean } from '../shared/validation.js';
+import { approvalStatus, approvedPlan, confirmApproval, inspectApprovals, previewApproval, requestApproval, type Gate } from './approvals.js';
 import { localPath } from './candidate.js';
-import { acknowledgeRetrospective, captureCandidate, deliveryStatus, recordChecks, retrospectiveRequest } from './evidence.js';
+import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readAssignments, recordChecks, retrospectiveRequest } from './evidence.js';
 
 type Target = { session: string; dir?: string };
 const current = (options: Target) => loadSession(path.resolve(options.dir || process.cwd()), options.session);
 const json = (data: unknown) => console.log(JSON.stringify(data, null, 2));
 const delivery = (s: Session) => deliveryStatus(s, approvedPlan(s));
-const clean = (value: string) => value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
-  c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
 // Re-open the session on every transition. The prompt never holds the lock.
 function locked<T>(options: Target, action: (s: Session) => T) {
@@ -104,19 +103,17 @@ export function registerControl(program: Command, invocation: string) {
 
 export function localStatus(session: Session) {
   const { sessionId, workspace, dir } = session;
-  const file = path.join(dir, 'runtime.json');
-  const runtime: Runtime | undefined = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
-  const assignments = Object.values(runtime?.assignments ?? {}).map(task => ({
+  let tasks: Assignment[] = [];
+  let runtimeError: string | undefined;
+  try { tasks = readAssignments(session); } catch (error) { runtimeError = String(error); }
+  const assignments = tasks.map(task => ({
     id: task.id, role: task.role, slot: task.slot, state: task.state, error: task.error, scope: task.scope,
     workspace: task.workspace, cwd: task.provider?.cwd, report: task.report, candidateId: task.candidateId,
     approvalId: task.approvalId, evidence: task.approvalId ? 'recorded' : 'legacy-unverified',
   }));
-  let details: ReturnType<typeof delivery> | undefined;
-  let problem: string | undefined;
-  if (approvalStatus(session).gate2) {
-    try { details = delivery(session); } catch (error) { problem = String(error); }
-  }
-  const approvals = approvalStatus(session, details);
+  const status = inspectApprovals(session, approval => runtimeError ? undefined : deliveryStatus(session, approval, tasks));
+  const { approvals, plan, delivery: details } = status;
+  const problem = runtimeError ?? status.problem;
   let staleRequest: string | undefined;
   if (approvals.pending) {
     try { previewApproval(session, approvals.pending.id, details); }
@@ -138,19 +135,32 @@ export function localStatus(session: Session) {
   }
   const roles = Object.fromEntries(Object.entries(session.roles).map(([key, value]) =>
     [key, { ...selection(value), isolation: value.isolation }]));
-  const plan = approvals.gate2 ? approvedPlan(session).plan : undefined;
   const approved = plan && { workspace: plan.workspace, files: plan.files, review: plan.review,
     checks: plan.checks.map(({ id, optional }) => ({ id, optional: !!optional })),
     roles: { builder: selection(plan.roles.builder), auditor: selection(plan.roles.auditor) } };
   return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments, delivery: details ?? null, problem, next };
 }
 
-export function renderStatus(value: ReturnType<typeof localStatus>) {
+export function renderStatus(value: ReturnType<typeof localStatus>, detailed = false) {
   const { approvals: a, delivery, assignments } = value;
-  return clean([
+  const header = [
     'Session: ' + value.sessionId, 'Session dir: ' + value.dir,
     'Gate 1 ' + (a.lightweight ? 'lightweight' : a.gate1 ? 'approved' : 'pending') +
       ' · Gate 2 ' + (a.gate2 ? 'approved' : 'pending') + ' · Gate 3 ' + (a.gate3 ? 'accepted' : 'pending'),
+  ];
+  if (!detailed) {
+    const passed = delivery?.checks.filter(check => check.status === 'passed').length;
+    const skipped = delivery?.checks.filter(check => check.status === 'skipped').length;
+    const next = value.staleRequest && !assignments.some(pending) ? 'Lead: replace the stale request.' : value.next;
+    const warning = delivery?.blocked || value.problem || a.reason;
+    return clean([...header,
+      assignments.length && `Assignments: ${assignments.length} total · ${assignments.filter(pending).length} pending`,
+      delivery && `Checks: ${passed}/${delivery.checks.length} passed · ${skipped} skipped · ${delivery.unresolved.length} open Blocker/Major`,
+      warning && !next.includes(warning) && warning,
+      'Next: ' + next,
+    ].filter(Boolean).map(line => String(line).split('\n')[0]).join('\n'));
+  }
+  return clean([...header,
     a.decisions && 'Decision IDs: ' + JSON.stringify(a.decisions),
     value.approved && 'Approved scope: ' + JSON.stringify(value.approved),
     a.reason, ...assignments.map(t => [t.role, t.slot, t.id, t.state, t.evidence, t.error].filter(Boolean).join(' ')),

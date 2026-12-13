@@ -134,6 +134,32 @@ if (['models', 'debug models'].includes(args.join(' '))) {
   return { root, env, cli, workspace, run, ok, calls, start, terminals, clean: () => rmSync(root, { recursive: true, force: true }) };
 }
 
+test('implicit commands never fall back to another session when metadata is damaged', () => {
+  const f = fixture();
+  try {
+    f.ok('setup', '--preset', 'agy-codex', '--yes');
+    const { dir } = f.start('first', '--with', 'builder=1');
+    const other = path.join(path.dirname(dir), 'newer');
+    mkdirSync(other);
+    const file = path.join(other, 'session.json');
+    const original = readFileSync(path.join(dir, 'session.json'), 'utf8');
+    const data = JSON.parse(original);
+    const calls = f.calls();
+    for (const contents of ['{', JSON.stringify({ ...data, sessionId: 'newer', roles: {} })]) {
+      writeFileSync(file, contents);
+      for (const args of [['stop'], ['worker', 'stop'], ['start', '--last'], ['stop', '--all']]) {
+        const result = f.run(...args);
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /newer/);
+      }
+    }
+    assert.deepEqual(f.calls(), calls);
+    assert.equal(readFileSync(path.join(dir, 'session.json'), 'utf8'), original);
+    assert.equal(JSON.parse(f.ok('sessions', '--json').stdout).length, 1);
+    f.ok('stop', 'first', '--include-lead');
+  } finally { f.clean(); }
+});
+
 test('M11 compiled commands, override inheritance, fail-closed behavior and isolation', () => {
   const f = fixture();
   try {
@@ -147,7 +173,9 @@ test('M11 compiled commands, override inheritance, fail-closed behavior and isol
     assert.equal(JSON.parse(readFileSync(metadataPath, 'utf8')).roles.builder.model, 'persisted model');
     const before = readFileSync(metadataPath, 'utf8');
     assert.notEqual(f.run('start', 'task', '--builder-cli', 'claude').status, 0); assert.equal(readFileSync(metadataPath, 'utf8'), before);
-    assert.notEqual(f.run('start', 'invalid-with', '--with', 'builder=0').status, 0);
+    for (const value of ['0', '01', '1e1', '0x10', '100']) {
+      assert.notEqual(f.run('start', 'invalid-with', '--with', 'builder=' + value).status, 0);
+    }
     assert.notEqual(f.run('start', '../escape').status, 0);
     f.ok('worker', 'start', '--session', 'task', '--role', 'builder'); assert.equal(f.terminals().length, 3);
     const listed = JSON.parse(f.ok('worker', 'list', '--session', 'task').stdout);
@@ -156,8 +184,21 @@ test('M11 compiled commands, override inheritance, fail-closed behavior and isol
       const row = listed.find((item: { address: string }) => item.address === terminal.address);
       assert.ok(row, `worker list missing ${terminal.address}`); assert.equal(row.state, 'running'); assert.equal(row.labels.ds_role, terminal.labels.ds_role);
     }
-    f.ok('worker', 'start', '--session', 'task', '--role', 'builder', '--cli', 'claude', '--model', '');
-    const status = f.ok('status', 'task'); assert.match(status.stdout, /Session dir:/); assert.match(status.stdout, /provider_start/);
+    f.ok('worker', 'start', '--session', 'task', '--role', 'builder', '--slot', '01', '--cli', 'claude', '--model', '');
+    const brief = f.ok('status', 'task').stdout;
+    assert.match(brief, /Session dir:/);
+    assert.match(brief, /Next:/);
+    assert.match(brief, /α Lead · task @ project/);
+    assert.doesNotMatch(brief, /provider_start|ds_instance|Approved scope:/);
+    assert.doesNotMatch(brief, /identity mismatch/);
+    const terminals = f.terminals();
+    const different = structuredClone(terminals);
+    different[0].labels.ds_model = 'unexpected';
+    writeFileSync(f.env.DSQ_TEST_STATE!, JSON.stringify(different));
+    assert.match(f.ok('status', 'task').stdout, /identity mismatch/);
+    writeFileSync(f.env.DSQ_TEST_STATE!, JSON.stringify(terminals));
+    const status = f.ok('status', 'task', '--details');
+    assert.match(status.stdout, /provider_start/);
     for (const terminal of f.terminals()) { assert.ok(status.stdout.includes(terminal.address)); assert.ok(status.stdout.includes(terminal.labels.ds_role)); }
     assert.match(status.stdout, /α Lead · task @ project/); assert.match(status.stdout, /β Builder 1 · task @ project/);
     f.ok('attach', 'task'); assert.notEqual(f.run('dispatch', '--session', 'task', '--role', 'builder').status, 0);
@@ -280,6 +321,7 @@ test('M11 approval requests bind exact documents and refuse scripted, managed or
     assert.equal(existsSync(path.join(dir, 'approval.json')), false);
     const calls = f.calls().length;
     assert.match(f.ok('status', 'task', '--local').stdout, /task/);
+    assert.match(f.ok('status', 'task', '--local', '--details').stdout, /Approved scope:/);
     assert.equal(control.status().sessionId, 'task');
     const status = control.status();
     assert.deepEqual(status.approved.files, control.plan.files);

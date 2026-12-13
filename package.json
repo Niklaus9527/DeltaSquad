@@ -1,6 +1,6 @@
 {
   "name": "deltasquad",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Role \u00d7 Adapter \u00d7 Session orchestration for coding agents",
   "license": "MIT",
   "type": "module",

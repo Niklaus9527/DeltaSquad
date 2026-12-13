@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, canonicalWorkspace, roleIds, withStateLock, type RoleId } from '../config.js';
 import { HcClient, formatCoreIdentity, isTerminalNotFound, type Terminal } from '../hc.js';
-import { digest } from '../dispatch.js';
+import { sha256 } from '../shared/hash.js';
+import { isSlotNumber } from '../shared/validation.js';
 import type { Runtime, RuntimeHc, Session, ProviderRecord } from './types.js';
 import { appendEvent, isLive } from './store.js';
 
@@ -50,7 +51,7 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
     }
   }
   return <T>(action: (runtime: Runtime) => Promise<T>) => withStateLock(path.join(session.dir, '.state.lock'), async () => {
-    const project = digest(canonicalWorkspace(session.workspace));
+    const project = sha256(canonicalWorkspace(session.workspace));
     const runtime: Runtime = existsSync(runtimePath(session)) ? JSON.parse(readFileSync(runtimePath(session), 'utf8')) : {
       version: 1, project, coreId: liveCore.id, corePid: liveCore.pid, core: formatCoreIdentity(liveCore),
       stopping: false, providers: {}, assignments: {}, views: {}, frontends: [],
@@ -87,7 +88,7 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
   });
 }
 export function providerKey(role: RoleId, slot: number): string {
-  if (!roleIds.includes(role) || !Number.isInteger(slot) || slot < 1 || slot > 99 || (role === 'lead' && slot !== 1)) {
+  if (!roleIds.includes(role) || !isSlotNumber(slot) || (role === 'lead' && slot !== 1)) {
     throw new Error('Invalid role or slot');
   }
   return `${role}/${slot}`;
@@ -100,13 +101,17 @@ export function roleLabels(session: Session, runtime: Runtime, key: string, reco
 export function terminalProof(terminal: Terminal): string {
   const stable = { id: terminal.id, pid: terminal.pid, created_ms: terminal.created_ms, created_at: terminal.created_at, started_at: terminal.started_at };
   if (!stable.created_ms && !stable.created_at && !stable.started_at) throw new Error('Legacy terminal lacks stable creation identity');
-  return digest(JSON.stringify(stable));
+  return sha256(JSON.stringify(stable));
+}
+export function matchesProvider(session: Session, runtime: Runtime, key: string, record: ProviderRecord, terminal: Terminal): boolean {
+  return Object.entries(roleLabels(session, runtime, key, record)).every(([k, value]) => terminal.labels[k] === value)
+    && canonicalWorkspace(terminal.cwd) === record.cwd && (!record.legacy || terminalProof(terminal) === record.proof);
 }
 export async function verifyProvider(session: Session, hc: RuntimeHc, runtime: Runtime, key: string, record: ProviderRecord, allowFinished = false): Promise<Terminal> {
   const terminal = await hc.getTerminal(record.address);
-  if (!Object.entries(roleLabels(session, runtime, key, record)).every(([k, value]) => terminal.labels[k] === value)
-    || canonicalWorkspace(terminal.cwd) !== record.cwd || (!allowFinished && !isLive(terminal))
-    || (record.legacy && terminalProof(terminal) !== record.proof)) throw new Error(`Provider ownership or liveness mismatch: ${key}`);
+  if (!matchesProvider(session, runtime, key, record, terminal) || (!allowFinished && !isLive(terminal))) {
+    throw new Error(`Provider ownership or liveness mismatch: ${key}`);
+  }
   return terminal;
 }
 export function processExists(pid: number): boolean {

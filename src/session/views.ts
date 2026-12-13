@@ -3,7 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ROLE_DEFS, stateRoot, withStateLock, ws6, type RoleId } from '../config.js';
 import { HcClient, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
-import { digest } from '../dispatch.js';
+import { sha256 } from '../shared/hash.js';
+import { isUuid, isWorkspaceHash } from '../shared/validation.js';
 import { appendEvent, loadSession, validateSessionId } from './store.js';
 import { listRuntime, providerKey, processExists, runtimePath, updateRuntime, verifyProvider } from './runtime.js';
 import type { Session, Runtime, StoredView, RuntimeHc, AttachOptions, ProviderRecord } from './types.js';
@@ -50,7 +51,7 @@ export async function releaseSessionWriter(session: Session, id: string, hc: Run
   });
 }
 export function frontendIdentity(frontend: Frontend): string {
-  return digest(JSON.stringify([frontend.kind, frontend.endpoint, frontend.session || '']));
+  return sha256(JSON.stringify([frontend.kind, frontend.endpoint, frontend.session || '']));
 }
 const displayText = (text: string) => text.normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
   character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
@@ -72,7 +73,7 @@ function projectLabels(projects: string[]): Map<string, string> {
       label = displayText(segments.slice(-length).join('/'));
     }
     if (unique.some(other => other !== project && displayText(parts.get(other)!.slice(-length).join('/') || path.parse(other).root) === label)) {
-      label += `~${digest(project).slice(0, 12)}`;
+      label += `~${sha256(project).slice(0, 12)}`;
     }
     labels.set(project, label);
   }
@@ -81,7 +82,7 @@ function projectLabels(projects: string[]): Map<string, string> {
 function knownSessions(session: Session): Session[] {
   const root = path.dirname(path.dirname(session.dir));
   const sessions: Session[] = [];
-  for (const bucket of readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^[a-f\d]{6}$/.test(entry.name))) {
+  for (const bucket of readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && isWorkspaceHash(entry.name))) {
     for (const entry of readdirSync(path.join(root, bucket.name), { withFileTypes: true }).filter(entry => entry.isDirectory())) {
       const directory = path.join(root, bucket.name, entry.name);
       if (!existsSync(path.join(directory, 'session.json')) || !existsSync(path.join(directory, 'runtime.json'))) continue;
@@ -315,7 +316,7 @@ export async function attachSession(session: Session, options: AttachOptions, hc
   return { frontend, target: caller?.target };
 }
 export async function readViewerTarget(sessionDir: string, id: string, env = process.env): Promise<ViewerTarget> {
-  if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id)) throw new Error('Invalid view binding');
+  if (!isUuid(id)) throw new Error('Invalid view binding');
   const session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8')) as Session;
   const expected = path.join(stateRoot(env), ws6(session.workspace), validateSessionId(session.sessionId));
   if (realpathSync(expected) !== realpathSync(sessionDir)) throw new Error('View session is outside its canonical state directory');

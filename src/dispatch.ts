@@ -1,11 +1,12 @@
-import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteText, type RoleId } from './config.js';
 import { approvedPlan, bindLightweight, type Context } from './control/approvals.js';
-import { assertScopedFile, overlaps } from './scope.js';
+import { scopedFiles } from './scope.js';
+import { sha256 } from './shared/hash.js';
+import { isUuid } from './shared/validation.js';
 
-export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+type Approval = ReturnType<typeof approvedPlan>;
 
 function snapshot(dir: string, relative: string, contents: string): void {
   const file = path.join(dir, relative);
@@ -27,7 +28,7 @@ export function readHandoff(session: { dir: string; workspace: string }, role: R
     return values[0]?.[1];
   };
   const id = field('assignment_id');
-  if (!id || !/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(id)
+  if (!isUuid(id)
     || field('role') !== role || field('slot') !== String(slot)) throw new Error('Handoff assignment, role or slot is invalid');
   const scope: string[] = role === 'builder' ? JSON.parse(field('files') || 'null') : [];
   if (!Array.isArray(scope) || (role === 'builder' && !scope.length) || scope.some(file => typeof file !== 'string'
@@ -37,22 +38,22 @@ export function readHandoff(session: { dir: string; workspace: string }, role: R
   const lens = role === 'auditor' ? field('lens')?.trim() : undefined;
   if (role === 'auditor' && (!round || !Number.isSafeInteger(round) || round < 1 || String(round) !== field('round')
     || !lens || report !== `reports/r${round}-a${slot}.md`)) throw new Error('Auditor review fields are invalid');
-  return { id, dir, source, file, scope, text, report, round, lens, role, slot, hash: digest(text) };
+  return { id, dir, source, file, scope, text, report, round, lens, role, slot, hash: sha256(text) };
 }
 
-export function prepareDispatch(session: Context, handoff: ReturnType<typeof readHandoff>, candidateId?: string) {
+export function dispatchScope(approval: Approval, handoff: ReturnType<typeof readHandoff>) {
+  const scope = scopedFiles(approval.plan.workspace, handoff.scope);
+  const allowed = new Set(approval.scope);
+  if (scope.some(file => !allowed.has(file))) throw new Error('Handoff requires distinct files within the approved scope');
+  return scope;
+}
+
+export function prepareDispatch(session: Context, handoff: ReturnType<typeof readHandoff>, approval: Approval, candidateId?: string) {
   const { id, dir, file, text, source, hash, role, slot, round, lens, report } = handoff;
-  const builderId = role === 'builder' ? id : undefined;
-  const approval = approvedPlan(session, builderId);
-  const { plan, requirements, design } = approval;
-  const allowed = new Set(plan.files.map(f => assertScopedFile(plan.workspace, f)));
-  const scope = handoff.scope.map(f => assertScopedFile(plan.workspace, f));
-  if (scope.some((f, i) => !allowed.has(f) || scope.slice(0, i).some(other => overlaps(f, other)))) {
-    throw new Error('Handoff requires distinct files within the approved scope');
-  }
+  const { requirements, design } = approval;
   const documents = {
-    requirements: 'handoffs/requirements-' + digest(requirements) + '.md',
-    design: 'handoffs/design-' + digest(design) + '.md',
+    requirements: 'handoffs/requirements-' + sha256(requirements) + '.md',
+    design: 'handoffs/design-' + sha256(design) + '.md',
   };
   const message = JSON.stringify({
     assignment_id: id, role, slot, handoff: 'handoffs/dispatch-' + id + '.md', source, digest: hash,
@@ -62,15 +63,16 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
   if (Buffer.byteLength(message, 'utf8') >= 900) throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
 
   function seal() {
-    const current = approvedPlan(session, builderId);
+    // The session lock guards DSQ state, not edits to the drafts during a worktree scan.
+    const current = approvedPlan(session, role === 'builder' ? id : undefined);
     if (current.id !== approval.id || realpathSync(file) !== file || readFileSync(file, 'utf8') !== text) {
       throw new Error('Approval or handoff changed during startup');
     }
-    for (const f of handoff.scope) assertScopedFile(plan.workspace, f);
+    dispatchScope(current, handoff);
     snapshot(dir, 'handoffs/dispatch-' + id + '.md', text);
     snapshot(dir, documents.requirements, requirements);
     snapshot(dir, documents.design, design);
-    if (builderId && current.lightweight) bindLightweight(session, current.id, builderId);
+    if (role === 'builder' && current.lightweight) bindLightweight(session, current.id, id);
   }
-  return { id, approval, scope, report, message, seal, documents };
+  return { message, seal, documents };
 }

@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
+import { isSingleLineText as text } from '../shared/validation.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
 import type { Context, Delivery, Plan } from './approvals.js';
@@ -93,7 +94,7 @@ function ledger(ctx: Context): Ledger {
   }
   return data;
 }
-function assignments(ctx: Context): Assignment[] {
+export function readAssignments(ctx: Context): Assignment[] {
   const file = localPath(ctx.dir, 'runtime.json');
   if (!present(file)) return [];
   const runtime = JSON.parse(readText(file));
@@ -164,7 +165,7 @@ function inspect(state: Ledger, { id: approvalId, plan }: Approval) {
 
 export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const state = ledger(ctx);
-  const tasks = assignments(ctx).filter(task => task.role === 'builder');
+  const tasks = readAssignments(ctx).filter(task => task.role === 'builder');
   if (tasks.some(pending)) throw new Error('Builder still active. Recover its result first.');
   const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered } = inspect(state, approval);
   if (uncovered.length) throw new Error('Dispatch an approved task to extend the baseline before capturing a candidate');
@@ -181,7 +182,6 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   return candidate;
 }
 
-const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && !/[\x00-\x1f\x7f]/.test(value);
 const external = (check: Check) => check.source === 'ci' || check.source === 'human';
 // A build may omit counts. Explicit zero counts mean the test run covered nothing.
 const emptySuccess = (check: Check) => check.exitCode === 0 && check.passed === 0 && check.failed === 0 && check.skipped === 0;
@@ -217,7 +217,7 @@ export function recordChecks(ctx: Context, approval: Approval, input: unknown) {
   if (!text(entry?.candidateId) || !Array.isArray(entry.checks) || !entry.checks.length) throw new Error('Expected candidateId and checks');
   const state = ledger(ctx);
   const saved = state.candidates.find(candidate => candidate.id === entry.candidateId);
-  if (!saved || saved.approvalId !== approval.id || assignments(ctx).some(task => task.role === 'builder' && pending(task))) {
+  if (!saved || saved.approvalId !== approval.id || readAssignments(ctx).some(task => task.role === 'builder' && pending(task))) {
     throw new Error('Missing or stale candidate, or active Builder. Capture a candidate before testing.');
   }
   const seen = new Set<string>();
@@ -329,15 +329,37 @@ function providerConflict(plan: Plan, tasks: Assignment[]): boolean {
   });
 }
 
-// A local read only. The history of an assignment never changes when its evidence ages.
-export function deliveryStatus(ctx: Context, approval: Approval) {
+// Scope and review stop conditions apply to every write. Missing or stale
+// verification evidence may still require a Builder to repair the candidate.
+function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
   const state = ledger(ctx);
-  const tasks = assignments(ctx);
   const plan = approval.plan;
   const current = state.baselines.some(base => base.data.workspace === plan.workspace) ? inspect(state, approval) : undefined;
+  const { history, rules } = reviewHistory(ctx, state);
+  // This detects net changes beyond the assignments. It cannot identify who wrote a file.
+  const sent = tasks.filter(task => task.workspace === plan.workspace && task.approvalId && task.provider);
+  const dispatched = new Set(sent.filter(task => task.role === 'builder').flatMap(task => task.scope));
+  const unattributed = sent.length && current ? current.changed.filter(name =>
+    !current.outside.includes(name) && !dispatched.has(path.join(plan.workspace, name))) : [];
+  const violations = [...(current?.issues ?? [])];
+  if (unattributed.length) violations.push(`Changes outside dispatched scope (unattributed): ${JSON.stringify(unattributed)}`);
+  if (rules.blocked) violations.push(rules.blocked);
+  const blocked = violations.join('. ') || undefined;
+  return { state, current, history, rules, unattributed, blocked };
+}
+
+export function assertCanBuild(ctx: Context, approval: Approval) {
+  const { current, blocked } = writeState(ctx, approval, readAssignments(ctx));
+  if (!current || current.uncovered.length) throw new Error('Missing workspace baseline for approved files');
+  if (blocked) throw new Error(blocked);
+}
+
+// A local read only. The history of an assignment never changes when its evidence ages.
+export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAssignments(ctx)) {
+  const { state, current, history, rules, unattributed, blocked } = writeState(ctx, approval, tasks);
+  const plan = approval.plan;
   const candidate = current?.saved;
   const checks = checkResults(ctx, state, plan, candidate?.id);
-  const { history, rules } = reviewHistory(ctx, state);
   // A fix accepted for B is not evidence that A was ever fixed. When the
   // worktree returns to A, require an explicit disposition for its known issues.
   const sameRevision = history.filter(row => row.verified && row.revision === current?.revision);
@@ -348,15 +370,6 @@ export function deliveryStatus(ctx: Context, approval: Approval) {
     const status = candidateId !== candidate?.id ? 'stale' : integrity;
     return { assignmentId, candidateId, lens, slot, round, original, report, digest, status, integrity, findings };
   });
-  // This detects net changes beyond the assignments. It cannot identify who wrote a file.
-  const sent = tasks.filter(task => task.workspace === plan.workspace && task.approvalId && task.provider);
-  const dispatched = new Set(sent.filter(task => task.role === 'builder').flatMap(task => task.scope));
-  const unattributed = sent.length && current ? current.changed.filter(name =>
-    !current.outside.includes(name) && !dispatched.has(path.join(plan.workspace, name))) : [];
-  const violations = [...(current?.issues ?? [])];
-  if (unattributed.length) violations.push(`Changes outside dispatched scope (unattributed): ${JSON.stringify(unattributed)}`);
-  if (rules.blocked) violations.push(rules.blocked);
-  const blocked = violations.join('. ') || undefined;
   const issues: string[] = blocked ? [blocked] : [];
   const outstanding = tasks.filter(pending).map(task => task.id);
   if (outstanding.length) issues.push(`Recover outstanding assignments: ${outstanding.join(', ')}`);

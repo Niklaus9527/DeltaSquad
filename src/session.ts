@@ -1,22 +1,21 @@
 import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { canonicalWorkspace, roleIds, withStateLock, type RoleConfig, type RoleId } from './config.js';
-import { getAdapter, launchDirectory } from './adapters/index.js';
-import { HcClient, isTerminalNotFound, modelFingerprint, type Terminal } from './hc.js';
+import { roleIds, withStateLock, type RoleConfig, type RoleId } from './config.js';
+import { HcClient, isTerminalNotFound, type Terminal } from './hc.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
-import { captureCandidate, ensureBaseline, deliveryStatus, sealReport } from './control/evidence.js';
-import { prepareDispatch, readHandoff, digest } from './dispatch.js';
+import { assertCanBuild, captureCandidate, ensureBaseline, sealReport } from './control/evidence.js';
+import { dispatchScope, prepareDispatch, readHandoff } from './dispatch.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { collectReceipt, reportMatches } from './receipts.js';
-import { appendEvent, effectiveRoles, isLive } from './session/store.js';
+import { appendEvent, isLive } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider } from './session/runtime.js';
-import { reconcileRole } from './session/providers.js';
+import { reconcileRole, resolveRole } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
 import type { Assignment, AttachOptions, ProviderRecord, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
 
 export type * from './session/types.js';
 export * from './session/store.js';
-export { listRuntime } from './session/runtime.js';
+export { listRuntime, matchesProvider } from './session/runtime.js';
 export * from './session/providers.js';
 export * from './session/views.js';
 
@@ -26,11 +25,9 @@ type DispatchOptions = (AttachOptions | WorkerOptions) & {
 };
 
 function verifyTarget(session: Session, role: Worker, plan: Plan, provider: ProviderRecord, env = process.env) {
-  const expected = plan.roles[role];
-  const cwd = launchDirectory(getAdapter(expected.cli, env), role, plan.workspace, path.join(session.dir, 'reports'));
-  if (provider.cli !== expected.cli || provider.model !== modelFingerprint(expected.model)
-    || provider.selection !== digest(JSON.stringify([expected.cli, expected.model, plan.workspace, cwd]))
-    || provider.workspace !== plan.workspace || provider.cwd !== cwd) {
+  const expected = resolveRole(session, role, { ...plan.roles[role], cwd: plan.workspace, env });
+  if (provider.cli !== expected.selected.cli || provider.model !== expected.model || provider.selection !== expected.selection
+    || provider.workspace !== plan.workspace || provider.cwd !== expected.cwd) {
     throw new Error('Worker instance differs from the approved role or worktree. Check the prewarmed slot and plan.json.');
   }
 }
@@ -48,8 +45,7 @@ async function resolveWorker(session: Session, role: Worker, key: string, option
     } catch (error) { if (!isTerminalNotFound(error)) throw error; }
   }
   // Any override selects a fresh combination based on the session defaults.
-  const selected = effectiveRoles(session.roles, undefined, { [role]: { cli: options.cli, model: options.model } }, options.env)[role];
-  const workspace = options.cwd ? canonicalWorkspace(options.cwd) : session.workspace;
+  const { selected, workspace } = resolveRole(session, role, options);
   if (workspace !== plan.workspace || selected.cli !== plan.roles[role].cli || selected.model !== plan.roles[role].model) {
     throw new Error('Effective worker configuration or worktree is outside the approved plan');
   }
@@ -73,10 +69,16 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const prior = existsSync(runtimePath(session))
     ? existingTask(JSON.parse(readFileSync(runtimePath(session), 'utf8')), handoff) : undefined;
   if (prior) return recoverAssignment(session, id, hc);
-  const approval = approvedPlan(session, role === 'builder' ? id : undefined);
+  const builderId = role === 'builder' ? id : undefined;
+  const approval = approvedPlan(session, builderId);
+  function recheckApproval(when: string) {
+    const current = approvedPlan(session, builderId);
+    if (current.id !== approval.id) throw new Error('Approval changed ' + when);
+    return current;
+  }
   const { plan } = approval;
   const { workspace } = plan;
-  const { scope } = prepareDispatch(session, handoff);
+  dispatchScope(approval, handoff);
   const initial = await updateRuntime(session, hc, async runtime => runtime);
   const worker = await resolveWorker(session, role, key, options, plan, initial, hc);
   const commitReservation = await prepareTransition(session, hc);
@@ -84,21 +86,19 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (runtime.core !== initial.core) throw new Error('Core changed before reservation');
     if (runtime.stopping) throw new Error('Session is stopping');
     if (existingTask(runtime, handoff)) return;
+    const fresh = recheckApproval('before reservation');
+    const scope = dispatchScope(fresh, handoff);
     const tasks = Object.values(runtime.assignments);
     if (tasks.some(a => pending(a) && (providerKey(a.role, a.slot) === key
       || a.scope.some(file => scope.some(other => overlaps(file, other)))))) {
       throw new Error('Worker slot or Builder file scope is busy');
     }
     if (report && tasks.some(a => a.report === report && a.state !== 'failed')) throw new Error('Use a fresh review round and report path');
-    const fresh = approvedPlan(session, role === 'builder' ? id : undefined);
-    if (fresh.id !== approval.id) throw new Error('Approval changed before reservation');
-    ensureBaseline(session, approval);
-    if (role === 'builder') {
-      const { blocked } = deliveryStatus(session, approval);
-      if (blocked) throw new Error(blocked);
-    }
-    const candidateId = role === 'auditor' ? captureCandidate(session, approval).id : undefined;
-    const prepared = prepareDispatch(session, handoff, candidateId);
+    ensureBaseline(session, fresh);
+    if (role === 'builder') assertCanBuild(session, fresh);
+    const candidateId = role === 'auditor' ? captureCandidate(session, fresh).id : undefined;
+    // Baseline and candidate capture can run Git while the drafts remain editable.
+    const prepared = prepareDispatch(session, handoff, recheckApproval('during reservation'), candidateId);
     runtime.assignments[id] = { id, role, slot, digest: handoff.hash, scope, workspace, approvalId: approval.id,
       builderProvider: role === 'builder' ? plan.roles.builder.provider : undefined, candidateId, report, round, lens,
       owner: process.pid, state: 'preparing' };
@@ -127,14 +127,9 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
         throw new Error('Provider changed before dispatch intent');
       }
       verifyTarget(session, role, plan, record, options.env);
-      if (approvedPlan(session, role === 'builder' ? id : undefined).id !== approval.id) {
-        throw new Error('Approval changed during startup');
-      }
-      if (role === 'builder') {
-        const { blocked } = deliveryStatus(session, approval);
-        if (blocked) throw new Error(blocked);
-      }
-      if (role === 'auditor' && captureCandidate(session, approval).id !== assignment.candidateId) {
+      const fresh = recheckApproval('during startup');
+      if (role === 'builder') assertCanBuild(session, fresh);
+      if (role === 'auditor' && captureCandidate(session, fresh).id !== assignment.candidateId) {
         throw new Error('Candidate changed before dispatch');
       }
       const current = JSON.parse(readFileSync(path.join(session.dir, 'session.json'), 'utf8'));

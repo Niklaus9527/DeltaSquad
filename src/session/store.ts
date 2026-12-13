@@ -1,9 +1,10 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, canonicalWorkspace, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
 import { getAdapter, validateRoleConfig } from '../adapters/index.js';
 import { planTemplate } from '../control/approvals.js';
-import { digest } from '../dispatch.js';
+import { sha256 } from '../shared/hash.js';
+import { isSlotText, isWorkspaceHash } from '../shared/validation.js';
 import type { Terminal } from '../hc.js';
 import type { Session, SessionRoles, RoleOverrides, RuntimeHc } from './types.js';
 
@@ -27,83 +28,110 @@ export function effectiveRoles(global: Record<RoleId, RoleConfig>, saved?: Recor
   }
   return result;
 }
-function assertWorkspaceBucket(root: string, workspace: string): void {
-  if (!existsSync(root)) return;
+// A bucket is trustworthy only after checking every readable workspace claim,
+// even the ones whose session ID or role configuration is otherwise invalid.
+function readBucket(root: string, workspace?: string, strict = false) {
+  const records = new Map<string, Session>();
+  // Check components below the configured state root, which may itself be an alias.
+  const bucket = lstatSync(root, { throwIfNoEntry: false });
+  if (!bucket) return records;
+  if (!bucket.isDirectory()) throw new Error('Invalid session bucket directory');
   for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory()) {
+      if (strict && entry.isSymbolicLink()) throw new Error(`Redirected session: ${entry.name}`);
+      continue;
+    }
     const metadata = path.join(root, entry.name, 'session.json');
-    if (!existsSync(metadata)) continue;
-    let other: Session;
-    try { other = JSON.parse(readFileSync(metadata, 'utf8')) as Session; }
-    catch { continue; }
-    if (!other || typeof other.workspace !== 'string') continue;
-    if (canonicalWorkspace(other.workspace) !== workspace) throw new Error(`Workspace hash collision with ${other.workspace}`);
+    let data: Session;
+    try {
+      if (!lstatSync(metadata, { throwIfNoEntry: false })?.isFile()) throw new Error('Missing regular session.json');
+      data = JSON.parse(readFileSync(metadata, 'utf8'));
+      if (typeof data?.workspace !== 'string') throw new Error('Missing workspace');
+    } catch (cause) {
+      if (strict) throw new Error(`Unreadable session metadata: ${entry.name}. Specify a session explicitly.`, { cause });
+      continue;
+    }
+    const owner = canonicalWorkspace(data.workspace);
+    workspace ??= owner;
+    if (owner !== workspace) throw new Error(`Workspace hash collision with ${data.workspace}`);
+    records.set(entry.name, data);
   }
+  return records;
 }
-export function loadSession(workspace: string, id: string, env = process.env): Session {
-  const canonical = canonicalWorkspace(workspace);
-  const hash = ws6(canonical);
-  const root = path.join(stateRoot(env), hash);
-  assertWorkspaceBucket(root, canonical);
+function sessionFrom(data: Session, id: string, root: string, env: NodeJS.ProcessEnv): Session {
   const dir = path.join(root, validateSessionId(id));
-  const data = JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8')) as Session;
   validateConfig({ version: data.version, roles: data.roles });
-  if (data.sessionId !== id || data.ws6 !== hash || canonicalWorkspace(data.workspace) !== canonical || !data.createdAt || !data.updatedAt) {
+  if (data.sessionId !== id || data.ws6 !== path.basename(root) || ws6(data.workspace) !== data.ws6 || !data.createdAt || !data.updatedAt) {
     throw new Error('Session metadata does not match the requested workspace and ID');
   }
   return { ...data, roles: effectiveRoles(data.roles, undefined, {}, env), dir };
 }
-export interface SessionSummary {
-  sessionId: string;
-  workspace: string;
-  ws6: string;
-  dir: string;
-  createdAt: string;
-  updatedAt: string;
-  roles: SessionRoles;
+export function loadExistingSession(workspace: string, id: string, env = process.env): Session | undefined {
+  const canonical = canonicalWorkspace(workspace);
+  const root = path.join(stateRoot(env), ws6(canonical));
+  const dir = path.join(root, validateSessionId(id));
+  const data = readBucket(root, canonical).get(id);
+  if (data) return sessionFrom(data, id, root, env);
+  // A malformed, incomplete or redirected entry still occupies its name.
+  if (lstatSync(dir, { throwIfNoEntry: false })) throw new Error(`Unreadable session metadata: ${id}`);
+}
+export function loadSession(workspace: string, id: string, env = process.env): Session {
+  const session = loadExistingSession(workspace, id, env);
+  if (!session) throw new Error(`No session named ${id} for this workspace`);
+  return session;
+}
+export interface SessionSummary extends Session {
   live: boolean;
   liveRoles: string[];
   corrupted?: boolean;
 }
-export async function listSessions(workspace?: string, env = process.env, hc?: Pick<RuntimeHc, 'listTerminals'>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
+export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: boolean } = {}): Session[] {
   const root = stateRoot(env);
   if (!existsSync(root)) return [];
-  const canonical = canonicalWorkspace(workspace ?? process.cwd());
+  const canonical = canonicalWorkspace(workspace);
   const buckets = options.all
-    ? readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^[a-f\d]{6}$/.test(entry.name)).map(entry => entry.name)
+    ? readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && isWorkspaceHash(entry.name)).map(entry => entry.name)
     : [ws6(canonical)];
-  const summaries: SessionSummary[] = [];
+  const sessions: Session[] = [];
   for (const bucket of buckets) {
-    let entries;
-    try { entries = readdirSync(path.join(root, bucket), { withFileTypes: true }); } catch { continue; }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+    const directory = path.join(root, bucket);
+    let records;
+    // A history listing may skip broken records. Never silently select an older target for a mutation.
+    try { records = readBucket(directory, options.all ? undefined : canonical, options.strict); }
+    catch (error) {
+      if (options.strict) throw error;
+      continue;
+    }
+    for (const [id, data] of records) {
       try {
-        const dir = path.join(root, bucket, entry.name);
-        if (realpathSync(dir) !== path.join(realpathSync(root), bucket, entry.name)) continue;
-        const metadata = JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8')) as Session;
-        if (metadata.ws6 !== bucket || metadata.sessionId !== entry.name || ws6(metadata.workspace) !== bucket
-          || !Number.isFinite(Date.parse(metadata.createdAt)) || !Number.isFinite(Date.parse(metadata.updatedAt))
-          || (!options.all && canonicalWorkspace(metadata.workspace) !== canonical)) continue;
-        const session = loadSession(metadata.workspace, metadata.sessionId, env);
-        summaries.push({ ...session, live: false, liveRoles: [] });
-      } catch { continue; }
+        if (typeof data.createdAt !== 'string' || typeof data.updatedAt !== 'string'
+          || !Number.isFinite(Date.parse(data.createdAt)) || !Number.isFinite(Date.parse(data.updatedAt))) throw new Error('Invalid session timestamps');
+        sessions.push(sessionFrom(data, id, directory, env));
+      } catch (cause) {
+        if (options.strict) throw new Error(`Invalid session: ${id}. Specify a session explicitly.`, { cause });
+      }
     }
   }
-  if (hc) {
+  return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId));
+}
+export async function listSessions(workspace = process.cwd(), env = process.env, hc?: Pick<RuntimeHc, 'listTerminals'>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
+  const summaries = listStoredSessions(workspace, env, options).map<SessionSummary>(session => ({
+    ...session, live: false, liveRoles: [],
+  }));
+  if (hc && summaries.length) {
     try {
-      const rows = await hc.listTerminals(options.all ? {} : { ds_ws: ws6(canonical) });
+      const rows = await hc.listTerminals(options.all ? {} : { ds_ws: ws6(workspace) });
       for (const summary of summaries) {
         summary.liveRoles = [...new Set(rows.filter(row => isLive(row) && row.labels.ds_ws === summary.ws6
           && row.labels.ds_session === summary.sessionId && roleIds.includes(row.labels.ds_role as RoleId)
-          && /^[1-9]\d?$/.test(row.labels.ds_slot)
-          && (!row.labels.ds_project || row.labels.ds_project === digest(canonicalWorkspace(summary.workspace))))
+          && isSlotText(row.labels.ds_slot)
+          && (!row.labels.ds_project || row.labels.ds_project === sha256(canonicalWorkspace(summary.workspace))))
           .map(row => `${row.labels.ds_role}/${row.labels.ds_slot}`))].sort();
         summary.live = summary.liveRoles.length > 0;
       }
     } catch { /* hc is optional for historical session discovery */ }
   }
-  return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId));
+  return summaries;
 }
 export function appendEvent(session: Session, type: string, detail: Record<string, unknown> = {}): void {
   appendFileSync(path.join(session.dir, 'events.jsonl'), JSON.stringify({ ...detail, ts: new Date().toISOString(), type, sessionId: session.sessionId }) + '\n', { mode: 0o600 });
@@ -115,14 +143,13 @@ export function initSession(workspace: string, id?: string, overrides: RoleOverr
   }
   const hash = ws6(canonical);
   const root = path.join(stateRoot(env), hash);
-  assertWorkspaceBucket(root, canonical);
-  if (id !== undefined) validateSessionId(id);
-  const previous = id && existsSync(path.join(root, id, 'session.json')) ? loadSession(canonical, id, env) : undefined;
+  if (id === undefined) readBucket(root, canonical);
+  const previous = id === undefined ? undefined : loadExistingSession(canonical, id, env);
   const roles = effectiveRoles(readGlobalConfig(env).roles, previous?.roles, overrides, env);
   const timestamp = new Date().toISOString();
+  if (!previous) mkdirSync(root, { recursive: true, mode: 0o700 });
   if (id === undefined) {
     const base = timestamp.replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-    mkdirSync(root, { recursive: true, mode: 0o700 });
     for (let suffix = 0; ; suffix++) {
       id = base + (suffix ? `-${suffix}` : '');
       try {
@@ -132,7 +159,7 @@ export function initSession(workspace: string, id?: string, overrides: RoleOverr
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
     }
-  }
+  } else if (!previous) mkdirSync(path.join(root, id), { mode: 0o700 });
   const dir = path.join(root, id);
   const session: Session = { version: 1, sessionId: id, workspace: canonical, ws6: hash,
     createdAt: previous?.createdAt ?? timestamp, updatedAt: timestamp, roles, dir };

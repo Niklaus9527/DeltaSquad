@@ -9,10 +9,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { canonicalWorkspace } from '../src/config.js';
 import { resolveCommand } from '../src/hc.js';
-import type { Context, Plan } from '../src/control/approvals.js';
+import { approvedPlan, confirmApproval, requestApproval, type Context, type Plan } from '../src/control/approvals.js';
+import { localStatus, renderStatus } from '../src/control/commands.js';
+import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { reviewDecision, type Finding } from '../src/control/decisions.js';
 import {
-  ensureBaseline, captureCandidate, recordChecks, sealReport, deliveryStatus,
+  assertCanBuild, ensureBaseline, captureCandidate, recordChecks, sealReport, deliveryStatus,
   retrospectiveRequest, acknowledgeRetrospective,
 } from '../src/control/evidence.js';
 
@@ -28,7 +30,7 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
     roles: { builder: role, auditor: role, lead: role } };
   const plan: Plan = { workspace, files: ['x.ts'], roles: { builder: role, auditor: role },
     checks: [{ id: 'unit', command: 'npm test' }], review: { required: true } };
-  const approval = { id: randomUUID(), plan };
+  const approval: { id: string; plan: Plan } = { id: randomUUID(), plan };
   const file = (name: string) => path.join(workspace, name);
   const session = (name: string) => path.join(dir, name);
   const gitCommand = (...args: string[]) => {
@@ -62,6 +64,82 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
   return { root, workspace, ctx, plan, approval, file, session, before, candidate, status, check, record, review, runtime, gitCommand };
 }
 
+test('Builder can repair missing or broken delivery evidence only with a valid baseline', t => {
+  const f = fixture(t);
+  const build = () => assertCanBuild(f.ctx, f.approval);
+  assert.throws(build, /baseline/);
+  f.before();
+  assert.doesNotThrow(build);
+  const { id } = f.candidate();
+  f.record(id);
+  f.review(id, [major]).seal();
+  writeFileSync(f.session(f.check.output), 'changed');
+  assert.deepEqual(f.status().issues, ['Check unit: output changed', 'Unresolved Blocker/Major: F1']);
+  assert.doesNotThrow(build);
+  f.plan.files.push('new.ts');
+  assert.throws(build, /baseline/);
+});
+
+function approve(f: ReturnType<typeof fixture>) {
+  writeFileSync(f.session('01-requirements.md'), 'Requirements');
+  writeFileSync(f.session('02-design.md'), 'Design');
+  writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+  for (const gate of [1, 2] as const) {
+    f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, gate).id).id;
+  }
+}
+
+test('Builder and Auditor seals recheck drafts after the pre-intent workspace scan', t => {
+  for (const role of ['builder', 'auditor'] as const) {
+    const f = fixture(t);
+    approve(f);
+    f.before();
+    const id = randomUUID();
+    const builder = role === 'builder';
+    const fields = builder ? 'files: ["x.ts"]' : 'round: 1\nlens: logic\nreport: reports/r1-a1.md';
+    mkdirSync(f.session('handoffs'));
+    writeFileSync(f.session(builder ? 'handoffs/b1.md' : 'handoffs/a1.md'),
+      ['assignment_id: ' + id, 'role: ' + role, 'slot: 1', fields].join('\n'));
+    const handoff = readHandoff(f.ctx, role, 1);
+    const approval = approvedPlan(f.ctx, builder ? id : undefined);
+    const task = prepareDispatch(f.ctx, handoff, approval, builder ? undefined : f.candidate().id);
+    writeFileSync(f.session(builder ? '02-design.md' : 'plan.json'), 'Changed during scan');
+    assert.throws(task.seal, /approval is stale/);
+    assert.equal(existsSync(f.session('handoffs/dispatch-' + id + '.md')), false);
+  }
+});
+
+test('local status preserves accepted evidence and only shows detailed records on request', t => {
+  const f = fixture(t);
+  approve(f);
+  const role = { ...f.ctx.roles.lead, isolation: 'prompt-only' as const };
+  const session = { ...f.ctx, roles: { lead: role, builder: role, auditor: role },
+    version: 1 as const, ws6: 'abcdef', createdAt: '', updatedAt: '' };
+  f.before();
+  const { id } = f.candidate();
+  f.review(id).seal();
+  f.record(id);
+  const evidence = f.status();
+  const gate3 = requestApproval(session, 3, evidence);
+  confirmApproval(session, gate3.id, evidence);
+  const read = () => ['control/approvals.json', 'evidence/index.json'].map(file => readFileSync(f.session(file), 'utf8'));
+  const before = read();
+  const status = localStatus(session);
+  assert.equal(status.approvals.gate3, true);
+  assert.deepEqual(status.delivery, evidence);
+  const brief = renderStatus(status);
+  assert.match(brief, /Gate 3 accepted/);
+  assert.match(brief, /Checks: 1\/1 passed/);
+  assert.doesNotMatch(brief, /Decision IDs|Approved scope|npm test|logs\/unit.log/);
+  assert.ok(renderStatus(status, true).includes(evidence.summary));
+  assert.deepEqual(read(), before);
+  writeFileSync(f.session(f.check.output), 'stale');
+  const stale = localStatus(session);
+  assert.equal(stale.approvals.gate3, false);
+  assert.match(renderStatus(stale), /output changed/);
+  assert.deepEqual(read(), before);
+});
+
 test('Git candidate covers preexisting staged and dirty files, binary, Unicode, deletion, modes and new paths', t => {
   const f = fixture(t, true);
   f.plan.files.push('old.txt', '新 name');
@@ -90,6 +168,7 @@ test('Git candidate covers preexisting staged and dirty files, binary, Unicode, 
   writeFileSync(f.file('unapproved-file'), 'outside');
   assert.deepEqual(f.status().outside, ['unapproved-file']);
   assert.match(f.status().blocked!, /scope/);
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /scope/);
   f.gitCommand('add', '--', 'x.ts');
   assert.match(f.status().blocked!, /index/);
   assert.deepEqual(readFileSync(f.file('x.ts')), Buffer.from([0, 1, 0xff]));
@@ -353,6 +432,7 @@ test('a plan is not a dispatch. Unassigned net changes stop writes, even within 
   assert.deepEqual(f.status().outside, []);
   assert.deepEqual(f.status().unattributed, ['y.ts']);
   assert.match(f.status().blocked!, /unattributed/);
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /unattributed/);
   f.runtime([builder, { ...builder, id: 'b2', state: 'preparing', provider: undefined, scope: [f.file('y.ts')] }]);
   assert.match(f.status().blocked!, /unattributed/);
   f.runtime([builder, { ...builder, id: 'b2', state: 'intent', scope: [f.file('y.ts')] }]);
@@ -493,6 +573,7 @@ test('damaging a prior proof of repair cannot cancel an invariant audit', t => {
   assert.match(f.status().blocked!, /Invariant audit/);
   rmSync(f.session(f.status().reports[3].original));
   assert.match(f.status().blocked!, /Invariant audit/);
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /Invariant audit/);
 });
 
 test('a third failed automatic repair blocks further writes across approval changes until explicit retrospective confirmation', t => {
@@ -514,6 +595,7 @@ test('a third failed automatic repair blocks further writes across approval chan
   const retro = f.session('retrospective.md');
   writeFileSync(retro, 'Initial root cause');
   assert.match(f.status().blocked!, /Retrospective/);
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /Retrospective/);
   const request = () => retrospectiveRequest(f.ctx, f.approval);
   const before = request();
   writeFileSync(retro, 'Changed cause');
@@ -521,6 +603,7 @@ test('a third failed automatic repair blocks further writes across approval chan
   assert.match(f.status().blocked!, /Retrospective/);
   acknowledgeRetrospective(f.ctx, f.approval, request().digest);
   assert.equal(f.status().blocked, undefined);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, f.approval));
   assert.equal(f.status().rounds, 0);
   assert.equal(f.status().unresolved.length, 1);
   assert.throws(request, /No pending/);

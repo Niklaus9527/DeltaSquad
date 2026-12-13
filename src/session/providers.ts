@@ -4,7 +4,8 @@ import path from 'node:path';
 import { canonicalWorkspace, configDir, resolveAssetsDir, ROLE_DEFS, withStateLock, type RoleId } from '../config.js';
 import { getAdapter, buildAdapterCommand, launchDirectory, type BuiltCommand } from '../adapters/index.js';
 import { HcClient, modelFingerprint, workerName, isTerminalNotFound, type Terminal, closeView } from '../hc.js';
-import { digest } from '../dispatch.js';
+import { sha256 } from '../shared/hash.js';
+import { isSlotNumber } from '../shared/validation.js';
 import { appendEvent, effectiveRoles, isLive } from './store.js';
 import { listRuntime, providerKey, terminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider } from './runtime.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
@@ -15,21 +16,37 @@ export function roleContract(role: RoleId, env = process.env): { path: string; t
   const contractPath = existsSync(override) ? override : path.join(resolveAssetsDir(), 'roles', `${role}.md`);
   return { path: contractPath, text: readFileSync(contractPath, 'utf8') };
 }
+
+// Compute the selection the same way at preflight, launch and re-verification.
+// An explicitly empty model selects the CLI default and is not an absent override.
+export function resolveRole(session: Session, role: RoleId, options: Partial<WorkerOptions> = {}) {
+  const { cli, model, env } = options;
+  const selected = effectiveRoles(session.roles, undefined, { [role]: { cli, model } }, env)[role];
+  const adapter = getAdapter(selected.cli, env);
+  const workspace = canonicalWorkspace(options.cwd ?? session.workspace);
+  const cwd = launchDirectory(adapter, role, workspace, path.join(session.dir, 'reports'));
+  const selection = sha256(JSON.stringify([selected.cli, selected.model, workspace, cwd]));
+  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection };
+}
+
 export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: string, parentTerminalId?: string, env = process.env, overrides: Partial<WorkerOptions> = {}): BuiltCommand {
+  const resolved = resolveRole(session, role, { ...overrides, env });
+  return roleCommand(session, role, resolved, overrides.slot ?? 1, dsqCommand, parentTerminalId, env);
+}
+
+function roleCommand(session: Session, role: RoleId, { selected, adapter, workspace }: ReturnType<typeof resolveRole>,
+  slot: number, dsqCommand: string, parentTerminalId?: string, env = process.env): BuiltCommand {
   if (!dsqCommand.trim()) throw new Error('A runnable command entrypoint is required');
-  const roleConfig = effectiveRoles(session.roles, undefined, { [role]: { ...(overrides.cli !== undefined ? { cli: overrides.cli } : {}), ...(overrides.model !== undefined ? { model: overrides.model } : {}) } }, env)[role];
   const contract = roleContract(role, env);
   const reportDir = path.join(session.dir, 'reports');
-  const slot = overrides.slot ?? 1;
   const handoff = role === 'lead' ? undefined : path.join(session.dir, 'handoffs', `${role === 'builder' ? 'b' : 'a'}${slot}.md`);
-  if (handoff && (!Number.isSafeInteger(slot) || slot < 1 || slot > 99)) throw new Error('Worker slot must be 1–99');
+  if (handoff && !isSlotNumber(slot)) throw new Error('Worker slot must be 1–99');
   const startup = role === 'lead'
     ? `Begin Stage 0 immediately: establish task scope and human-gate state. Read the session's requirements and design.\nPrepare an exact-slot handoff with assignment_id UUID, role, slot and concrete files (or review round/lens/report), and a plan.json. Use ${dsqCommand} request-approval and ask the user to approve the request in an independent terminal. Never approve your own request. Dispatch with ${dsqCommand} dispatch --session ${session.sessionId} --role <builder|auditor> --slot <n>. This command initializes the role and wraps hc send --wait <worker> with durable intent, identity and UI reconciliation. Optional ${dsqCommand} worker start only prewarms a waiting process. Auditor assignments require round, slot, review lens, and exact report path.`
     : `Worker startup only: load the role contract and await Lead dispatch via hc send --wait.\nRole: ${role}\nSlot: ${slot}\nHandoff path: ${handoff}\nDo not edit source or write reports on startup, even if this handoff exists. Read the assignment only after explicit dispatch.\nRemain in this interactive session while waiting; do not exit for lack of an assignment.\nThe dispatch and handoff must agree on scope; Auditor assignments require round, slot, review lens, and exact report path.`;
-  const workspace = overrides.cwd ? canonicalWorkspace(overrides.cwd) : session.workspace;
   const prompt = `${contract.text}\n\nWorkspace: ${workspace}\nSession: ${session.sessionId}\nSession directory: ${session.dir}\nReport directory: ${reportDir}\n${startup}\n`;
-  const command = buildAdapterCommand(getAdapter(roleConfig.cli, env), { role, mode: ROLE_DEFS[role].mode, writeScope: ROLE_DEFS[role].writeScope,
-    model: roleConfig.model, prompt,
+  const command = buildAdapterCommand(adapter, { role, mode: ROLE_DEFS[role].mode, writeScope: ROLE_DEFS[role].writeScope,
+    model: selected.model, prompt,
     cwd: workspace, workspaceDir: workspace,
     sessionId: session.sessionId, sessionDir: session.dir, reportDir, contractPath: contract.path, dsqCommand, parentTerminalId });
   if (handoff) {
@@ -90,13 +107,8 @@ async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, 
 }
 export async function reconcileRole(session: Session, role: RoleId, slot: number, options: WorkerOptions, hc: RuntimeHc = new HcClient(options.env)): Promise<Terminal> {
   const key = providerKey(role, slot);
-  const selected = effectiveRoles(session.roles, undefined, { [role]: {
-    ...(options.cli !== undefined ? { cli: options.cli } : {}), ...(options.model !== undefined ? { model: options.model } : {}),
-  } }, options.env)[role];
-  const workspace = canonicalWorkspace(options.cwd ?? session.workspace);
-  const cwd = launchDirectory(getAdapter(selected.cli, options.env), role, workspace, path.join(session.dir, 'reports'));
-  const model = modelFingerprint(selected.model);
-  const selection = digest(JSON.stringify([selected.cli, selected.model, workspace, cwd]));
+  const resolved = resolveRole(session, role, options);
+  const { selected, workspace, cwd, model, selection } = resolved;
   return withStateLock(slotLock(session, key), async () => {
     const state = await updateRuntime(session, hc, async runtime => runtime);
     if (state.stopping) throw new Error('Session is stopping; resume the explicit stop operation');
@@ -151,7 +163,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     const parent = role === 'lead' ? undefined : state.providers['lead/1'];
     if (role !== 'lead' && !parent?.address) throw new Error('A managed Lead is required before worker startup');
     if (parent) await verifyProvider(session, hc, state, 'lead/1', parent);
-    const built = buildRoleCommand(session, role, options.dsqCommand, parent?.address, options.env, { ...options, slot });
+    const built = roleCommand(session, role, resolved, slot, options.dsqCommand, parent?.address, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');
     const labels = roleLabels(session, state, key, record);
     const terminal = await hc.runRole({ name: workerName(session.ws6, session.sessionId, role, slot), cwd: built.cwd, argv: built.argv,
