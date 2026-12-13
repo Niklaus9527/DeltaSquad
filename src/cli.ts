@@ -2,23 +2,24 @@ import { Command } from 'commander';
 import * as p from '@clack/prompts';
 import { existsSync, readFileSync, readdirSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { roleIds, stateRoot, withStateLock, ws6, type RoleId } from './config.js';
+import { roleIds, stateRoot, withStateLock, ws6, type RoleConfig, type RoleId } from './config.js';
 import { HcClient, runViewer, type Frontend, type ViewerTarget } from './hc.js';
 import {
-  initSession, loadSession, validateSessionId,
+  effectiveRoles, initSession, loadSession, validateSessionId,
   type RoleOverrides, type Session,
-  reconcileRole, dispatchAssignment, recoverAssignment, approveGate, listSessions, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
-  roleDisplayLabel,
+  reconcileRole, dispatchAssignment, recoverAssignment, listSessions, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
+  roleDisplayLabel, verifiedLeadAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
-import { doctor } from './doctor.js';
+import { localStatus, quoteCliArgument, registerControl, renderStatus } from './control/commands.js';
+import { doctor, modelWarnings, roleModelWarning } from './doctor.js';
 
 type Options = Record<string, string | boolean | undefined>;
 const program = new Command()
   .name('dsq')
   .description('α Lead · β Builder · γ Auditor → Δ DeltaSquad')
-  .version('0.3.0');
+  .version('0.4.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
@@ -48,9 +49,10 @@ async function attachment(sessionDir: string, id: string, observe: boolean, run:
     if (interval) clearInterval(interval);
   }
 }
-async function plainAttachment(session: Session, address: string, takeover = false): Promise<number> {
+async function plainAttachment(session: Session, takeover = false): Promise<number> {
   const lease = await claimSessionWriter(session, hc, undefined, takeover);
   try {
+    const address = await verifiedLeadAddress(session, hc);
     return await attachment(session.dir, lease.id, lease.observe, signal => hc.attach(address, lease.observe, signal));
   } finally {
     await releaseViewerTarget(session.dir, lease.id);
@@ -69,12 +71,19 @@ async function attachLead(session: Session, address: string | undefined, write =
     process.exitCode = await viewAttachment(session.dir, attached.target.marker!.replace(/^dsq-/, ''), attached.target, attached.frontend);
   } else if (!attached) {
     if (!address) throw new Error('No live Lead to attach');
-    process.exitCode = await plainAttachment(session, address, write);
+    process.exitCode = await plainAttachment(session, write);
   }
 }
 function invocation(): string {
-  const quote = (value: string) => process.platform === 'win32' ? `"${value}"` : `'${value.replace(/'/g, `'"'"'`)}'`;
-  return [process.execPath, path.resolve(process.argv[1])].map(quote).join(' ');
+  const prefix = process.platform === 'win32' ? '& ' : '';
+  return prefix + [process.execPath, path.resolve(process.argv[1])].map(quoteCliArgument).join(' ');
+}
+async function warnSessionModels(session: Session): Promise<void> {
+  for (const warning of await modelWarnings({ version: 1, roles: session.roles })) console.warn(warning);
+}
+async function warnWorkerModel(role: RoleId, selected: RoleConfig): Promise<void> {
+  const issue = await roleModelWarning(role, selected);
+  if (issue) console.warn(issue);
 }
 function sessionIds(dir: string): string[] {
   const root = path.join(stateRoot(), ws6(dir));
@@ -164,6 +173,7 @@ start.action(async (id: string | undefined, options: Options) => {
   const previous = selected && sessionIds(dir).includes(selected) ? loadSession(dir, selected) : undefined;
   if (previous) confirmLegacyStopped(previous, options);
   const session = initSession(dir, selected, overrides);
+  await warnSessionModels(session);
   const dsqCommand = invocation();
   const lead = await reconcileRole(session, 'lead', 1, { dsqCommand }, hc);
   for (const [role, count] of workers) for (let slot = 1; slot <= count; slot++) {
@@ -199,6 +209,7 @@ program.command('resume [session]')
     if (!selected) return;
     confirmLegacyStopped(existing(dir, selected), options);
     const session = initSession(dir, selected, {});
+    await warnSessionModels(session);
     const lead = await reconcileRole(session, 'lead', 1, { dsqCommand: invocation() }, hc);
     console.log(`Session: ${session.sessionId}\nSession dir: ${session.dir}`);
     await attachLead(session, lead.address);
@@ -223,26 +234,7 @@ program.command('attach [session]')
     if (!runtime) throw new Error('Use start to explicitly restore this legacy session');
     await attachLead(session, runtime.providers['lead/1']?.address, Boolean(options.write));
   });
-program.command('approve')
-  .description('Record human Gate or lightweight approval with document digests')
-  .requiredOption('--session <name>')
-  .requiredOption('--evidence <text>')
-  .option('--gate <1|2>')
-  .option('--lightweight')
-  .option('--approver <name>')
-  .option('--dir <path>')
-  .action(async (options: Options) => {
-    if (options.lightweight ? options.gate !== undefined : options.gate !== '1' && options.gate !== '2') {
-      throw new Error('Choose --gate 1, --gate 2, or --lightweight (one only)');
-    }
-    const session = existing(workspace(options), String(options.session));
-    const record = await withStateLock(path.join(session.dir, '.state.lock'), async () => approveGate(session, {
-      gate: options.gate === undefined ? undefined : Number(options.gate) as 1 | 2,
-      lightweight: Boolean(options.lightweight), approver: options.approver as string | undefined,
-      evidence: String(options.evidence),
-    }));
-    console.log(JSON.stringify(record, null, 2));
-  });
+registerControl(program, invocation());
 program.command('dispatch')
   .description('Dispatch the assignment in the selected slot handoff')
   .requiredOption('--session <name>')
@@ -272,7 +264,7 @@ program.command('dispatch')
     const assignment = await dispatchAssignment(session, workerRole(options.role), slotNumber(options.slot), {
       dsqCommand: invocation(), viewerArgv, cwd: options.cwd as string | undefined,
       cli: options.cli as string | undefined, model: options.model as string | undefined,
-      timeoutMs, noWait: options.wait === false,
+      timeoutMs, noWait: options.wait === false, preflight: warnWorkerModel,
     }, hc);
     console.log(JSON.stringify(assignment, null, 2));
   });
@@ -305,8 +297,11 @@ program.command('worker <action>')
       const role = workerRole(options.role || 'builder');
       const slot = slotNumber(options.slot);
       if (!existsSync(path.join(session.dir, 'runtime.json'))) throw new Error('Restore the legacy session with start before managing workers');
+      const override = { cli: options.cli as string | undefined, model: options.model as string | undefined };
+      const selected = effectiveRoles(session.roles, undefined, { [role]: override })[role];
+      await warnWorkerModel(role, selected);
       const terminal = await reconcileRole(session, role, slot, { dsqCommand: invocation(), parentTerminalId: process.env.HC_TERMINAL_ID,
-        cwd: options.cwd as string | undefined, cli: options.cli as string | undefined, model: options.model as string | undefined }, hc);
+        cwd: options.cwd as string | undefined, cli: selected.cli, model: selected.model }, hc);
       console.log(`${role}/${slot}: ${terminal.address}`);
     } else {
       const runtime = await listRuntime(session, hc);
@@ -324,15 +319,23 @@ program.command('worker <action>')
     }
   });
 program.command('status [session]')
-  .description('Show session path, live workers and recent events')
+  .description('Show approvals, evidence, next steps and live workers')
+  .option('--json', 'Local structured status without contacting Core')
+  .option('--local', 'Inspect persisted status without contacting Core')
   .option('--all')
   .option('--dir <path>')
   .action(async (id: string | undefined, options: Options) => {
     if (id && options.all) throw new Error('Choose a session name or --all');
     const dir = workspace(options);
     const sessions = options.all ? sessionIds(dir).map(name => loadSession(dir, name)) : [existing(dir, id)];
+    if (options.json) {
+      const statuses = sessions.map(localStatus);
+      console.log(JSON.stringify(options.all ? statuses : statuses[0], null, 2));
+      return;
+    }
     for (const session of sessions) {
-      console.log(`Session: ${session.sessionId}\nSession dir: ${session.dir}`);
+      console.log(renderStatus(localStatus(session)));
+      if (options.local) continue;
       const runtime = await listRuntime(session, hc);
       if (runtime) {
         const providers = await Promise.all(Object.entries(runtime.providers).map(async ([key, provider]) => {

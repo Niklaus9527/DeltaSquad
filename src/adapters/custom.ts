@@ -34,7 +34,7 @@ export function tokenizeCommand(raw: string): string[] {
 export const custom: Adapter = {
   id: 'custom', displayName: 'Custom command',
   familyHint: 'custom', isolation: 'prompt-only',
-  builtin: true,
+  builtin: true, commandModel: true,
   install: {
     kind: 'manual',
     hint: 'Install the executable used by your custom command and add it to PATH.',

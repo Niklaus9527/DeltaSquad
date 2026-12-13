@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md) · [Get started](docs/getting-started.md) · [CLI reference](docs/cli.md) · [Releases](https://github.com/Niklaus9527/DeltaSquad/releases)
 
+> [Install v0.4.0](docs/getting-started.md#choose-one-installation-path) · [Upgrade from an earlier release](docs/getting-started.md#upgrade-an-existing-installation)
+
 **Plan a change with one coding agent, have a second implement it, and ask a third to review it.**
 
 DeltaSquad runs the coding CLIs you already use in a shared task session.
@@ -28,27 +30,19 @@ models through those CLIs. Their sign-in, data handling and usage charges apply.
 
 ### 1. Install and choose your tools
 
-With Node.js 20+ and npm, download the [v0.3.0 package](https://github.com/Niklaus9527/DeltaSquad/releases/download/v0.3.0/deltasquad-0.3.0.tgz)
-and [verify its checksum](docs/getting-started.md). Run these commands
-in the download directory. For a new machine, use the
-[macOS, Linux or Windows installer](docs/getting-started.md) instead.
+[Download and verify a v0.4.0 package](docs/getting-started.md#choose-one-installation-path).
+The installer opens setup automatically. If you installed the npm package,
+run `dsq setup` to select your tools.
 
 ```sh
-npm install -g ./deltasquad-0.3.0.tgz
 dsq --version
-```
-
-Check for `0.3.0` before configuring your tools. If you see another version,
-[check which launcher is on PATH](docs/troubleshooting.md#the-wrong-cli-runs-or-setup-reports-a-missing-tool).
-
-```sh
-dsq setup
 dsq doctor
 ```
 
 Choose **Terminal** for your first session, then pick a
-preset or configure each role. Complete any required sign-in in the
-provider's CLI. [Setup and model selection](docs/configuration.md)
+preset or configure each role. Sign in through the provider's CLI and
+[verify access to the model](docs/configuration.md#check-sign-in), even
+if it appears in the list.
 
 ### 2. Start a session
 
@@ -66,10 +60,18 @@ Try a request like this in a project with a product list.
 > sort order. Show me the requirements first, then propose a design and
 > tests. Have an independent Auditor review the change before I accept it.
 
-For this workflow, expect three decisions. Confirm the requirements,
-approve the design and test plan, then inspect the change, test results
-and review report. The Lead handles dispatch. You can follow
-[the full example](docs/workflow.md) without managing workers by hand.
+The Lead requests your approval for the requirements, then the design,
+files, model choices and checks. For final acceptance, inspect the diff,
+test logs and independent review for the same candidate.
+
+At each request, open a **separate terminal in the project**. Replace
+`<id>` with that request's ID. Read the summary and type `APPROVE`
+only if you agree. The Lead handles [dispatch and verification](docs/workflow.md).
+
+```text
+dsq status feature-search --local
+dsq approve --session feature-search --request <id>
+```
 
 ### 3. Come back later
 
@@ -79,6 +81,7 @@ From the same project, choose the command that fits.
 | --- | --- |
 | Find a session | `dsq sessions` |
 | Inspect the running roles and find the review directory | `dsq status feature-search` |
+| Read saved decisions and evidence without connecting to Core | `dsq status feature-search --json` |
 | Connect another terminal to the live session | `dsq attach feature-search` |
 | Resume the saved task | `dsq resume feature-search` |
 | Stop the workers and the Lead for this task | `dsq stop feature-search --include-lead` |
@@ -99,11 +102,11 @@ You can also use the Herdr TUI or desktop app to view the same session.
 
 ## What to check yourself
 
-Use one session per working tree. In v0.3.0, file conflict checks cover
-declared paths within a session. Actual write access depends on the agent CLI
-and its environment. Check the final diff against the tested and reviewed
-version. A completed assignment records the worker's reply. You decide
-whether the result is ready. Commits, pushes and releases require separate
+Use separate worktrees for parallel tasks. Sessions sharing a state directory
+reserve a worktree while a Builder assignment is unresolved. Actual write
+access depends on the agent CLI and its environment. Review the evidence
+yourself. Changes to the candidate require renewed verification and
+acceptance. Commits, pushes and releases require separate
 authorization under the [role contracts](docs/workflow.md).
 
 ## Documentation

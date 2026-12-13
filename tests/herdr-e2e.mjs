@@ -44,6 +44,7 @@ let tuiTouched = false;
 let guiProcess;
 let parserRoot;
 let productionHc;
+let approvals;
 const commands = {};
 const toolPaths = {};
 async function resolveTools() {
@@ -56,6 +57,7 @@ async function resolveTools() {
   }
   const { prependManagedBinPath } = await import(pathToFileURL(path.join(parserRoot, 'src', 'setup.js')).href);
   productionHc = await import(pathToFileURL(path.join(parserRoot, 'src', 'hc.js')).href);
+  approvals = await import(pathToFileURL(path.join(parserRoot, 'src', 'control', 'approvals.js')).href);
   const configured = { ...inherited };
   prependManagedBinPath(configured);
   for (const tool of ['hc', 'herdr', ...(gui ? ['herdr-app'] : [])]) {
@@ -131,9 +133,18 @@ function approve(directory) {
   const docs = { '01-requirements.md': '# Isolated requirements fixture\n', '02-design.md': '# Isolated design fixture\n' };
   const dest = sessionDir(directory);
   for (const [filename, text] of Object.entries(docs)) writeFileSync(path.join(dest, filename), text);
+  const ctx = { ...JSON.parse(readFileSync(path.join(dest, 'session.json'), 'utf8')), dir: dest };
+  const plan = { ...approvals.planTemplate(ctx), files: ['slot-1.txt', 'slot-2.txt'],
+    checks: [{ id: 'runtime', command: 'node --version' }] };
+  writeFileSync(path.join(dest, 'plan.json'), JSON.stringify(plan));
   for (const gate of ['1', '2']) {
-    dsq(directory, ['approve', '--session', 'login', '--gate', gate, '--approver', 'isolated QA fixture',
-      '--evidence', 'External stand-in tasks in disposable test workspace']);
+    const request = JSON.parse(dsq(directory, ['request-approval', '--session', 'login', '--gate', gate, '--json']));
+    assert.equal(request.approved, false);
+    assert.throws(() => dsq(directory, ['approve', '--session', 'login', '--request', request.id]), /interactive|terminal|TTY/i);
+    // A stand-in decision is confined to this disposable test workspace. There is no CLI test bypass.
+    const decision = approvals.confirmApproval(ctx, request.id, undefined, request.digest);
+    assert.equal(decision.gate, Number(gate));
+    assert.ok(decision.approved);
   }
 }
 function handoff(directory, role, slot) {
@@ -198,7 +209,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     if (role === 'auditor') {
       if (task.round !== 1 || task.lens !== 'behavior' || task.report !== 'reports/r1-a' + slot + '.md') throw Error('review mismatch');
-      writeFileSync(path.join(dir, task.report), '# QA report ' + task.assignment_id + '\\n');
+      if (!task.candidateId) throw Error('missing review candidate');
+      const {assignment_id, candidateId, round, lens} = task;
+      writeFileSync(path.join(dir, task.report), 'DSQ_REVIEW ' + JSON.stringify({
+        assignment_id, candidateId, round, lens, slot, findings: []
+      }) + '\\n');
     }
     console.log('MARK ' + role + '/' + slot + ' ' + task.assignment_id);
     console.log('DSQ_RESULT ' + JSON.stringify({ assignment_id: task.assignment_id, role, slot, status: 'completed' }));
@@ -234,7 +249,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   approve(project);
   const b1 = await dispatch(target, 'builder', 1, 2);
   await dispatch(target, 'builder', 2, 3);
-  await dispatch(target, 'auditor', 1, 4);
+  const review = await dispatch(target, 'auditor', 1, 4);
+  const local = JSON.parse(dsq(project, ['status', 'login', '--json']));
+  assert.equal(local.delivery.reports.find(row => row.assignmentId === review.id)?.status, 'verified');
+  assert.equal(local.delivery.ready, false, 'Unrecorded test evidence must prevent delivery');
   const expected = ['α Lead · login @ api', 'β Builder 1 · login @ api', 'β Builder 2 · login @ api', 'γ Auditor 1 · login @ api'];
   assert.deepEqual(agentRows(target.workspace).map(row => row.display_agent).sort(), [...expected].sort());
   if (gui) assert.deepEqual(guiRows(target.space).map(row => row.label).sort(), [...expected].sort());

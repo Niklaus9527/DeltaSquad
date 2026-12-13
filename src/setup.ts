@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import path from 'node:path';
 import { getAdapter, listAdapters, validateRoleConfig, type ModelOption } from './adapters/index.js';
 import { configDir, loadPresets, resolveAssetsDir, roleIds, ROLE_DEFS, stateRoot, writeGlobalConfig, type AuthStatus, type GlobalConfig, type RoleId } from './config.js';
-import { diagnostics } from './doctor.js';
+import { catalogReader, diagnostics } from './doctor.js';
 import { execSafe, resolveExecutable } from './hc.js';
 
 export type InterfaceMode = 'plain' | 'tui' | 'gui';
@@ -209,12 +209,12 @@ function answer<T>(value: T | symbol): T {
   }
   return value as T;
 }
-async function pickModel(id: string, role: RoleId, env: NodeJS.ProcessEnv): Promise<string> {
+async function pickModel(id: string, role: RoleId, env: NodeJS.ProcessEnv, read: ReturnType<typeof catalogReader>): Promise<string> {
   const adapter = getAdapter(id, env);
   const spinner = p.spinner();
   spinner.start(`Discovering models for ${adapter.displayName}`);
   let models: ModelOption[] = [];
-  try { models = await adapter.listModels(role, env); }
+  try { models = await adapter.listModels(role, env, await read(adapter)); }
   catch { /* Model discovery is optional; allow a model ID or CLI default. */ }
   finally { spinner.stop('Model discovery complete'); }
   if (models.length) {
@@ -235,6 +235,7 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
   if (options.ui !== undefined && !['plain', 'tui', 'gui'].includes(options.ui)) throw new Error(`Unsupported interface: ${options.ui}`);
   prependManagedBinPath(env);
   const presets = loadPresets();
+  let readCatalog = catalogReader(env);
   let ui: InterfaceMode = options.ui ?? 'tui';
   let config: GlobalConfig;
   if (!options.yes) {
@@ -263,7 +264,7 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
           message: `${ROLE_DEFS[role].label} adapter`,
           options: listAdapters(env).map(adapter => ({ value: adapter.id, label: adapter.displayName, hint: adapter.isolation })),
         }));
-        const model = await pickModel(cli, role, env);
+        const model = await pickModel(cli, role, env, readCatalog);
         config.roles[role] = { cli, model };
         validateRoleConfig(config.roles[role], env);
       }
@@ -281,6 +282,8 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
   if (missingInstallable.length) {
     const approved = options.yes ? Boolean(options.installDeps) : answer(await p.confirm({ message: 'Install the missing tools listed above?' }));
     if (approved) {
+      // Installation may change PATH before the final diagnostics run.
+      readCatalog = catalogReader(env);
       try { await installDependencies(plan, true, env); }
       catch (error) {
         installError = new Error(`Installation incomplete: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
@@ -289,7 +292,7 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
     }
   }
   writeGlobalConfig(config, env);
-  const summary = (await diagnostics(config, env)).join('\n');
+  const summary = (await diagnostics(config, env, readCatalog)).join('\n');
   if (options.yes) {
     console.log(`Δ DeltaSquad Setup\n${summary}\nSaved: ${configDir(env)}`);
     if (installError) throw installError;

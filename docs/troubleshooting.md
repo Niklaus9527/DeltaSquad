@@ -2,9 +2,52 @@
 
 [DeltaSquad](../README.md) · [Installation](getting-started.md) · [CLI reference](cli.md)
 
+These commands target [v0.4.0](getting-started.md#choose-one-installation-path).
 Keep the original workspace path, session name and assignment UUID during
-recovery. Run the examples from your project and replace `feature-search` with
-your session name.
+recovery. From the project, replace `feature-search` with your session name.
+Use `dsq status feature-search --local` for a readable summary or
+`dsq status feature-search --json` for structured details. Both work without
+connecting to Core. Omit both flags to also inspect live processes.
+
+## A CLI rejects the selected model
+
+An account can be signed in and still lack access to a particular model.
+Check which account and sign-in method the selected CLI uses. Inspect its
+own model list, for example `codex debug models` if supported. A listed or
+cached model can still fail when the CLI sends a request.
+
+`dsq doctor` inspects global defaults. `resume` keeps the saved session
+selection. To correct an ID, first recover any outstanding assignments.
+Then reopen the **same session** with the flag for the affected role,
+replacing `<id>` with the exact model ID you have verified.
+
+```text
+dsq start feature-search --builder-model <id>
+```
+
+Use `--lead-model` or `--auditor-model` for the other roles. If changing CLI,
+supply its role-specific CLI and model flags together. The choice is yours.
+DeltaSquad never falls back to a different model on a rejection. If your
+chosen model is unavailable, pause the task and resolve access in the
+provider's CLI. Update the plan and renew approval after a role change.
+
+## An approval is missing or stale
+
+Ask the Lead to request the appropriate decision, for example
+`dsq request-approval --session feature-search --gate 2`. Check the pending
+request ID in `dsq status feature-search --json`. In your own interactive terminal, run
+`dsq approve --session feature-search --request <id>` and inspect the summary.
+Type `APPROVE` only if you agree. Managed roles, piped input and legacy
+`--evidence` text cannot grant approval. Anyone with the same OS account
+may still be able to alter local files.
+
+- If requirements changed, review Gate 1 and Gate 2 again. For a revised
+  design, `plan.json` or role defaults, renew Gate 2.
+- For a small task, `dsq request-approval --session feature-search --lightweight`
+  combines the first two decisions for one Builder assignment. It still
+  requires a plan, checks, independent review and Gate 3.
+- A new request supersedes any pending request. Use its new ID. Leave
+  snapshots and prior decisions intact.
 
 ## An assignment timed out
 
@@ -40,15 +83,18 @@ Use `dsq worker list --session feature-search` to locate the role and slot.
 Prewarming loads a role contract and waits for Lead to dispatch work. Check
 the [handoff requirements](workflow.md) before starting more Workers.
 
-- **Stale approval.** If requirements changed, ask the user to review requirements
-  and then design again. If only design changed, renew Gate 2. A lightweight
-  decision covers one assignment UUID.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
   still apply.
 - **Slot or scope busy.** Check earlier assignments for unresolved results.
-  Builders in one session need disjoint file paths. Separate sessions can
-  still collide on disk, so keep one active writing session per worktree.
+  Builders in one session need disjoint, exact file paths within the approved
+  worktree. Avoid directory names, globs and link aliases.
+- **Workspace busy.** Another session sharing the state root has an unresolved
+  Builder in this worktree. Recover the original assignment before trying
+  again. For parallel sessions, use separate worktrees.
+- **Prewarmed slot differs.** Check the CLI, model, worktree and slot against
+  `plan.json`. Stop an idle mismatched Worker or update the plan and seek
+  approval. Verify any `--cwd` against the approved worktree.
 - **Message too long.** Keep the serialized dispatch below 900 UTF-8 bytes.
   Shorten the review `lens` and put details in the handoff body.
 
@@ -60,11 +106,37 @@ assignment UUID. Check that the Auditor could write this file and emitted a
 matching `DSQ_RESULT` line. Have the Auditor supply missing evidence, then
 query the original UUID. Keep the report and the reply for human review.
 
-If the diff looks wrong, compare the Builder and Auditor working directories
-with the session workspace. In v0.3.0, `--cwd` can move execution away from
-the root used for file checks. Pause edits, locate the actual changes and
-arrange a review of that exact worktree. For future tasks, use the worktree
-as the session's `--dir` throughout.
+A reply or a prose report alone cannot satisfy a required review. Check the
+single `DSQ_REVIEW` line against the assignment ID, candidate ID, round, slot,
+lens and findings in the [Auditor contract](../assets/roles/auditor.md).
+For a replacement review use a fresh round, assignment ID and report path.
+The [Auditor's launch directory](adapters.md#what-protects-the-review-workspace)
+can be the report directory while the reviewed worktree remains the same.
+
+## Gate 3 is blocked
+
+Inspect `delivery.issues` in `dsq status feature-search --json`. Collect
+outstanding replies and investigate changes outside the approved files,
+including any Git HEAD or index changes. Preserve the user's existing work.
+
+1. Once Builders finish, the Lead runs `dsq candidate --session feature-search`
+   **before** the checks. If the candidate changed, repeat verification.
+2. Run the approved checks separately. Save raw logs and a manifest with the
+   current candidate ID under the session directory, then run
+   `dsq record-checks --session feature-search --file checks.json`. The file
+   and log paths are session-relative. The command records results and
+   hashes logs without running tests. Only optional checks may be skipped
+   with a reason.
+3. Obtain the required review of the same candidate and resolve outstanding
+   Blocker or Major findings. The Lead can then request Gate 3. Inspect
+   the diff and original outputs before approving.
+
+If a defect class recurs a second time, pause for an invariant audit. After
+three repair rounds with serious findings still open, conduct a Design &
+Root-Cause Retrospective. Review the analysis in the session's
+`retrospective.md`. To authorize further repairs, run
+`dsq acknowledge-retrospective --session feature-search` in your own
+interactive terminal. Outstanding findings still require resolution.
 
 ## A session is missing or the view is read-only
 
@@ -78,6 +150,12 @@ as the session's `--dir` throughout.
    the previous input view and retry.
 
 ### Legacy sessions
+
+For a v0.3.0 session, inspect local status and recover earlier replies by
+their original IDs. Legacy approvals and receipts remain historical
+evidence. They cannot authorize new work. Review old role overrides,
+then have the Lead prepare `plan.json` and request fresh approval. Keep
+old and new versions from running the session concurrently.
 
 When a session lacks `runtime.json`, first locate the old foreground Lead
 and confirm it has exited. Only then use

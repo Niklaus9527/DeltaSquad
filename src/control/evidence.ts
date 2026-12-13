@@ -1,0 +1,420 @@
+import { lstatSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
+import { pending } from '../scope.js';
+import type { Assignment } from '../session/types.js';
+import type { Context, Delivery, Plan } from './approvals.js';
+import { compareSnapshots, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
+import { reviewDecision, type Finding, type Review } from './decisions.js';
+
+type Approval = { id: string; plan: Plan };
+interface Candidate {
+  id: string;
+  generation: number;
+  fingerprint: string;
+  approvalId: string;
+  workspace: string;
+  revision: string;
+  baseline: string;
+  changed: string[];
+  changes: ReturnType<typeof compareSnapshots>['changes'];
+  checks: Plan['checks'];
+  files: string[];
+  builders: string[];
+  capturedAt: string;
+}
+interface Check {
+  id: string;
+  command: string;
+  cwd: string;
+  source: 'self' | 'independent' | 'ci' | 'human';
+  exitCode: number | null;
+  passed?: number;
+  failed?: number;
+  skipped?: number;
+  output: string;
+  reason?: string;
+}
+interface AuditTask {
+  id: string;
+  slot: number;
+  report: string;
+  candidateId: string;
+  approvalId: string;
+  round: number;
+  lens: string;
+}
+interface Report extends Review {
+  candidateId: string;
+  lens: string;
+  slot: number;
+  round: number;
+  report: string;
+  original: string;
+  digest: string;
+  verified: boolean;
+}
+interface Baseline {
+  capturedAt: string;
+  data: Snapshot;
+  coverage?: { capturedAt: string; files: string[] }[];
+}
+interface Ledger {
+  version: 1;
+  sessionId: string;
+  workspace: string;
+  baselines: Baseline[];
+  candidates: Candidate[];
+  results: (Check & { candidateId: string; digest: string; recordedAt: string })[];
+  reports: Report[];
+  restarts: { after: string; original: string; digest: string; confirmedAt: string }[];
+}
+
+// The caller holds the session lock for mutations. A snapshot can become
+// authoritative only when the corresponding index is atomically installed.
+const stateFile = (ctx: Context) => localPath(ctx.dir, 'evidence/index.json');
+const hash = (value: unknown): string => sha256(JSON.stringify(value));
+const present = (file: string) => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+function readText(file: string): string {
+  if (!lstatSync(file).isFile()) throw new Error(`Expected a regular file: ${file}`);
+  const bytes = readFileSync(file);
+  const text = bytes.toString('utf8');
+  if (!bytes.equals(Buffer.from(text))) throw new Error(`Expected UTF-8: ${file}`);
+  return text;
+}
+function ledger(ctx: Context): Ledger {
+  const file = stateFile(ctx);
+  if (!present(file)) return {
+    version: 1, sessionId: ctx.sessionId, workspace: ctx.workspace, baselines: [], candidates: [], results: [], reports: [], restarts: [],
+  };
+  const data: Ledger = JSON.parse(readText(file));
+  if (data.version !== 1 || data.sessionId !== ctx.sessionId || data.workspace !== ctx.workspace) {
+    throw new Error('Evidence index does not belong to this session');
+  }
+  return data;
+}
+function assignments(ctx: Context): Assignment[] {
+  const file = localPath(ctx.dir, 'runtime.json');
+  if (!present(file)) return [];
+  const runtime = JSON.parse(readText(file));
+  if (!runtime.assignments || typeof runtime.assignments !== 'object') throw new Error('Cannot verify session assignments');
+  return Object.values(runtime.assignments);
+}
+function saveOriginal(ctx: Context, text: string): string {
+  const original = `evidence/${sha256(text)}.md`;
+  const file = localPath(ctx.dir, original);
+  if (!present(file)) atomicWriteText(file, text);
+  else if (readText(file) !== text) throw new Error(`Original changed: ${original}`);
+  return original;
+}
+function matches(ctx: Context, file: string, digest: string): boolean {
+  try { return fileHash(localPath(ctx.dir, file)) === digest; }
+  catch { return false; }
+}
+
+function explicitPaths(files: string[]) {
+  return files.map(file => process.platform === 'win32' ? file.replaceAll('\\', '/').toLowerCase() : file).sort();
+}
+
+// A nonexistent approved file is already covered. Its first appearance must
+// remain an addition even if the plan temporarily removes it from scope.
+function coverageOf(base: Baseline, files: string[]) {
+  if (base.data.git) return { names: files, uncovered: [] };
+  if (!base.coverage) throw new Error('Missing non-Git baseline coverage history');
+  const covered = new Set(base.coverage.flatMap(batch => batch.files));
+  return { names: [...covered], uncovered: explicitPaths(files).filter(file => !covered.has(file)) };
+}
+
+export function ensureBaseline(ctx: Context, approval: Approval): void {
+  const { workspace, files } = approval.plan;
+  const state = ledger(ctx);
+  const base = state.baselines.find(item => item.data.workspace === workspace);
+  const capturedAt = new Date().toISOString();
+  if (!base) {
+    const data = snapshot(workspace, files);
+    const coverage = data.git ? undefined : [{ capturedAt, files: explicitPaths(files) }];
+    state.baselines.push({ capturedAt, data, coverage });
+  } else {
+    const { uncovered } = coverageOf(base, files);
+    if (!uncovered.length) return;
+    const extension = snapshot(workspace, uncovered);
+    if (extension.git) throw new Error('Workspace became a Git repository after the initial baseline');
+    base.data.files = { ...base.data.files, ...extension.files };
+    base.coverage!.push({ capturedAt, files: uncovered });
+  }
+  atomicWriteJson(stateFile(ctx), state);
+}
+
+function inspect(state: Ledger, { id: approvalId, plan }: Approval) {
+  const base = state.baselines.find(item => item.data.workspace === plan.workspace);
+  if (!base) throw new Error('No workspace baseline. Dispatch a task first.');
+  const { names, uncovered } = coverageOf(base, plan.files);
+  const view = snapshot(plan.workspace, names);
+  const delta = compareSnapshots(base.data, view, plan.files);
+  const baseline = hash([base.data, base.coverage]);
+  const revision = hash(view);
+  const fingerprint = hash({ approvalId, baseline, revision, plan });
+  const latest = state.candidates.at(-1);
+  const saved = latest?.fingerprint === fingerprint ? latest : undefined;
+  const coverage = view.git ? 'Git tracked and non-ignored untracked files plus approved paths. Excludes submodule contents and other ignored or external files.'
+    : 'Non-Git workspace. Only explicitly approved files were checked. Other changes require manual review.';
+  return { ...delta, baseline, revision, fingerprint, saved, files: names, coverage, git: view.git,
+    baselineAt: base.capturedAt, coverageHistory: base.coverage, uncovered };
+}
+
+export function captureCandidate(ctx: Context, approval: Approval): Candidate {
+  const state = ledger(ctx);
+  const tasks = assignments(ctx).filter(task => task.role === 'builder');
+  if (tasks.some(pending)) throw new Error('Builder still active. Recover its result first.');
+  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered } = inspect(state, approval);
+  if (uncovered.length) throw new Error('Dispatch an approved task to extend the baseline before capturing a candidate');
+  if (saved) return saved;
+  // Returning from B to the same bytes as A requires another review and test
+  // cycle. Repeated captures without an intervening candidate stay idempotent.
+  const generation = state.candidates.length + 1;
+  const id = hash([fingerprint, generation]);
+  const builders = tasks.filter(task => task.state === 'completed' && task.workspace === approval.plan.workspace).map(task => task.id);
+  const candidate = { id, generation, fingerprint, revision, baseline, changed, changes, files, builders,
+    checks: approval.plan.checks, workspace: approval.plan.workspace, approvalId: approval.id, capturedAt: new Date().toISOString() };
+  state.candidates.push(candidate);
+  atomicWriteJson(stateFile(ctx), state);
+  return candidate;
+}
+
+const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+const external = (check: Check) => check.source === 'ci' || check.source === 'human';
+// A build may omit counts. Explicit zero counts mean the test run covered nothing.
+const emptySuccess = (check: Check) => check.exitCode === 0 && check.passed === 0 && check.failed === 0 && check.skipped === 0;
+function localDirectory(workspace: string, cwd: string): boolean {
+  try {
+    const relative = path.relative(workspace, canonicalWorkspace(cwd));
+    return path.isAbsolute(cwd) && !path.isAbsolute(relative) && relative !== '..' &&
+      !relative.startsWith('..' + path.sep) && statSync(cwd).isDirectory();
+  } catch { return false; }
+}
+function validateCheck(item: Check, definition: Plan['checks'][number], workspace: string) {
+  if (!definition || definition.command !== item.command || !text(item.cwd)
+    || (!path.isAbsolute(item.cwd) && !path.win32.isAbsolute(item.cwd))
+    || !['self', 'independent', 'ci', 'human'].includes(item.source) || !text(item.output)
+    || (item.reason !== undefined && !text(item.reason))
+    || (item.exitCode !== null && !Number.isSafeInteger(item.exitCode))) throw new Error('Invalid or unapproved check');
+  if (!external(item) && !localDirectory(workspace, item.cwd)) {
+    throw new Error('Local check cwd must be a directory in the approved worktree');
+  }
+  const counts = [item.passed, item.failed, item.skipped];
+  if (counts.some(n => n !== undefined) && !counts.every(n => Number.isSafeInteger(n) && n! >= 0)) {
+    throw new Error('Use three non-negative check counts or omit all counts');
+  }
+  if (emptySuccess(item)) throw new Error(`Check ${item.id} ran no tests. Rerun the tests or omit counts for a non-test check.`);
+  if ((item.exitCode === null || item.skipped) && !(definition.optional && item.reason)) {
+    throw new Error('Only optional checks with a reason may be skipped');
+  }
+  if (item.exitCode === null && (item.passed || item.failed)) throw new Error('A skipped check cannot have passes or failures');
+}
+
+export function recordChecks(ctx: Context, approval: Approval, input: unknown) {
+  const entry = input as { candidateId: string; checks: Check[] };
+  if (!text(entry?.candidateId) || !Array.isArray(entry.checks) || !entry.checks.length) throw new Error('Expected candidateId and checks');
+  const state = ledger(ctx);
+  const saved = state.candidates.find(candidate => candidate.id === entry.candidateId);
+  if (!saved || saved.approvalId !== approval.id || assignments(ctx).some(task => task.role === 'builder' && pending(task))) {
+    throw new Error('Missing or stale candidate, or active Builder. Capture a candidate before testing.');
+  }
+  const seen = new Set<string>();
+  const results = entry.checks.map(item => {
+    const definition = approval.plan.checks.find(check => check.id === item?.id);
+    if (!definition || seen.has(item.id)) throw new Error('Unknown or duplicate check ID');
+    seen.add(item.id);
+    validateCheck(item, definition, approval.plan.workspace);
+    const { id, command, cwd, source, exitCode, passed, failed, skipped, output, reason } = item;
+    const digest = fileHash(localPath(ctx.dir, output));
+    return { candidateId: saved.id, id, command, cwd, source, exitCode, passed, failed, skipped, output, reason, digest,
+      recordedAt: new Date().toISOString() };
+  });
+  if (inspect(state, approval).saved?.id !== saved.id) throw new Error('Candidate changed during verification. Capture and rerun checks.');
+  state.results.push(...results);
+  atomicWriteJson(stateFile(ctx), state);
+  return results;
+}
+
+function parseFindings(task: AuditTask, report: string): Finding[] | undefined {
+  const records = report.split(/\r?\n/).filter(line => line.startsWith('DSQ_REVIEW '));
+  if (!records.length) {
+    // Retain older prose reports, but never convert a UUID mention to a passing review.
+    if (!report.split(/[^a-zA-Z0-9_-]+/).includes(task.id)) throw new Error('Missing Auditor assignment identity');
+    return;
+  }
+  if (records.length !== 1) throw new Error('Expected one DSQ_REVIEW record');
+  const result = JSON.parse(records[0].slice('DSQ_REVIEW '.length));
+  if (result?.assignment_id !== task.id || result.candidateId !== task.candidateId || result.slot !== task.slot ||
+    result.round !== task.round || result.lens !== task.lens || !Array.isArray(result.findings)) {
+    throw new Error('Auditor report identity, candidate or findings mismatch');
+  }
+  const seen = new Set<string>();
+  return result.findings.map((item: Finding) => {
+    if (!text(item?.id) || seen.has(item.id) || !text(item.category) || !text(item.summary)
+      || !['Blocker', 'Major', 'Minor'].includes(item.severity) || !['open', 'resolved', 'recurred'].includes(item.status)) {
+      throw new Error('Invalid or duplicate Auditor finding');
+    }
+    seen.add(item.id);
+    const { id, category, severity, status, summary } = item;
+    return { id, category, severity, status, summary };
+  });
+}
+
+function reviewHistory(ctx: Context, state: Ledger) {
+  const history = state.reports.map(row => {
+    const integrity = !row.verified ? 'unverified' : !row.timely ? 'stale on receipt'
+      : !matches(ctx, row.original, row.digest) ? 'original changed' : !matches(ctx, row.report, row.digest) ? 'report changed' : 'verified';
+    return { ...row, integrity, canResolve: integrity === 'verified' };
+  });
+  const restart = state.restarts.at(-1);
+  const resumed = restart && matches(ctx, restart.original, restart.digest) ? restart.after : undefined;
+  const rules = reviewDecision(history.filter(row => row.verified), resumed);
+  // Losing proof of an earlier fix must not erase a previously reached audit threshold.
+  if (!rules.blocked && history.some(row => row.verified && !row.canResolve)) {
+    rules.blocked = reviewDecision(state.reports.filter(row => row.verified), resumed).blocked;
+  }
+  return { history, rules };
+}
+
+function stillCurrent(state: Ledger, candidate: Candidate): boolean {
+  if (candidate.id !== state.candidates.at(-1)?.id) return false;
+  try { return candidate.revision === hash(snapshot(candidate.workspace, candidate.files)); }
+  catch { return false; } // Preserve the receipt and findings, never assume a missing worktree is current.
+}
+
+export function sealReport(ctx: Context, task: AuditTask): void {
+  const state = ledger(ctx);
+  const candidate = state.candidates.find(row => row.id === task.candidateId && row.approvalId === task.approvalId);
+  if (!candidate || task.report !== `reports/r${task.round}-a${task.slot}.md`) throw new Error('Invalid review candidate or report path');
+  if (state.reports.some(row => row.assignmentId === task.id)) return;
+  const body = readText(localPath(ctx.dir, task.report));
+  const findings = parseFindings(task, body);
+  state.reports.push({ assignmentId: task.id, candidateId: candidate.id, revision: candidate.revision, builders: candidate.builders,
+    lens: task.lens, slot: task.slot, round: task.round, timely: stillCurrent(state, candidate),
+    report: task.report, original: saveOriginal(ctx, body), digest: sha256(body), verified: !!findings, findings: findings ?? [] });
+  reviewHistory(ctx, state); // Reject altered finding identities before publishing the record.
+  atomicWriteJson(stateFile(ctx), state);
+}
+
+function checkResults(ctx: Context, state: Ledger, plan: Plan, candidateId?: string) {
+  const latest = new Map<string, Ledger['results'][number]>();
+  for (const check of state.results) if (check.candidateId === candidateId) latest.set(check.id, check);
+  return plan.checks.map(definition => {
+    const result = latest.get(definition.id);
+    if (!result) return { id: definition.id, command: definition.command,
+      status: state.results.some(check => check.id === definition.id) ? 'stale' : 'missing' };
+    const status = !external(result) && !localDirectory(plan.workspace, result.cwd) ? 'cwd changed'
+      : !matches(ctx, result.output, result.digest) ? 'output changed'
+      : emptySuccess(result) ? 'no tests ran'
+      : result.failed ? 'failed' : result.exitCode === null ? 'skipped' : result.exitCode === 0 ? 'passed' : 'failed';
+    const provenance = external(result) ? 'External evidence. Verify the tested revision and output at human Gate 3.'
+      : 'Reported execution in the approved worktree. Not executed by dsq.';
+    return { ...result, status, provenance };
+  });
+}
+
+function providerConflict(plan: Plan, tasks: Assignment[]): boolean {
+  if (!plan.review.differentProvider) return false;
+  const provider = plan.roles.auditor.provider?.trim().toLowerCase();
+  if (!provider || provider === 'unknown') return true;
+  return tasks.some(task => {
+    if (task.role !== 'builder' || task.workspace !== plan.workspace || !task.approvalId) return false;
+    // Send intent and the provider are persisted together. A failure before
+    // that transition could not have contributed changes to this worktree.
+    if (task.state === 'failed' && !task.provider) return false;
+    const builder = task.builderProvider?.trim().toLowerCase();
+    return !builder || builder === 'unknown' || builder === provider;
+  });
+}
+
+// A local read only. The history of an assignment never changes when its evidence ages.
+export function deliveryStatus(ctx: Context, approval: Approval) {
+  const state = ledger(ctx);
+  const tasks = assignments(ctx);
+  const plan = approval.plan;
+  const current = state.baselines.some(base => base.data.workspace === plan.workspace) ? inspect(state, approval) : undefined;
+  const candidate = current?.saved;
+  const checks = checkResults(ctx, state, plan, candidate?.id);
+  const { history, rules } = reviewHistory(ctx, state);
+  // A fix accepted for B is not evidence that A was ever fixed. When the
+  // worktree returns to A, require an explicit disposition for its known issues.
+  const sameRevision = history.filter(row => row.verified && row.revision === current?.revision);
+  for (const finding of reviewDecision(sameRevision).unresolved) {
+    if (!rules.unresolved.some(item => item.id === finding.id)) rules.unresolved.push(finding);
+  }
+  const reports = history.map(({ assignmentId, candidateId, lens, slot, round, digest, original, report, integrity, findings }) => {
+    const status = candidateId !== candidate?.id ? 'stale' : integrity;
+    return { assignmentId, candidateId, lens, slot, round, original, report, digest, status, integrity, findings };
+  });
+  // This detects net changes beyond the assignments. It cannot identify who wrote a file.
+  const sent = tasks.filter(task => task.workspace === plan.workspace && task.approvalId && task.provider);
+  const dispatched = new Set(sent.filter(task => task.role === 'builder').flatMap(task => task.scope));
+  const unattributed = sent.length && current ? current.changed.filter(name =>
+    !current.outside.includes(name) && !dispatched.has(path.join(plan.workspace, name))) : [];
+  const violations = [...(current?.issues ?? [])];
+  if (unattributed.length) violations.push(`Changes outside dispatched scope (unattributed): ${JSON.stringify(unattributed)}`);
+  if (rules.blocked) violations.push(rules.blocked);
+  const blocked = violations.join('. ') || undefined;
+  const issues: string[] = blocked ? [blocked] : [];
+  const outstanding = tasks.filter(pending).map(task => task.id);
+  if (outstanding.length) issues.push(`Recover outstanding assignments: ${outstanding.join(', ')}`);
+  if (!current) issues.push('No baseline. Dispatch an approved task first.');
+  else if (current.uncovered.length) issues.push(`Dispatch an approved task to extend the baseline: ${JSON.stringify(current.uncovered)}`);
+  else if (!candidate) issues.push('Candidate missing or stale. Capture the current candidate and repeat verification.');
+  if (providerConflict(plan, tasks)) issues.push('Independent model provider not verified for all Builders');
+  for (const check of checks) {
+    if (!['passed', 'skipped'].includes(check.status)) issues.push(`Check ${check.id}: ${check.status}`);
+  }
+  const latest = new Map(reports.filter(report => report.status !== 'stale').map(report => [report.lens, report]));
+  if ((plan.review.required && !latest.size) || [...latest.values()].some(report => report.status !== 'verified')) {
+    issues.push('Current independent review required');
+  }
+  if (rules.unresolved.length) issues.push(`Unresolved Blocker/Major: ${rules.unresolved.map(item => item.id).join(', ')}`);
+  if (rules.unclassified.length) issues.push(`Auditor recurrence classification required: ${rules.unclassified.join(', ')}`);
+  const details = {
+    workspace: plan.workspace, approvalId: approval.id, candidateId: candidate?.id, baselineAt: current?.baselineAt,
+    generation: candidate?.generation, coverageHistory: current?.coverageHistory, uncovered: current?.uncovered ?? [],
+    capturedAt: candidate?.capturedAt, coverage: current?.coverage, git: current?.git,
+    changed: current?.changed ?? [], changes: current?.changes ?? [], outside: current?.outside ?? [], unattributed,
+    checks, reports, ...rules, blocked, issues,
+  };
+  const delivery: Delivery = {
+    ready: !issues.length, digest: hash(details),
+    summary: [
+      `Worktree ${JSON.stringify(plan.workspace)} · Candidate ${candidate?.id ?? 'not captured'}`,
+      current?.coverage,
+      ...(current?.coverageHistory ?? []).map(batch => `Scope first checked at ${batch.capturedAt}: ${JSON.stringify(batch.files)}`),
+      `Changes from baseline (${current?.baselineAt ?? 'not recorded'}): ${JSON.stringify(details.changes)}`,
+      ...checks.map(check => `Check (reported evidence): ${JSON.stringify(check)}`),
+      ...reports.filter(row => row.status !== 'stale').map(row => `Review: ${JSON.stringify(row)}`),
+      `Fix rounds: ${rules.rounds} · Outstanding findings: ${JSON.stringify(rules.unresolved)}`,
+      ...issues, ...(!issues.length ? ['Ready for human Gate 3 review'] : []),
+    ].filter(Boolean).join('\n'),
+  };
+  return { ...delivery, ...details };
+}
+
+export function retrospectiveRequest(ctx: Context, approval: Approval) {
+  const state = ledger(ctx);
+  const { rules } = reviewHistory(ctx, state);
+  if (!rules.blocked) throw new Error('No pending invariant audit or retrospective');
+  const review = state.reports.filter(row => row.verified).at(-1)!;
+  const body = readText(localPath(ctx.dir, 'retrospective.md'));
+  if (!body.trim()) throw new Error('Add the invariant audit or retrospective to retrospective.md');
+  const summary = [
+    `Resume repairs for ${ctx.sessionId} · Gate 2 ${approval.id} after ${review.assignmentId}?`, rules.blocked,
+    JSON.stringify(rules.unresolved), 'retrospective.md', body,
+  ].join('\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '?');
+  return { digest: hash([approval.id, review.assignmentId, rules, body]), summary, after: review.assignmentId, body };
+}
+
+export function acknowledgeRetrospective(ctx: Context, approval: Approval, expectedDigest: string) {
+  const request = retrospectiveRequest(ctx, approval);
+  if (request.digest !== expectedDigest) throw new Error('Retrospective changed. Read it again before confirming.');
+  const state = ledger(ctx);
+  const original = saveOriginal(ctx, request.body);
+  state.restarts.push({ after: request.after, original, digest: sha256(request.body), confirmedAt: new Date().toISOString() });
+  atomicWriteJson(stateFile(ctx), state);
+}

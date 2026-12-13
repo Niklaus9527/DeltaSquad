@@ -1,0 +1,355 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { atomicWriteJson, atomicWriteText, canonicalWorkspace, roleIds, type RoleConfig, type RoleId } from '../config.js';
+import { assertScopedFile, overlaps, worktreeRoot } from '../scope.js';
+
+export type Context = { dir: string; workspace: string; sessionId: string; roles: Record<RoleId, RoleConfig> };
+export type Gate = 1 | 2 | 3 | 'lightweight';
+export type Delivery = { ready: boolean; digest: string; summary: string };
+export interface Plan {
+  workspace: string;
+  files: string[];
+  roles: Record<'builder' | 'auditor', RoleConfig & { provider?: string }>;
+  checks: { id: string; command: string; optional?: boolean }[];
+  review: { required: boolean; differentProvider?: boolean };
+}
+
+export function planTemplate(ctx: Context): Plan {
+  const role = ({ cli, model }: RoleConfig) => ({ cli, model });
+  return { workspace: ctx.workspace, files: [], roles: { builder: role(ctx.roles.builder), auditor: role(ctx.roles.auditor) },
+    checks: [], review: { required: true } };
+}
+
+function fields(value: unknown, allowed: string[], name: string): asserts value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k))) {
+    throw new Error(`Invalid plan.json ${name}. Expected fields: ${allowed.join(', ')}`);
+  }
+}
+function text(value: unknown, empty = false): value is string {
+  return typeof value === 'string' && (empty || value.trim().length > 0) && !/[\x00-\x1f\x7f]/.test(value);
+}
+
+// Commands are descriptive evidence requirements. Nothing in this module executes them.
+export function parsePlan(raw: string): Plan {
+  const plan: unknown = JSON.parse(raw);
+  fields(plan, ['workspace', 'files', 'roles', 'checks', 'review'], 'root');
+  const workspace = plan.workspace;
+  if (!text(workspace) || !path.isAbsolute(workspace) || canonicalWorkspace(workspace) !== workspace
+    || !statSync(workspace).isDirectory()) throw new Error('plan.json workspace must be an absolute canonical directory');
+  const tree = worktreeRoot(workspace);
+  if (tree && tree !== workspace) {
+    throw new Error('plan.json workspace must be the Git worktree root: ' + tree + '. List files relative to it and use dispatch --cwd.');
+  }
+  if (!Array.isArray(plan.files) || !plan.files.length || !plan.files.every(file => text(file) && !/[?*]/.test(file))) {
+    throw new Error('plan.json files must list exact workspace-relative files');
+  }
+  const paths = plan.files.map(file => assertScopedFile(workspace, file));
+  if (paths.some((file, index) => paths.some((other, prior) => prior < index && overlaps(file, other)))) {
+    throw new Error('Duplicate or overlapping plan.json files');
+  }
+  fields(plan.roles, ['builder', 'auditor'], 'roles');
+  for (const name of ['builder', 'auditor']) {
+    const role = plan.roles[name];
+    fields(role, ['cli', 'model', 'provider'], name);
+    if (!text(role.cli) || !/^[a-z][a-z0-9-]*$/.test(role.cli) || !text(role.model, true)
+      || (role.provider !== undefined && !text(role.provider))) throw new Error(`Invalid plan.json ${name} role`);
+  }
+  fields(plan.review, ['required', 'differentProvider'], 'review');
+  if (typeof plan.review.required !== 'boolean' || (plan.review.differentProvider !== undefined &&
+    typeof plan.review.differentProvider !== 'boolean')) throw new Error('Invalid plan.json review requirements');
+  if (plan.review.differentProvider) {
+    const { builder, auditor } = plan.roles as Plan['roles'];
+    const providers = [builder, auditor].map(role => role.provider?.trim().toLowerCase());
+    if (!plan.review.required || providers.some(p => !p || p === 'unknown') || providers[0] === providers[1]) {
+      throw new Error('Independent review requires distinct declared model providers');
+    }
+  }
+
+  if (!Array.isArray(plan.checks)) throw new Error('Expected plan.json checks array');
+  const ids = new Set<string>();
+  for (const check of plan.checks) {
+    fields(check, ['id', 'command', 'optional'], 'check');
+    if (!text(check.id) || ids.has(check.id) || !text(check.command)
+      || (check.optional !== undefined && typeof check.optional !== 'boolean')) {
+      throw new Error('Invalid plan.json check: provide unique IDs, commands and optional boolean flags');
+    }
+    ids.add(check.id);
+  }
+  if (!plan.checks.some(check => !check.optional)) throw new Error('plan.json needs at least one mandatory check');
+  return plan as unknown as Plan;
+}
+
+type Reference = { id: string; gate: Gate; digest: string };
+type Decision = Reference & { approvedAt: string };
+interface Ledger {
+  version: 1;
+  workspace: string;
+  sessionId: string;
+  pending?: Reference;
+  history: Decision[];
+  gate1?: string;
+  gate2?: string;
+  gate3?: string;
+  assignmentId?: string;
+}
+interface Snapshot {
+  id: string;
+  gate: Gate;
+  workspace: string;
+  sessionId: string;
+  requestedAt: string;
+  parent?: string;
+  inputs: Record<string, string>;
+  changes: string[];
+}
+interface View extends Reference {
+  approved: boolean;
+  summary: string;
+  approvedAt?: string;
+}
+const req = '01-requirements.md';
+const design = '02-design.md';
+const manifest = 'plan.json';
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+const control = (ctx: Context, file: string) => path.join(realpathSync(ctx.dir), 'control', file);
+const indexPath = (ctx: Context) => control(ctx, 'approvals.json');
+
+function read(file: string): string {
+  if (!lstatSync(file).isFile() || realpathSync(file) !== file) throw new Error(`Invalid approval file: ${file}`);
+  const bytes = readFileSync(file);
+  const value = bytes.toString('utf8');
+  if (!bytes.equals(Buffer.from(value)) || !value.trim()) throw new Error(`Missing UTF-8 content: ${file}`);
+  return value;
+}
+function ledger(ctx: Context): Ledger {
+  const file = indexPath(ctx);
+  const parent = lstatSync(path.dirname(file), { throwIfNoEntry: false });
+  if (parent && !parent.isDirectory()) throw new Error('Invalid approval directory');
+  if (!lstatSync(file, { throwIfNoEntry: false })) {
+    return { version: 1, workspace: ctx.workspace, sessionId: ctx.sessionId, history: [] };
+  }
+  const state: Ledger = JSON.parse(read(file));
+  if (state.version !== 1 || state.workspace !== ctx.workspace || state.sessionId !== ctx.sessionId || !Array.isArray(state.history)) {
+    throw new Error('Invalid approval ledger or session mismatch');
+  }
+  return state;
+}
+function snapshot(ctx: Context, ref: Reference): Snapshot {
+  if (!uuid.test(ref.id)) throw new Error('Invalid approval request ID');
+  const value = read(control(ctx, `request-${ref.id}.json`));
+  const saved: Snapshot = JSON.parse(value);
+  if (ref.digest !== hash(value) || saved.id !== ref.id || saved.gate !== ref.gate
+    || saved.workspace !== ctx.workspace || saved.sessionId !== ctx.sessionId) {
+    throw new Error('Approval snapshot changed or belongs to another session');
+  }
+  return saved;
+}
+function active(ctx: Context, state: Ledger, gate: 1 | 2 | 3): Snapshot {
+  const id = state[`gate${gate}`];
+  const ref = state.history.find(item => item.id === id);
+  if (!id || !ref || !ref.approvedAt || (ref.gate !== gate && !(gate === 2 && ref.gate === 'lightweight'))) {
+    const old = !state.history.length && lstatSync(path.join(ctx.dir, 'approval.json'), { throwIfNoEntry: false });
+    throw new Error(`Human Gate ${gate} approval is missing${old ? '. Legacy approval is unverified. Request fresh approval' : ''}`);
+  }
+  const saved = snapshot(ctx, ref);
+  if (gate === 2 && saved.gate !== 'lightweight' && (!state.gate1 || saved.parent !== state.gate1)) {
+    throw new Error('Gate 2 approval refers to stale requirements');
+  }
+  if (gate === 3 && (!state.gate2 || saved.parent !== state.gate2)) throw new Error('Gate 3 approval refers to a stale plan');
+  return saved;
+}
+
+function drafts(ctx: Context, gate: Gate): Record<string, string> {
+  const dir = realpathSync(ctx.dir);
+  const documents: Record<string, string> = { [req]: read(path.join(dir, req)) };
+  if (gate !== 1) {
+    documents[design] = read(path.join(dir, design));
+    documents[manifest] = read(path.join(dir, manifest));
+    documents['Session role defaults'] = JSON.stringify(roleIds.map(name => {
+      const { cli, model } = ctx.roles[name];
+      return { name, cli, model };
+    }));
+  }
+  return documents;
+}
+
+function verify(saved: Snapshot, inputs: Record<string, string>): void {
+  const changes = Object.keys(inputs).filter(name => inputs[name] !== saved.inputs[name]);
+  if (changes.length) throw new Error(`Human ${saved.gate === 'lightweight' ? saved.gate : 'Gate ' + saved.gate} approval is stale. Changed: ${changes.join(', ')}`);
+}
+
+function currentPlan(ctx: Context, state: Ledger, assignmentId?: string) {
+  if (!state.gate2 && !state.gate1) active(ctx, state, 1);
+  const saved = active(ctx, state, 2);
+  const lightweight = saved.gate === 'lightweight';
+  if (!lightweight) verify(active(ctx, state, 1), drafts(ctx, 1));
+  verify(saved, drafts(ctx, 2));
+  if (lightweight && assignmentId && state.assignmentId && state.assignmentId !== assignmentId) {
+    throw new Error('Lightweight approval already used for another assignment');
+  }
+  return { id: saved.id, plan: parsePlan(saved.inputs[manifest]), lightweight, assignmentId: state.assignmentId,
+    requirements: saved.inputs[req], design: saved.inputs[design] };
+}
+
+export function approvedPlan(ctx: Context, assignmentId?: string) {
+  return currentPlan(ctx, ledger(ctx), assignmentId);
+}
+
+// Call inside the dispatch lock, after checking the files and immediately before sealing the intent.
+export function bindLightweight(ctx: Context, id: string, assignmentId: string): void {
+  const state = ledger(ctx);
+  const plan = currentPlan(ctx, state, assignmentId);
+  if (!plan.lightweight || plan.id !== id || !uuid.test(assignmentId)) throw new Error('Invalid lightweight approval or assignment');
+  if (!state.assignmentId) atomicWriteJson(indexPath(ctx), { ...state, assignmentId });
+}
+
+function capture(ctx: Context, state: Ledger, gate: Gate, delivery?: Delivery) {
+  if (gate === 3) {
+    const { id } = currentPlan(ctx, state);
+    if (!delivery?.ready || !text(delivery.digest) || !delivery.summary?.trim()) {
+      throw new Error(`Gate 3 delivery is not ready. ${delivery?.summary ?? 'Verify the current candidate first.'}`);
+    }
+    return { parent: id, inputs: { 'Candidate and evidence': delivery.digest, Delivery: delivery.summary } as Record<string, string> };
+  }
+  const prior = gate === 2 ? active(ctx, state, 1) : undefined;
+  const inputs = drafts(ctx, gate);
+  if (prior) verify(prior, { [req]: inputs[req] });
+  if (gate !== 1) {
+    const plan = parsePlan(inputs[manifest]);
+    if (gate === 'lightweight' && !plan.review.required) throw new Error('Lightweight approval still requires independent review');
+  }
+  return { parent: gate === 2 ? state.gate1 : undefined, inputs };
+}
+
+function describeChanges(inputs: Record<string, string>, old?: Snapshot): string[] {
+  if (!old) return ['First request for this gate'];
+  const changes: string[] = [];
+  for (const [name, value] of Object.entries(inputs)) {
+    const previous = old.inputs[name];
+    if (previous === value) continue;
+    if (!previous) { changes.push(`Added ${name}`); continue; }
+    const before = previous.split('\n'), after = value.split('\n');
+    const first = before.findIndex((line, index) => line !== after[index]);
+    changes.push(`${name} changed from ${hash(previous)} at line ${(first >= 0 ? first : before.length) + 1}`);
+  }
+  return changes.length ? changes : ['Same content as the previous decision. This request has a new identity.'];
+}
+
+function recorded(view: View, approvedAt: string): View {
+  return { ...view, approved: true, approvedAt,
+    summary: view.summary + `\nAlready approved at ${approvedAt}. Check status for current validity.` };
+}
+function preview(ref: Reference, saved: Snapshot): View {
+  const lines = [
+    `Session ${saved.sessionId} in ${saved.workspace}`,
+    saved.gate === 'lightweight' ? 'Lightweight: one small, reversible Builder assignment only' : `Gate ${saved.gate}`,
+    `Request ${saved.id} · ${saved.requestedAt}`, ...(saved.parent ? [`Depends on ${saved.parent}`] : []),
+    ...saved.changes,
+  ];
+  for (const [name, value] of Object.entries(saved.inputs)) {
+    lines.push(`--- ${name} · SHA-256 ${hash(value)} ---`);
+    if (name === manifest) {
+      const plan: Plan = JSON.parse(value);
+      lines.push(`Independent review: ${plan.review.required ? 'required' : 'NOT required'}`,
+        'Model providers are user declarations. Verify their source independently.', JSON.stringify(plan, null, 2));
+    } else lines.push(value);
+  }
+  // Never render active terminal control sequences from a draft in an approval prompt.
+  const summary = lines.join('\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
+    character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+  return { ...ref, approved: false, summary };
+}
+
+// Mutations run under the caller's session lock. No user interaction is performed while locked.
+// Only the atomic index makes a separately persisted request eligible for confirmation.
+export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery): View {
+  if (![1, 2, 3, 'lightweight'].includes(gate)) throw new Error('Choose Gate 1, 2, 3 or lightweight');
+  const state = ledger(ctx);
+  const { parent, inputs } = capture(ctx, state, gate, delivery);
+  const prior = [...state.history].reverse().find(record => record.gate === gate);
+  const id = randomUUID();
+  const saved: Snapshot = { id, gate, requestedAt: new Date().toISOString(), workspace: ctx.workspace,
+    sessionId: ctx.sessionId, parent, inputs, changes: describeChanges(inputs, prior && snapshot(ctx, prior)) };
+  const file = control(ctx, `request-${id}.json`);
+  const bytes = JSON.stringify(saved, null, 2) + '\n';
+  atomicWriteText(file, bytes);
+  state.pending = { id, gate, digest: hash(bytes) };
+  atomicWriteJson(indexPath(ctx), state);
+  return preview(state.pending, saved);
+}
+
+function currentRequest(ctx: Context, state: Ledger, id: string, delivery?: Delivery): View {
+  const decided = state.history.find(item => item.id === id);
+  if (decided) return recorded(preview(decided, snapshot(ctx, decided)), decided.approvedAt);
+  const ref = state.pending;
+  if (!ref || ref.id !== id) throw new Error('Unknown or superseded approval request');
+  const saved = snapshot(ctx, ref);
+  const { parent, inputs } = capture(ctx, state, ref.gate, delivery);
+  if (parent !== saved.parent) throw new Error('Approval request has a stale parent');
+  verify(saved, inputs);
+  return preview(ref, saved);
+}
+export function previewApproval(ctx: Context, id: string, delivery?: Delivery): View {
+  return currentRequest(ctx, ledger(ctx), id, delivery);
+}
+export function confirmApproval(ctx: Context, id: string, delivery?: Delivery, shownDigest?: string): View {
+  const state = ledger(ctx);
+  const request = currentRequest(ctx, state, id, delivery);
+  if (shownDigest !== undefined && shownDigest !== request.digest) throw new Error('Approval request changed after preview');
+  if (request.approved) return request;
+  const approvedAt = new Date().toISOString();
+  const { gate, digest } = request;
+  state.history.push({ id, gate, digest, approvedAt });
+  delete state.pending;
+  if (gate === 3) state.gate3 = id;
+  else {
+    delete state.assignmentId;
+    delete state.gate3;
+    if (gate === 1) {
+      state.gate1 = id;
+      delete state.gate2;
+    } else {
+      state.gate2 = id;
+      if (gate === 'lightweight') delete state.gate1;
+    }
+  }
+  atomicWriteJson(indexPath(ctx), state);
+  return recorded(request, approvedAt);
+}
+
+interface ApprovalStatus {
+  decisions?: { gate1?: string; gate2?: string; gate3?: string };
+  gate1: boolean;
+  gate2: boolean;
+  gate3: boolean;
+  lightweight?: boolean;
+  assignmentId?: string;
+  pending?: Reference;
+  reason?: string;
+}
+export function approvalStatus(ctx: Context, delivery?: Delivery): ApprovalStatus {
+  const result: ApprovalStatus = { gate1: false, gate2: false, gate3: false };
+  try {
+    const state = ledger(ctx);
+    result.pending = state.pending;
+    result.decisions = { gate1: state.gate1, gate2: state.gate2, gate3: state.gate3 };
+    if (state.gate1) {
+      verify(active(ctx, state, 1), drafts(ctx, 1));
+      result.gate1 = true;
+    }
+    const plan = currentPlan(ctx, state);
+    result.gate2 = true;
+    result.lightweight = plan.lightweight;
+    result.assignmentId = plan.assignmentId;
+    if (state.gate3) {
+      const saved = active(ctx, state, 3);
+      if (!delivery?.ready || delivery.digest !== saved.inputs['Candidate and evidence']) {
+        throw new Error('Gate 3 approval is stale or unverified. Check candidate and evidence.');
+      }
+      result.gate3 = true;
+    }
+  } catch (error) { result.reason = (error as Error).message; }
+  return result;
+}

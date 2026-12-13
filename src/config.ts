@@ -32,6 +32,12 @@ export interface ModelOption {
   label: string;
   hint?: string;
 }
+/** Catalog visibility is independent of authentication and model access. */
+export interface ModelCatalog {
+  source: 'cli' | 'cache' | 'unknown';
+  ids: string[];
+  hidden?: string[];
+}
 export interface BuildRequest {
   role: RoleId;
   mode: RoleMode;
@@ -88,10 +94,13 @@ export interface Adapter {
   readonly install: AdapterInstallSpec;
   readonly leadHint?: string;
   readonly builtin?: boolean;
+  readonly auditorCwd?: 'report_dir';
+  readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
   checkAuth(env?: NodeJS.ProcessEnv): Promise<AuthStatus>;
-  listModels(role: RoleId, env?: NodeJS.ProcessEnv): Promise<ModelOption[]>;
+  modelCatalog?(env: NodeJS.ProcessEnv, timeout?: number): Promise<ModelCatalog>;
+  listModels(role: RoleId, env?: NodeJS.ProcessEnv, catalog?: ModelCatalog): Promise<ModelOption[]>;
   build(req: BuildRequest): BuiltCommand;
 }
 export function baseDeltaSquadEnv(req: BuildRequest): Record<string, string> {
@@ -105,10 +114,14 @@ export function baseDeltaSquadEnv(req: BuildRequest): Record<string, string> {
     DELTASQUAD_DSQ_BIN: req.dsqCommand,
   };
 }
-export function modelOptions(values: string[], recommendedCount = values.length): ModelOption[] {
-  return [...new Set(values)].map((value, i) => ({
+export function modelOptions(suggestions: string[], catalog?: ModelCatalog): ModelOption[] {
+  const visible = new Set(catalog?.ids);
+  const choices = new Set([...suggestions, ...visible]);
+  for (const id of catalog?.hidden ?? []) choices.delete(id);
+  return [...choices].filter(id => catalog?.source !== 'cli' || visible.has(id)).map(value => ({
     value, label: value,
-    ...(i < recommendedCount ? { hint: 'Recommended' } : {}),
+    hint: !visible.has(value) ? 'Static suggestion · unverified'
+      : catalog?.source === 'cli' ? 'Listed by CLI' : 'Cached · unverified',
   }));
 }
 export const roleIds: RoleId[] = ['lead', 'builder', 'auditor'];

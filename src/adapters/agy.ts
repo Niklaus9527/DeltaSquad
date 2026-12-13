@@ -1,6 +1,22 @@
 import { resolveExecutable, execSafe } from '../hc.js';
-import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
+import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog } from '../config.js';
+import { parseCatalog } from './shared/catalog.js';
 const recommended = ['Gemini 4 Neon (High)', 'Gemini 4 Neon (Low)'];
+
+async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {
+  const result = await execSafe('agy', ['models'], { env, timeout });
+  if (result.ok) {
+    const catalog = parseCatalog(result.stdout, 'cli');
+    if (catalog) return catalog;
+    // Older versions print a plain list. Never treat a broken JSON object as model IDs.
+    const text = result.stdout.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (text && !/^[\[{]/.test(text)) {
+      const ids = text.split(/\r?\n/).map(line => line.replace(/^\s*[-*]\s*/, '').trim()).filter(Boolean);
+      if (ids.length) return { source: 'cli', ids: [...new Set(ids)] };
+    }
+  }
+  return { source: 'unknown', ids: [] };
+}
 export const agy: Adapter = {
   id: 'agy', displayName: 'Antigravity',
   familyHint: 'gemini', isolation: 'soft-policy',
@@ -17,24 +33,9 @@ export const agy: Adapter = {
     return { ok: Boolean(path), path, bin: 'agy' };
   },
   async checkAuth() { return 'unknown'; },
-  async listModels(_role, env = process.env) {
-    const result = await execSafe('agy', ['models'], { env, timeout: 10000 });
-    let discovered: string[] = [];
-    if (result.ok) {
-      try {
-        const parsed = JSON.parse(result.stdout);
-        const items = Array.isArray(parsed) ? parsed : parsed.models;
-        if (Array.isArray(items)) {
-          discovered = items.map(item => typeof item === 'string' ? item : item.id ?? item.name)
-            .filter((v): v is string => typeof v === 'string' && Boolean(v));
-        }
-      } catch {
-        discovered = result.stdout.split(/\r?\n/)
-          .map(line => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\s*[-*]\s*/, '').trim())
-          .filter(Boolean);
-      }
-    }
-    return modelOptions([...recommended, ...discovered], recommended.length);
+  modelCatalog,
+  async listModels(_role, env = process.env, catalog) {
+    return modelOptions(recommended, catalog ?? await modelCatalog(env));
   },
   build(req) {
     const argv = ['agy', ...(req.model ? ['--model', req.model] : [])];

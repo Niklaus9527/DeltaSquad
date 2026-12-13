@@ -2,6 +2,8 @@
 
 [English](README.md) · [安装指南](docs/getting-started.md) · [命令参考](docs/cli.md) · [版本发布](https://github.com/Niklaus9527/DeltaSquad/releases)
 
+> [安装 v0.4.0](docs/getting-started.md#choose-one-installation-path) · [从旧版升级](docs/getting-started.md#upgrade-an-existing-installation)
+
 **让你常用的 AI 编程工具分工协作，分别负责需求梳理、代码实现和独立审查。**
 
 在终端里把任务交给 Lead。你确认需求、批准方案、验收结果。
@@ -28,24 +30,17 @@ DeltaSquad 支持 macOS、Linux 和 Windows。普通终端通过
 
 ### 1. 安装并选择工具
 
-已有 Node.js 20+ 和 npm 时，请下载 [v0.3.0 安装包](https://github.com/Niklaus9527/DeltaSquad/releases/download/v0.3.0/deltasquad-0.3.0.tgz)，
-按[安装指南](docs/getting-started.md)核对 SHA-256 校验值，然后在下载目录执行下面的命令。
-新机器也可以使用 [macOS、Linux 或 Windows 安装脚本](docs/getting-started.md)。
+按照[安装指南](docs/getting-started.md#choose-one-installation-path)下载并校验 v0.4.0 安装包。
+安装脚本会自动打开配置向导。通过 npm 安装的用户可运行 `dsq setup`。
 
 ```sh
-npm install -g ./deltasquad-0.3.0.tgz
 dsq --version
-```
-
-确认版本为 `0.3.0` 再继续。如果显示其他版本，请先[检查命令路径](docs/troubleshooting.md#the-wrong-cli-runs-or-setup-reports-a-missing-tool)。
-
-```sh
-dsq setup
 dsq doctor
 ```
 
 首次使用建议选普通终端（Terminal），再选择预设或逐个指定角色的 CLI 和模型。
-如需登录，请在对应的供应商 CLI 中完成。[配置与模型选择](docs/configuration.md)
+如需登录，请在对应的供应商 CLI 中完成。即使登录成功且列表中可见该模型，
+仍需[确认账号有权使用](docs/configuration.md#check-sign-in)。
 
 ### 2. 启动一个任务
 
@@ -61,9 +56,16 @@ dsq start feature-search
 > 给商品列表加上关键词搜索和分类筛选，保留现有排序。
 > 先和我确认需求，再提出设计和测试方案。实现后请独立的 Auditor 审查，最后交给我验收。
 
-这类任务有三次需要你决定的时刻。先确认需求，再批准设计和测试方案，
-最后检查代码差异、测试结果与审查报告。派工由 Lead 负责。
-[完整协作示例](docs/workflow.md)介绍了每个阶段会留下什么记录。
+Lead 会先请你确认需求，再请你批准设计、文件范围、角色模型和测试方案。
+验收时，请核对同一版代码的差异、测试日志和独立审查报告。
+
+每次收到审批请求后，请在**同一项目目录另开一个终端**，把 `<id>` 换成这次的请求 ID。
+阅读摘要，确认同意时再输入 `APPROVE`。由 Lead 负责[派工与验证](docs/workflow.md)。
+
+```text
+dsq status feature-search --local
+dsq approve --session feature-search --request <id>
+```
 
 ### 3. 随时回来继续
 
@@ -73,6 +75,7 @@ dsq start feature-search
 | --- | --- |
 | 查找会话 | `dsq sessions` |
 | 查看运行中的角色，找到审查文件所在目录 | `dsq status feature-search` |
+| 离线读取审批记录和验证证据，不连接 Core | `dsq status feature-search --json` |
 | 从另一个终端连接到现有会话 | `dsq attach feature-search` |
 | 恢复已保存的任务 | `dsq resume feature-search` |
 | 结束这次任务的 Worker 和 Lead | `dsq stop feature-search --include-lead` |
@@ -91,9 +94,9 @@ dsq start feature-search
 
 ## 哪些事情需要你核对
 
-建议同一棵工作树只用一个会话。v0.3.0 在单个会话内检查声明的文件范围是否冲突，
-实际写入权限取决于所选 CLI 及运行环境。验收时请核对最终代码与测试、审查所覆盖的版本是否一致。
-任务显示完成，表示已收到相应的结果回执。是否接受交付由你决定。
+并行任务建议使用独立工作树。在同一状态目录下，Builder 的派工尚未结束时，
+其他会话不能在这棵工作树上再派 Builder。实际写入权限取决于所选 CLI 和运行环境。
+请亲自核对验证证据。候选代码变化后，需要重新验证和验收。
 [角色契约](docs/workflow.md)要求提交、推送和发布另行取得授权。
 
 ## 文档导航

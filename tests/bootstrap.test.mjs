@@ -6,6 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
 const packageBody = 'candidate package fixture';
 const nodeBody = 'official Node archive fixture';
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -29,7 +31,7 @@ fs.appendFileSync(process.env.DSQ_TEST_EVENTS, JSON.stringify({tool:'npm',args})
 fs.mkdirSync(path.join(prefix, 'bin'), {recursive:true});
 for (const alias of ['dsq', 'deltasquad']) {
   const body = '#!${process.execPath}\\n' +
-    'const args=process.argv.slice(2);if(args[0] === "--version") console.log("0.3.0");' +
+    'const args=process.argv.slice(2);if(args[0] === "--version") console.log("${version}");' +
     'else require("node:fs").appendFileSync(process.env.DSQ_TEST_EVENTS,JSON.stringify({tool:"dsq",args})+"\\\\n");';
   fs.writeFileSync(path.join(prefix, 'bin', alias), body, {mode:0o755});
 }
@@ -60,7 +62,7 @@ fs.chmodSync(path.join(bin,'npm'),0o755);
   const template = readFileSync(new URL('../assets/install/install.sh', import.meta.url), 'utf8');
   const script = path.join(root, 'install.sh');
   const contents = extra.DSQ_BOOTSTRAP_SCRIPT ? readFileSync(extra.DSQ_BOOTSTRAP_SCRIPT, 'utf8') : template.replace(/@([A-Z0-9_]+)@/g, (_, key) => {
-    if (key === 'DSQ_VERSION') return '0.3.0';
+    if (key === 'DSQ_VERSION') return version;
     if (key === 'DSQ_SHA256') return digest(packageBody);
     if (key === 'NODE_VERSION') return 'v24.23.0';
     if (key.startsWith('NODE_') && key.endsWith('_SHA')) return digest(nodeBody);
@@ -68,7 +70,7 @@ fs.chmodSync(path.join(bin,'npm'),0o755);
   });
   writeFileSync(script, contents);
   const env = { ...process.env, HOME: root, USERPROFILE: root, SHELL: '/bin/zsh', PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-    DSQ_TEST_EVENTS: events, DSQ_TEST_NPM: npm, DSQ_INSTALL_YES: '1', DSQ_RELEASE_BASE_URL: 'https://candidate.invalid/v0.3.0', ...extra };
+    DSQ_TEST_EVENTS: events, DSQ_TEST_NPM: npm, DSQ_INSTALL_YES: '1', DSQ_RELEASE_BASE_URL: 'https://candidate.invalid/v' + version, ...extra };
   return { root, script, env, events, run: () => spawnSync('/bin/sh', [script], { env, encoding: 'utf8', shell: false, timeout: 20000 }) };
 }
 const posix = process.platform !== 'win32';
@@ -82,7 +84,7 @@ test('POSIX bootstrap verifies package and invokes both aliases before setup', {
     assert.equal(events.filter(item => item.tool === 'npm').length, 1);
     assert.deepEqual(events.find(item => item.tool === 'dsq').args, ['setup', '--preset', 'agy-codex', '--ui', 'tui', '--install-deps', '--yes']);
     assert.equal(existsSync(path.join(f.root, '.zprofile')), false);
-    assert.ok(result.stdout.includes('Installed DeltaSquad 0.3.0'));
+    assert.ok(result.stdout.includes('Installed DeltaSquad ' + version));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -132,7 +134,7 @@ test('new non-login Bash and Zsh terminals find the installed command and preser
       const fresh = spawnSync(shell, args, { env: { ...f.env, PATH: '/usr/bin:/bin', ZDOTDIR: f.root, BASH_ENV: '', ENV: '' }, shell: false, encoding: 'utf8', timeout: 20000 });
       assert.equal(fresh.status, 0, fresh.stderr);
       assert.ok(fresh.stdout.includes(path.join(f.root, '.local/share/deltasquad/npm/bin/dsq')));
-      assert.ok(fresh.stdout.includes('0.3.0'));
+      assert.ok(fresh.stdout.includes(version));
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   }
 });

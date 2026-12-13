@@ -2,7 +2,21 @@ import { resolveExecutable, execSafe } from '../hc.js';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
+import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog } from '../config.js';
+import { parseCatalog } from './shared/catalog.js';
+
+async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {
+  const result = await execSafe('codex', ['debug', 'models'], { env, timeout });
+  const current = result.ok && parseCatalog(result.stdout, 'cli');
+  if (current) return current;
+  const home = env.CODEX_HOME || path.join(env.HOME || env.USERPROFILE || homedir(), '.codex');
+  try {
+    const cached = parseCatalog(readFileSync(path.join(home, 'models_cache.json'), 'utf8'), 'cache');
+    if (cached) return cached;
+  } catch { /* A cache is optional. Never create or repair it here. */ }
+  return { source: 'unknown', ids: [] };
+}
+
 export function tomlQuote(value: string): string {
   return '"' + value.replace(/["\\\x00-\x1f\x7f]/g, char => {
     const escapes: Record<string, string> = {
@@ -14,7 +28,7 @@ export function tomlQuote(value: string): string {
 export const codex: Adapter = {
   id: 'codex', displayName: 'Codex',
   familyHint: 'openai', isolation: 'os-sandbox',
-  builtin: true,
+  builtin: true, auditorCwd: 'report_dir',
   install: {
     kind: 'npm', package: '@openai/codex', minimumNode: 20,
     hint: 'npm install -g @openai/codex',
@@ -31,20 +45,11 @@ export const codex: Adapter = {
     if (result.code === 1 && /not logged in|not authenticated/i.test(result.stdout + result.stderr)) return 'required';
     return 'unknown';
   },
-  async listModels(role, env = process.env) {
+  modelCatalog,
+  async listModels(role, env = process.env, catalog) {
     const recommended = role === 'auditor'
       ? ['gpt-6.1-terra', 'gpt-6.1-sol'] : ['gpt-6.1-sol', 'gpt-6.1-terra'];
-    let discovered: string[] = [];
-    try {
-      const home = env.HOME || env.USERPROFILE || homedir();
-      const parsed = JSON.parse(readFileSync(path.join(home, '.codex', 'models_cache.json'), 'utf8'));
-      const items: unknown = Array.isArray(parsed) ? parsed : parsed.models;
-      if (Array.isArray(items)) {
-        discovered = items.map(item => item?.slug ?? item?.id)
-          .filter((value): value is string => typeof value === 'string' && Boolean(value));
-      }
-    } catch { /* Missing or malformed cache leaves the recommended models available. */ }
-    return modelOptions([...recommended, ...discovered], recommended.length);
+    return modelOptions(recommended, catalog ?? await modelCatalog(env));
   },
   build(req) {
     const argv = ['codex', '--no-daemon', '--no-alt-screen'];

@@ -408,7 +408,8 @@ function runInteractive(root: string, env: NodeJS.ProcessEnv): { events: Array<{
     "record({message,options:options.map(o=>o.value)});",
     "if (message === 'Interface') return 'plain';",
     "if (message === 'Choose setup mode') return 'custom';",
-    "if (options.some(o=>o.value==='fixture-plugin')) return 'fixture-plugin';",
+    "const adapter = process.env.FIXTURE_ADAPTER || 'fixture-plugin';",
+    "if (options.some(o=>o.value===adapter)) return adapter;",
     "return options[0].value; }",
     "export async function text() { return ''; }",
     "export async function confirm({message}) { record({message}); return false; }",
@@ -437,6 +438,35 @@ test('interactive setup selects interface first, includes user plugins and skips
     assert.equal(selections.filter(event => event.options!.includes('fixture-plugin')).length, 3);
     assert.equal(JSON.parse(readFileSync(path.join(configDir(env), 'config.json'), 'utf8')).roles.lead.cli, 'fixture-plugin');
     assert.equal(existsSync(path.join(root, '.workflow')), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('interactive setup uses one current catalog for three roles and final diagnostics', () => {
+  const { root, env } = fixture();
+  const bin = path.join(root, 'bin');
+  env.FIXTURE_ADAPTER = 'codex';
+  env.CODEX_HOME = path.join(root, 'profile');
+  env.CALLS = path.join(root, 'calls.log');
+  env.PATH = bin + path.delimiter + env.PATH;
+  try {
+    mkdirSync(env.CODEX_HOME);
+    const cache = path.join(env.CODEX_HOME, 'models_cache.json');
+    writeFileSync(cache, '[{"slug":"stale"}]');
+    executable(bin, 'hc', 'console.log("hc 99.0.0")');
+    executable(bin, 'codex', `
+      const action = process.argv.slice(2).join(' ');
+      require('node:fs').appendFileSync(process.env.CALLS, action + '\\n');
+      if (action === 'debug models') console.log('[{"slug":"hidden","visibility":"hide"},{"slug":"listed","visibility":"list"}]');
+      else if (action !== 'login status') process.exit(1);
+    `);
+    const { events } = runInteractive(root, env);
+    const picks = events.filter(e => e.message.endsWith(' model'));
+    assert.equal(picks.length, 3);
+    for (const pick of picks) assert.deepEqual(pick.options, [0, -1, -2]);
+    const saved: GlobalConfig = JSON.parse(readFileSync(path.join(configDir(env), 'config.json'), 'utf8'));
+    for (const role of Object.values(saved.roles)) assert.deepEqual(role, { cli: 'codex', model: 'listed' });
+    assert.equal(readFileSync(env.CALLS, 'utf8').split('\n').filter(line => line === 'debug models').length, 1);
+    assert.equal(readFileSync(cache, 'utf8'), '[{"slug":"stale"}]');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

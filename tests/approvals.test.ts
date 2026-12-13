@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { canonicalWorkspace, withStateLock } from '../src/config.js';
+import {
+  approvalStatus, approvedPlan, bindLightweight, confirmApproval, parsePlan, planTemplate, previewApproval, requestApproval,
+  type Context, type Delivery, type Gate, type Plan,
+} from '../src/control/approvals.js';
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-approval-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'state', 'demo');
+  mkdirSync(dir, { recursive: true });
+  const tree = (name: string) => {
+    const location = path.join(root, name);
+    mkdirSync(location);
+    return canonicalWorkspace(location);
+  };
+  const ctx: Context = { dir, workspace: tree('project'), sessionId: 'demo', roles: {
+    lead: { cli: 'tool', model: 'one' }, builder: { cli: 'tool', model: 'two' }, auditor: { cli: 'tool', model: 'three' },
+  } };
+  const write = (name: string, value: string | Buffer) => writeFileSync(path.join(dir, name), value);
+  const plan: Plan = { ...planTemplate(ctx), files: ['src/a.ts'], checks: [{ id: 'build', command: 'npm run build' }] };
+  write('01-requirements.md', 'Keep the result.\n');
+  write('02-design.md', 'Save atomically.\n');
+  write('plan.json', JSON.stringify(plan));
+  const approve = (gate: Gate, delivery?: Delivery) => {
+    const request = requestApproval(ctx, gate, delivery);
+    const preview = previewApproval(ctx, request.id, delivery);
+    assert.equal(preview.digest, request.digest);
+    return confirmApproval(ctx, request.id, delivery, preview.digest);
+  };
+  return { ctx, tree, write, plan, approve };
+}
+
+test('old evidence remains readable and cannot authorize a new dispatch', t => {
+  const { ctx, write, approve } = fixture(t);
+  const old = JSON.stringify({ gate1: 'approved', gate2: 'approved', evidence: 'legacy' });
+  write('approval.json', old);
+  assert.match(approvalStatus(ctx).reason!, /Legacy approval is unverified/i);
+  assert.equal(existsSync(path.join(ctx.dir, 'control')), false);
+  assert.throws(() => approvedPlan(ctx), /Gate 1/);
+  assert.throws(() => requestApproval(ctx, 2), /Gate 1/);
+  approve(1);
+  assert.throws(() => approvedPlan(ctx), /Gate 2/);
+  approve(2);
+  assert.equal(readFileSync(path.join(ctx.dir, 'approval.json'), 'utf8'), old);
+});
+
+test('preview displays the frozen decision, escaped control sequences and changed inputs', t => {
+  const { ctx, write, approve } = fixture(t);
+  write('01-requirements.md', 'hello\n\x1b[2Jyes\n');
+  const first = approve(1);
+  assert.match(first.summary, /SHA-256 [a-f0-9]{64}/);
+  assert.doesNotMatch(first.summary, /\x1b/);
+  assert.match(first.summary, /Session demo/);
+  write('01-requirements.md', 'hello\nnew requirement\n');
+  const next = requestApproval(ctx, 1);
+  assert.match(next.summary, /changed from .* at line 2/);
+  assert.match(next.summary, /new requirement/);
+  assert.notEqual(first.id, next.id);
+  assert.equal(approvalStatus(ctx).gate1, false);
+  assert.equal(approvalStatus(ctx).pending?.id, next.id);
+  write('01-requirements.md', 'late edit');
+  assert.throws(() => confirmApproval(ctx, next.id), /stale.*01-requirements/);
+  assert.throws(() => previewApproval(ctx, next.id), /stale/);
+  assert.deepEqual(confirmApproval(ctx, first.id), first);
+  assert.equal(approvalStatus(ctx).pending?.id, next.id);
+});
+
+test('replaced or modified requests fail closed and remain scoped to their session', t => {
+  const { ctx, write } = fixture(t);
+  const first = requestApproval(ctx, 1);
+  const next = requestApproval(ctx, 1);
+  assert.throws(() => confirmApproval(ctx, first.id), /superseded/);
+  assert.throws(() => confirmApproval({ ...ctx, sessionId: 'other' }, next.id), /mismatch/);
+  assert.throws(() => confirmApproval(ctx, next.id, undefined, first.digest), /changed after preview/);
+  write(`control/request-${next.id}.json`, '{}');
+  assert.throws(() => confirmApproval(ctx, next.id), /snapshot changed/);
+  assert.equal(approvalStatus(ctx).gate1, false);
+});
+
+test('each new Gate 1 supersedes its descendants, even for equal text, without reviving old decisions', t => {
+  const { ctx, approve } = fixture(t);
+  const first = approve(1), second = approve(2);
+  const ready = { ready: true, digest: 'candidate-A', summary: 'verified' };
+  approve(3, ready);
+  assert.equal(approvalStatus(ctx, ready).gate3, true);
+  const replacement = approve(1);
+  assert.notEqual(first.id, replacement.id);
+  assert.equal(approvalStatus(ctx, ready).gate2, false);
+  assert.equal(approvalStatus(ctx, ready).gate3, false);
+  assert.deepEqual(confirmApproval(ctx, second.id), second);
+  assert.throws(() => approvedPlan(ctx), /Gate 2/);
+  const newPlan = approve(2);
+  assert.match(newPlan.summary, new RegExp(replacement.id));
+  assert.equal(approvedPlan(ctx).id, newPlan.id);
+});
+
+test('Gate 2 binds exact plan bytes, roles, design and requirements', t => {
+  const { ctx, approve, write, plan } = fixture(t);
+  approve(1);
+  approve(2);
+  write('progress.md', 'update');
+  assert.equal(approvedPlan(ctx).requirements, 'Keep the result.\n');
+  assert.equal(approvedPlan(ctx).design, 'Save atomically.\n');
+  ctx.roles.builder.model = 'four';
+  assert.throws(() => approvedPlan(ctx), /Session role defaults/);
+  ctx.roles.builder.model = 'two';
+  write('plan.json', JSON.stringify(plan, null, 2));
+  assert.throws(() => approvedPlan(ctx), /plan.json/);
+  assert.equal(approvalStatus(ctx).gate1, true);
+  approve(2);
+  write('02-design.md', 'different');
+  assert.throws(() => approvedPlan(ctx), /02-design/);
+  const request = requestApproval(ctx, 2);
+  write('01-requirements.md', 'new');
+  assert.throws(() => confirmApproval(ctx, request.id), /Gate 1.*stale/);
+  assert.throws(() => requestApproval(ctx, 2), /Gate 1.*stale/);
+});
+
+test('Gate 3 requires fresh candidate evidence when requested, confirmed and subsequently inspected', t => {
+  const { ctx, approve } = fixture(t);
+  approve(1);
+  approve(2);
+  const view = { ready: true, digest: 'current version', summary: 'check and auditor references' };
+  const bad = { ...view, ready: false, summary: 'Missing original report' };
+  assert.throws(() => requestApproval(ctx, 3, bad), /Missing original report/);
+  const pending = requestApproval(ctx, 3, view);
+  assert.match(pending.summary, /check and auditor references/);
+  const modified = { ...view, digest: 'new version' };
+  assert.throws(() => confirmApproval(ctx, pending.id, modified), /stale/);
+  assert.throws(() => confirmApproval(ctx, pending.id, bad), /Missing original report/);
+  confirmApproval(ctx, pending.id, view);
+  assert.equal(approvalStatus(ctx, view).gate3, true);
+  for (const evidence of [modified, bad, undefined]) assert.equal(approvalStatus(ctx, evidence).gate3, false);
+  approve(2);
+  assert.equal(approvalStatus(ctx, view).gate3, false);
+});
+
+test('lightweight access binds one Builder, permits audit, and cannot replace a missing standard prerequisite', async t => {
+  const { ctx, approve, write } = fixture(t);
+  const light = approve('lightweight');
+  const assignments = [randomUUID(), randomUUID()];
+  const results = await Promise.allSettled(assignments.map(id => withStateLock(path.join(ctx.dir, '.state.lock'),
+    async () => bindLightweight(ctx, light.id, id))));
+  assert.equal(results.filter(row => row.status === 'fulfilled').length, 1);
+  const winner = assignments[results.findIndex(row => row.status === 'fulfilled')];
+  bindLightweight(ctx, light.id, winner);
+  assert.equal(approvedPlan(ctx).assignmentId, winner);
+  assert.equal(approvedPlan(ctx, winner).lightweight, true);
+  assert.throws(() => approvedPlan(ctx, randomUUID()), /already used/);
+  assert.throws(() => requestApproval(ctx, 2), /Gate 1/);
+  write('02-design.md', 'edited');
+  assert.throws(() => approvedPlan(ctx), /stale/);
+  approve(1);
+  approve(2);
+  assert.equal(approvedPlan(ctx, randomUUID()).assignmentId, undefined);
+  assert.throws(() => bindLightweight(ctx, light.id, winner), /Invalid lightweight/);
+});
+
+test('plan supports another canonical tree with shared CLI and distinct declared model providers', t => {
+  const { ctx, tree, write, plan, approve } = fixture(t);
+  plan.workspace = tree('目标 workspace');
+  plan.files = ['src/空间 文件.ts', 'docs/new.md'];
+  plan.review.differentProvider = true;
+  plan.roles.builder.provider = 'a';
+  plan.roles.auditor.provider = 'b';
+  write('plan.json', JSON.stringify(plan));
+  approve(1);
+  approve(2);
+  assert.deepEqual(approvedPlan(ctx).plan, plan);
+  for (const provider of ['a', ' A ', 'unknown', undefined]) {
+    plan.roles.auditor.provider = provider;
+    assert.throws(() => parsePlan(JSON.stringify(plan)), /distinct declared/);
+  }
+});
+
+test('plans reject ambiguous or incomplete file scopes, check definitions, role and review rules', t => {
+  const { plan } = fixture(t);
+  const parse = (overrides: Record<string, unknown>) => parsePlan(JSON.stringify({ ...plan, ...overrides }));
+  for (const files of [[], ['../escape'], ['src/a.ts', 'src/a.ts'], ['path', 'path/file'], ['src/*.ts'], ['.git/config']]) {
+    assert.throws(() => parse({ files }), /file|scope/i);
+  }
+  assert.throws(() => parse({ workspace: '.' }), /canonical/);
+  assert.throws(() => parse({ rules: {} }), /plan.json root/);
+  assert.throws(() => parse({ roles: { auditor: plan.roles.auditor } }), /builder/);
+  assert.throws(() => parse({ review: { required: 'yes' } }), /review/);
+  assert.throws(() => parse({ checks: [] }), /mandatory/);
+  assert.throws(() => parse({ checks: [{ ...plan.checks[0], optional: true }] }), /mandatory/);
+  assert.throws(() => parse({ checks: [...plan.checks, ...plan.checks] }), /unique/);
+  assert.throws(() => parse({ checks: [{ id: 'x', command: 'do\nthis' }] }), /check/);
+});
+
+test('lightweight requests never bypass mandatory review, and a standard exception is visible', t => {
+  const { ctx, write, plan, approve } = fixture(t);
+  plan.review.required = false;
+  write('plan.json', JSON.stringify(plan));
+  assert.throws(() => requestApproval(ctx, 'lightweight'), /requires independent review/);
+  approve(1);
+  assert.match(approve(2).summary, /Independent review: NOT required/);
+});
+
+test('approval snapshots reject invalid UTF-8 and never follow redirected state directories', t => {
+  const { ctx, write, tree } = fixture(t);
+  write('01-requirements.md', Buffer.from([0xff, 0xfe]));
+  assert.throws(() => requestApproval(ctx, 1), /UTF-8/);
+  const target = tree('elsewhere');
+  symlinkSync(target, path.join(ctx.dir, 'control'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => requestApproval(ctx, 1), /Invalid approval directory/);
+  assert.equal(existsSync(path.join(target, 'approvals.json')), false);
+});
+
+test('Git plans cover the whole working tree and reject nested checkout aliases', t => {
+  const { plan } = fixture(t);
+  const sub = path.join(plan.workspace, 'src');
+  mkdirSync(sub);
+  mkdirSync(path.join(plan.workspace, '.git'));
+  assert.throws(() => parsePlan(JSON.stringify({ ...plan, workspace: sub, files: ['a.ts'] })), /worktree root/);
+  assert.deepEqual(parsePlan(JSON.stringify(plan)), plan);
+  writeFileSync(path.join(sub, '.git'), 'gitdir: ../other-checkout');
+  assert.throws(() => parsePlan(JSON.stringify(plan)), /nested worktree/);
+  const linked = { ...plan, workspace: sub, files: ['a.ts'] };
+  assert.deepEqual(parsePlan(JSON.stringify(linked)), linked);
+});
