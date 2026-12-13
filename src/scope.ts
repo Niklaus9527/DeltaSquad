@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { Assignment, Runtime, Session } from './session/types.js';
-import { atomicWriteJson, canonicalWorkspace, withStateLock, ws6 } from './config.js';
+import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, isWorkerRole, withStateLock, ws6 } from './config.js';
 import { isWorkspaceHash } from './shared/validation.js';
 
 // Validate even uncreated files. Never resolve a symlink before checking its component.
@@ -96,7 +96,10 @@ function liveClaims(root: string, previous: Claim[], targetBucket: string, confl
       const workspaces = new Set<string>();
       for (const task of tasks ?? []) {
         if (!task) { damaged = true; continue; }
-        if (task.role !== 'builder' && task.role !== 'auditor') damaged = true;
+        // Read old reservations without treating past reviews as writers or dropping active Builders.
+        const role: unknown = task.role;
+        if (role === 'auditor' && hasPreviousRoles(session?.roles)) continue;
+        if (!isWorkerRole(role)) damaged = true;
         else if (!holdsWorkspace(task)) continue;
         const target = task.workspace ?? session?.workspace;
         if (absolute(target)) workspaces.add(target);

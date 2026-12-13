@@ -11,7 +11,7 @@ const env = { ...process.env, HOME: root, USERPROFILE: root,
   APPDATA: path.join(root, 'roaming'), LOCALAPPDATA: path.join(root, 'local'),
 };
 const command = { cli: 'custom', model: JSON.stringify(process.execPath) };
-const plan = await dependencyPlan({ version: 1, roles: { lead: command, builder: command, auditor: command } }, 'tui', env);
+const plan = await dependencyPlan({ version: 1, roles: { advisor: command, builder: command, reviewer: command } }, 'tui', env);
 await installDependencies(plan, true, env);
 assert.ok(process.env.GITHUB_PATH, 'Runner PATH file is required');
 for (const item of plan.filter(item => item.installKind === 'core')) {

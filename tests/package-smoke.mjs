@@ -124,7 +124,7 @@ export function smokeCandidate(input) {
       command = resolveEntry(entry, cli);
       assert.equal(execute(command.binary, [...command.args, '--version'], { cwd: work, env }).trim(), metadata.version);
     }
-    for (const role of ['lead', 'builder', 'auditor']) assert.ok(readFileSync(path.join(packageDir, 'assets/roles', `${role}.md`), 'utf8').length > 0);
+    for (const role of ['advisor', 'builder', 'reviewer']) assert.ok(readFileSync(path.join(packageDir, 'assets/roles', `${role}.md`), 'utf8').length > 0);
     const preset = readdirSync(path.join(packageDir, 'assets/presets')).find(name => name.endsWith('.json'));
     assert.ok(preset, 'Installed presets are missing');
     const name = JSON.parse(readFileSync(path.join(packageDir, 'assets/presets', preset), 'utf8')).name;

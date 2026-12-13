@@ -1,0 +1,13 @@
+import type { WorkerRole } from '../config.js';
+import { isSlotNumber } from './validation.js';
+
+// Keep dispatch references portable. Convert to a native path only at the filesystem boundary.
+export function handoffPath(role: WorkerRole, slot: number): string {
+  if (!isSlotNumber(slot)) throw new Error('Worker slot must be 1–99');
+  return `handoffs/${role === 'builder' ? 'b' : 'r'}${slot}.md`;
+}
+
+export function isReviewReport(report: unknown, round: number | undefined, slot: number): report is string {
+  return round !== undefined && Number.isSafeInteger(round) && round > 0 && isSlotNumber(slot)
+    && report === `reports/round-${round}-r${slot}.md`;
+}

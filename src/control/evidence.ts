@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
+import { isReviewReport } from '../shared/assignment-paths.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
 import type { Context, Delivery, Plan } from './approvals.js';
@@ -36,7 +37,7 @@ interface Check {
   output: string;
   reason?: string;
 }
-interface AuditTask {
+interface ReviewTask {
   id: string;
   slot: number;
   report: string;
@@ -237,24 +238,24 @@ export function recordChecks(ctx: Context, approval: Approval, input: unknown) {
   return results;
 }
 
-function parseFindings(task: AuditTask, report: string): Finding[] | undefined {
+function parseFindings(task: ReviewTask, report: string): Finding[] | undefined {
   const records = report.split(/\r?\n/).filter(line => line.startsWith('DSQ_REVIEW '));
   if (!records.length) {
     // Retain older prose reports, but never convert a UUID mention to a passing review.
-    if (!report.split(/[^a-zA-Z0-9_-]+/).includes(task.id)) throw new Error('Missing Auditor assignment identity');
+    if (!report.split(/[^a-zA-Z0-9_-]+/).includes(task.id)) throw new Error('Missing Reviewer assignment identity');
     return;
   }
   if (records.length !== 1) throw new Error('Expected one DSQ_REVIEW record');
   const result = JSON.parse(records[0].slice('DSQ_REVIEW '.length));
   if (result?.assignment_id !== task.id || result.candidateId !== task.candidateId || result.slot !== task.slot ||
     result.round !== task.round || result.lens !== task.lens || !Array.isArray(result.findings)) {
-    throw new Error('Auditor report identity, candidate or findings mismatch');
+    throw new Error('Reviewer report identity, candidate or findings mismatch');
   }
   const seen = new Set<string>();
   return result.findings.map((item: Finding) => {
     if (!text(item?.id) || seen.has(item.id) || !text(item.category) || !text(item.summary)
       || !['Blocker', 'Major', 'Minor'].includes(item.severity) || !['open', 'resolved', 'recurred'].includes(item.status)) {
-      throw new Error('Invalid or duplicate Auditor finding');
+      throw new Error('Invalid or duplicate Reviewer finding');
     }
     seen.add(item.id);
     const { id, category, severity, status, summary } = item;
@@ -284,10 +285,10 @@ function stillCurrent(state: Ledger, candidate: Candidate): boolean {
   catch { return false; } // Preserve the receipt and findings, never assume a missing worktree is current.
 }
 
-export function sealReport(ctx: Context, task: AuditTask): void {
+export function sealReport(ctx: Context, task: ReviewTask): void {
   const state = ledger(ctx);
   const candidate = state.candidates.find(row => row.id === task.candidateId && row.approvalId === task.approvalId);
-  if (!candidate || task.report !== `reports/r${task.round}-a${task.slot}.md`) throw new Error('Invalid review candidate or report path');
+  if (!candidate || !isReviewReport(task.report, task.round, task.slot)) throw new Error('Invalid review candidate or report path');
   if (state.reports.some(row => row.assignmentId === task.id)) return;
   const body = readText(localPath(ctx.dir, task.report));
   const findings = parseFindings(task, body);
@@ -317,7 +318,7 @@ function checkResults(ctx: Context, state: Ledger, plan: Plan, candidateId?: str
 
 function providerConflict(plan: Plan, tasks: Assignment[]): boolean {
   if (!plan.review.differentProvider) return false;
-  const provider = plan.roles.auditor.provider?.trim().toLowerCase();
+  const provider = plan.roles.reviewer.provider?.trim().toLowerCase();
   if (!provider || provider === 'unknown') return true;
   return tasks.some(task => {
     if (task.role !== 'builder' || task.workspace !== plan.workspace || !task.approvalId) return false;
@@ -385,7 +386,7 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
     issues.push('Current independent review required');
   }
   if (rules.unresolved.length) issues.push(`Unresolved Blocker/Major: ${rules.unresolved.map(item => item.id).join(', ')}`);
-  if (rules.unclassified.length) issues.push(`Auditor recurrence classification required: ${rules.unclassified.join(', ')}`);
+  if (rules.unclassified.length) issues.push(`Reviewer recurrence classification required: ${rules.unclassified.join(', ')}`);
   const details = {
     workspace: plan.workspace, approvalId: approval.id, candidateId: candidate?.id, baselineAt: current?.baselineAt,
     generation: candidate?.generation, coverageHistory: current?.coverageHistory, uncovered: current?.uncovered ?? [],

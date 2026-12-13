@@ -53,7 +53,7 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
     }
     assert.match(optionSection(help.stdout, '-s'), /\bworkspace-write\b/);
     assert.match(optionSection(help.stdout, '-a'), /\bon-request\b/);
-    const built = getAdapter('codex').build({ role: 'auditor', mode: 'worker', writeScope: 'report_dir', model: '', prompt: 'Report only.',
+    const built = getAdapter('codex').build({ role: 'reviewer', mode: 'worker', writeScope: 'report_dir', model: '', prompt: 'Report only.',
       cwd: workspace, workspaceDir: workspace, sessionId: 'sandbox', sessionDir: root, reportDir: report, contractPath: '', dsqCommand: 'dsq' });
     assert.equal(built.cwd, report); assert.ok(built.argv.includes('workspace-write'));
     const argv = built.argv.slice(1);
@@ -65,7 +65,7 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
     const standalone = declaresOption(sandboxHelp.stdout, '--permission-profile')
       ? ['sandbox', '--permission-profile', ':workspace', '-C', built.cwd]
       : ['sandbox'];
-    // Keep every production Auditor flag intact, before the standalone subcommand.
+    // Keep every production Reviewer flag intact, before the standalone subcommand.
     // Preserve inherited temp writable roots; the target workspace is outside them.
     const inside = join(report, 'allowed.txt'), outside = join(workspace, 'denied.txt'), source = join(workspace, 'source.txt');
     writeFileSync(source, 'workspace input');
@@ -84,7 +84,7 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
       && /the following required arguments were not provided:[\s\S]*--permission-profile <NAME>/.test(requirement.stderr + requirement.stdout);
     const reason = `${version.stdout.trim()}: production-flag probe observed workspaceRead=true, workspaceWrite=false (EPERM), reportWrite=false (EPERM). Standalone help declares --permission-profile; standalone -C without it exits 2 with a required-argument error. Report-write behavior remains unverified offline.`;
     if (result.code === 1 && knownStandaloneLimitation(evidence, requiresProfile, strict, version.stdout)) { t.skip(reason); return; }
-    assert.fail(`production Auditor sandbox probe failed${strict ? ' (DELTASQUAD_REQUIRE_REAL_CODEX_SANDBOX=1)' : ''}\nversion: ${version.stdout.trim()}\nstandalone requires --permission-profile: ${requiresProfile}\nargv: ${JSON.stringify(argv)}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+    assert.fail(`production Reviewer sandbox probe failed${strict ? ' (DELTASQUAD_REQUIRE_REAL_CODEX_SANDBOX=1)' : ''}\nversion: ${version.stdout.trim()}\nstandalone requires --permission-profile: ${requiresProfile}\nargv: ${JSON.stringify(argv)}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

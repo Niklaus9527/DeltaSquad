@@ -120,14 +120,14 @@ export function localStatus(session: Session) {
     catch (error) { staleRequest = String(error); }
   }
   const active = assignments.find(pending);
-  const next = active ? 'Lead: collect ' + active.id + ' using dispatch --status'
-    : staleRequest ? 'Lead: replace the stale request. ' + staleRequest
+  const next = active ? 'Advisor: collect ' + active.id + ' using dispatch --status'
+    : staleRequest ? 'Advisor: replace the stale request. ' + staleRequest
     : approvals.pending ? 'Human: inspect request ' + approvals.pending.id + ' for ' + approvals.pending.gate
-    : !approvals.gate2 ? 'Lead: request Gate ' + (approvals.gate1 ? '2' : '1')
+    : !approvals.gate2 ? 'Advisor: request Gate ' + (approvals.gate1 ? '2' : '1')
     : problem ? 'Inspect verification failure: ' + problem
     : approvals.gate3 ? 'Accepted. Git and release actions require separate permission.'
-    : details?.ready ? 'Lead: request Gate 3'
-    : 'Lead: ' + (details?.issues[0] || 'inspect evidence');
+    : details?.ready ? 'Advisor: request Gate 3'
+    : 'Advisor: ' + (details?.issues[0] || 'inspect evidence');
   // Custom model strings may be literal command lines. Show only their fingerprint.
   function selection(role: {cli: string; model: string; provider?: string}) {
     return { cli: role.cli, modelFingerprint: modelFingerprint(role.model), provider: role.provider ?? 'unknown',
@@ -137,7 +137,7 @@ export function localStatus(session: Session) {
     [key, { ...selection(value), isolation: value.isolation }]));
   const approved = plan && { workspace: plan.workspace, files: plan.files, review: plan.review,
     checks: plan.checks.map(({ id, optional }) => ({ id, optional: !!optional })),
-    roles: { builder: selection(plan.roles.builder), auditor: selection(plan.roles.auditor) } };
+    roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
   return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments, delivery: details ?? null, problem, next };
 }
 
@@ -151,7 +151,7 @@ export function renderStatus(value: ReturnType<typeof localStatus>, detailed = f
   if (!detailed) {
     const passed = delivery?.checks.filter(check => check.status === 'passed').length;
     const skipped = delivery?.checks.filter(check => check.status === 'skipped').length;
-    const next = value.staleRequest && !assignments.some(pending) ? 'Lead: replace the stale request.' : value.next;
+    const next = value.staleRequest && !assignments.some(pending) ? 'Advisor: replace the stale request.' : value.next;
     const warning = delivery?.blocked || value.problem || a.reason;
     return clean([...header,
       assignments.length && `Assignments: ${assignments.length} total · ${assignments.filter(pending).length} pending`,

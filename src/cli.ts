@@ -2,13 +2,13 @@ import { Command } from 'commander';
 import * as p from '@clack/prompts';
 import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { roleIds, withStateLock, type RoleConfig, type RoleId } from './config.js';
+import { isWorkerRole, roleIds, squadRoles, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
 import { HcClient, runViewer, type Frontend, type ViewerTarget } from './hc.js';
 import {
   resolveRole, initSession, loadSession, loadExistingSession, listStoredSessions,
   type RoleOverrides, type Session,
   reconcileRole, dispatchAssignment, recoverAssignment, listSessions, attachSession, listRuntime, matchesProvider, readViewerTarget, stopManagedRoles,
-  roleDisplayLabel, verifiedLeadAddress,
+  roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
@@ -18,10 +18,11 @@ import { update } from './update.js';
 import { doctor, modelWarnings, roleModelWarning } from './doctor.js';
 
 type Options = Record<string, string | boolean | undefined>;
+type WorkerCommandOptions = Options & { role?: WorkerRole };
 const program = new Command()
   .name('dsq')
-  .description('α Lead · β Builder · γ Auditor → Δ DeltaSquad')
-  .version('0.5.0');
+  .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.`)
+  .version('0.6.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
@@ -54,7 +55,7 @@ async function attachment(sessionDir: string, id: string, observe: boolean, run:
 async function plainAttachment(session: Session, takeover = false): Promise<number> {
   const lease = await claimSessionWriter(session, hc, undefined, takeover);
   try {
-    const address = await verifiedLeadAddress(session, hc);
+    const address = await verifiedAdvisorAddress(session, hc);
     return await attachment(session.dir, lease.id, lease.observe, signal => hc.attach(address, lease.observe, signal));
   } finally {
     await releaseViewerTarget(session.dir, lease.id);
@@ -67,12 +68,12 @@ async function viewAttachment(sessionDir: string, id: string, target: ViewerTarg
     await releaseViewerTarget(sessionDir, id);
   }
 }
-async function attachLead(session: Session, address: string | undefined, write = false): Promise<void> {
+async function attachAdvisor(session: Session, address: string | undefined, write = false): Promise<void> {
   const attached = await attachSession(session, { dsqCommand: invocation(), viewerArgv, env: process.env, write }, hc);
   if (attached?.target) {
     process.exitCode = await viewAttachment(session.dir, attached.target.marker!.replace(/^dsq-/, ''), attached.target, attached.frontend);
   } else if (!attached) {
-    if (!address) throw new Error('No live Lead to attach');
+    if (!address) throw new Error('No live Advisor to attach');
     process.exitCode = await plainAttachment(session, write);
   }
 }
@@ -89,9 +90,12 @@ async function warnWorkerModel(role: RoleId, selected: RoleConfig): Promise<void
 }
 function existing(dir: string, id?: string): Session {
   if (id) return loadSession(dir, id);
-  const latest = listStoredSessions(dir, process.env, { strict: true })[0];
+  const latest = listStoredSessions(dir, process.env, { strict: 'latest' })[0];
   if (!latest) throw new Error('No session for this workspace; run dsq start');
   return latest;
+}
+function sessionTools(session: Session): string {
+  return roleIds.map(role => session.roles[role].cli).join('/');
 }
 async function pickSession(dir: string, promptMessage: string, preferLive = false): Promise<string | undefined> {
   const sessions = await listSessions(dir, process.env, hc);
@@ -105,7 +109,7 @@ async function pickSession(dir: string, promptMessage: string, preferLive = fals
     options: sessions.map(session => ({
       value: session.sessionId,
       label: `${session.sessionId} (${session.live ? `live: ${session.liveRoles.join(', ')}` : 'stopped'})`,
-      hint: `${session.updatedAt} · ${session.roles.lead.cli}/${session.roles.builder.cli}/${session.roles.auditor.cli}`,
+      hint: `${session.updatedAt} · ${sessionTools(session)}`,
     })),
   });
   if (p.isCancel(selected)) {
@@ -115,12 +119,12 @@ async function pickSession(dir: string, promptMessage: string, preferLive = fals
   return selected;
 }
 function confirmLegacyStopped(session: Session, options: Options): void {
-  if (!existsSync(path.join(session.dir, 'runtime.json')) && !options.confirmLegacyLeadStopped) {
-    throw new Error('Confirm the old foreground Lead has exited with --confirm-legacy-lead-stopped');
+  if (!existsSync(path.join(session.dir, 'runtime.json')) && !options.confirmLegacyAdvisorStopped) {
+    throw new Error('Confirm the old foreground Advisor has exited with --confirm-legacy-advisor-stopped');
   }
 }
-function workerRole(value: unknown): RoleId {
-  if (value !== 'builder' && value !== 'auditor') throw new Error('Worker role must be builder or auditor');
+function workerRole(value: unknown): WorkerRole {
+  if (!isWorkerRole(value)) throw new Error('Worker role must be builder or reviewer');
   return value;
 }
 function slotNumber(value: unknown): number {
@@ -128,14 +132,16 @@ function slotNumber(value: unknown): number {
   if (!isSlotNumber(slot)) throw new Error('Slot/count must be an integer from 1 to 99');
   return slot;
 }
-function prelaunch(value: unknown): [RoleId, number][] {
+function prelaunch(value: unknown): [WorkerRole, number][] {
   if (value === undefined) return [];
   const seen = new Set<string>();
   return String(value).split(',').map(item => {
-    const match = /^(builder|auditor)=(.*)$/.exec(item);
-    if (!match || !isSlotText(match[2]) || seen.has(match[1])) throw new Error('--with requires unique builder=N,auditor=N entries (1–99)');
-    seen.add(match[1]);
-    return [workerRole(match[1]), Number(match[2])];
+    const [role, count, extra] = item.split('=');
+    if (!isWorkerRole(role) || !isSlotText(count) || extra !== undefined || seen.has(role)) {
+      throw new Error('--with requires unique builder=N,reviewer=N entries (1–99)');
+    }
+    seen.add(role);
+    return [role, Number(count)];
   });
 }
 program.command('setup')
@@ -151,23 +157,23 @@ program.command('update')
   .option('--check', 'Only compare the installed and latest stable versions')
   .action(options => update(program.version()!, options));
 
-async function launchSession(session: Session, workers: [RoleId, number][] = []): Promise<void> {
+async function launchSession(session: Session, workers: [WorkerRole, number][] = []): Promise<void> {
   await warnSessionModels(session);
   const dsqCommand = invocation();
-  const lead = await reconcileRole(session, 'lead', 1, { dsqCommand }, hc);
+  const advisor = await reconcileRole(session, 'advisor', 1, { dsqCommand }, hc);
   for (const [role, count] of workers) {
     for (let slot = 1; slot <= count; slot++) await reconcileRole(session, role, slot, { dsqCommand }, hc);
   }
   console.log(`Session: ${session.sessionId}\nSession dir: ${session.dir}`);
-  await attachLead(session, lead.address);
+  await attachAdvisor(session, advisor.address);
 }
 
 const start = program.command('start [session]')
-  .description('Create or resume a task and launch Lead')
+  .description('Create or resume a task and launch Advisor')
   .option('--dir <path>')
   .option('--last', 'Resume the latest session')
-  .option('--confirm-legacy-lead-stopped', 'Confirm the old foreground Lead has exited')
-  .option('--with <roles>', 'Pre-launch worker slots');
+  .option('--confirm-legacy-advisor-stopped', 'Confirm the old foreground Advisor has exited')
+  .option('--with <roles>', 'Pre-launch workers, e.g. builder=1,reviewer=1');
 for (const role of roleIds) start.option(`--${role}-cli <id>`).option(`--${role}-model <model>`);
 start.action(async (id: string | undefined, options: Options) => {
   if (id && options.last) throw new Error('Choose a session name or --last');
@@ -196,14 +202,13 @@ program.command('sessions')
     else if (!items.length) console.log(`No sessions found${options.all ? '' : ` for ${dir}`}; run dsq start`);
     else for (const session of items) {
       const status = session.live ? `live (${session.liveRoles.join(', ')})` : 'stopped';
-      const roles = `${session.roles.lead.cli}/${session.roles.builder.cli}/${session.roles.auditor.cli}`;
-      console.log(`${session.sessionId} · ${status} · ${session.updatedAt} · ${roles}${options.all ? ` · ${session.workspace}` : ''}`);
+      console.log(`${session.sessionId} · ${status} · ${session.updatedAt} · ${sessionTools(session)}${options.all ? ` · ${session.workspace}` : ''}`);
     }
   });
 program.command('resume [session]')
-  .description('Resume a session and attach its managed Lead')
+  .description('Resume a session and attach its managed Advisor')
   .option('--dir <path>')
-  .option('--confirm-legacy-lead-stopped', 'Confirm the old foreground Lead has exited')
+  .option('--confirm-legacy-advisor-stopped', 'Confirm the old foreground Advisor has exited')
   .action(async (id: string | undefined, options: Options) => {
     const dir = workspace(options);
     const selected = id ?? await pickSession(dir, 'Select session to resume');
@@ -214,7 +219,7 @@ program.command('resume [session]')
 program.command('attach [session]')
   .description('Attach existing roles to this terminal or Herdr workspace')
   .option('--dir <path>')
-  .option('--write', 'Explicitly transfer the Lead input to this view')
+  .option('--write', 'Explicitly transfer the Advisor input to this view')
   .action(async (id: string | undefined, options: Options) => {
     const dir = workspace(options);
     let selected = id;
@@ -229,13 +234,13 @@ program.command('attach [session]')
     const session = existing(dir, selected);
     const runtime = await listRuntime(session, hc);
     if (!runtime) throw new Error('Use start to explicitly restore this legacy session');
-    await attachLead(session, runtime.providers['lead/1']?.address, Boolean(options.write));
+    await attachAdvisor(session, runtime.providers['advisor/1']?.address, Boolean(options.write));
   });
 registerControl(program, invocation());
 program.command('dispatch')
   .description('Dispatch the assignment in the selected slot handoff')
   .requiredOption('--session <name>')
-  .option('--role <role>')
+  .option('--role <role>', 'Worker to dispatch (builder or reviewer)', workerRole)
   .option('--slot <number>')
   .option('--dir <path>')
   .option('--cwd <path>')
@@ -244,12 +249,13 @@ program.command('dispatch')
   .option('--timeout <seconds>')
   .option('--no-wait', 'Send without waiting for completion')
   .option('--status <uuid>', 'Recover an existing assignment result')
-  .action(async (options: Options) => {
+  .action(async (options: WorkerCommandOptions) => {
     const session = existing(workspace(options), String(options.session));
     if (options.status !== undefined) {
       console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc), null, 2));
       return;
     }
+    if (!options.role) throw new Error('Dispatch requires --role builder or --role reviewer');
     let timeoutMs: number | undefined;
     if (options.timeout !== undefined) {
       const seconds = Number(options.timeout);
@@ -258,7 +264,7 @@ program.command('dispatch')
       }
       timeoutMs = seconds * 1000;
     }
-    const assignment = await dispatchAssignment(session, workerRole(options.role), slotNumber(options.slot), {
+    const assignment = await dispatchAssignment(session, options.role, slotNumber(options.slot), {
       dsqCommand: invocation(), viewerArgv, cwd: options.cwd as string | undefined,
       cli: options.cli as string | undefined, model: options.model as string | undefined,
       timeoutMs, noWait: options.wait === false, preflight: warnWorkerModel,
@@ -278,20 +284,20 @@ program.command('_view-env', { hidden: true })
 program.command('worker <action>')
   .description('Start, stop or list task workers')
   .option('--session <name>')
-  .option('--role <role>')
+  .option('--role <role>', 'Worker role (builder or reviewer)', workerRole)
   .option('--slot <number>')
   .option('--cwd <path>')
   .option('--cli <id>')
   .option('--model <model>')
   .option('--dir <path>')
-  .action(async (action: string, options: Options) => {
+  .action(async (action: string, options: WorkerCommandOptions) => {
     if (!['start', 'stop', 'list'].includes(action)) throw new Error('Worker action must be start, stop or list');
     const session = existing(workspace(options), options.session as string | undefined);
     const filters: Record<string, string> = { ds_ws: session.ws6, ds_session: session.sessionId };
-    if (options.role !== undefined) filters.ds_role = workerRole(options.role);
+    if (options.role !== undefined) filters.ds_role = options.role;
     if (options.slot !== undefined) filters.ds_slot = String(slotNumber(options.slot));
     if (action === 'start') {
-      const role = workerRole(options.role || 'builder');
+      const role = options.role ?? 'builder';
       const slot = slotNumber(options.slot);
       if (!existsSync(path.join(session.dir, 'runtime.json'))) throw new Error('Restore the legacy session with start before managing workers');
       const override = { cli: options.cli as string | undefined, model: options.model as string | undefined };
@@ -302,13 +308,13 @@ program.command('worker <action>')
       console.log(`${role}/${slot}: ${terminal.address}`);
     } else {
       const runtime = await listRuntime(session, hc);
-      const owned = runtime && new Set(Object.entries(runtime.providers).filter(([key]) => !key.startsWith('lead/')).map(([, provider]) => provider.address));
+      const owned = runtime && new Set(Object.entries(runtime.providers).filter(([key]) => !key.startsWith('advisor/')).map(([, provider]) => provider.address));
       const terminals = (await hc.listTerminals(filters, action === 'stop')).filter(terminal =>
-        ['builder', 'auditor'].includes(terminal.labels.ds_role) && (!owned || owned.has(terminal.address)));
+        isWorkerRole(terminal.labels.ds_role) && (!owned || owned.has(terminal.address)));
       if (action === 'stop') {
         if (!runtime) throw new Error('Legacy workers require verified ownership; restore the session before stopping');
         await stopManagedRoles(session, hc, false, {
-          role: options.role === undefined ? undefined : workerRole(options.role),
+          role: options.role,
           slot: options.slot === undefined ? undefined : slotNumber(options.slot),
         });
       }
@@ -363,18 +369,18 @@ program.command('status [session]')
 program.command('stop [session]')
   .description('Stop workers scoped to this workspace and session')
   .option('--all')
-  .option('--include-lead', 'Stop the Lead in an explicitly named session')
+  .option('--include-advisor', 'Stop the Advisor in an explicitly named session')
   .option('--dir <path>')
   .action(async (id: string | undefined, options: Options) => {
     if (id && options.all) throw new Error('Choose a session name or --all');
-    if (options.includeLead && (!id || options.all)) throw new Error('--include-lead requires one explicit session');
+    if (options.includeAdvisor && (!id || options.all)) throw new Error('--include-advisor requires one explicit session');
     const dir = workspace(options);
-    const sessions = options.all ? listStoredSessions(dir, process.env, { strict: true }) : [existing(dir, id)];
+    const sessions = options.all ? listStoredSessions(dir, process.env, { strict: 'batch' }) : [existing(dir, id)];
     let stopped = 0;
     for (const row of sessions) {
       const session = options.all ? loadSession(dir, row.sessionId) : row;
       if (!existsSync(path.join(session.dir, 'runtime.json'))) throw new Error(`Legacy session ${session.sessionId} requires verified restoration before stopping`);
-      stopped += await stopManagedRoles(session, hc, Boolean(options.includeLead));
+      stopped += await stopManagedRoles(session, hc, Boolean(options.includeAdvisor));
     }
     console.log(`Stopped: ${stopped}`);
   });

@@ -1,11 +1,11 @@
 {
   "name": "agy-codex",
-  "title": "Recommended quick start",
-  "description": "Gemini Lead with specialist implementation and audit",
+  "title": "Antigravity + Codex CLI (default)",
+  "description": "Gemini Advisor · GPT Builder · GPT Reviewer",
   "default": true,
   "order": 1,
   "roles": {
-    "lead": {
+    "advisor": {
       "cli": "agy",
       "model": "Gemini 4 Neon (High)"
     },
@@ -13,7 +13,7 @@
       "cli": "codex",
       "model": "gpt-6.1-sol"
     },
-    "auditor": {
+    "reviewer": {
       "cli": "codex",
       "model": "gpt-6.1-terra"
     }

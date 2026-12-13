@@ -5,7 +5,7 @@ import { canonicalWorkspace, configDir, resolveAssetsDir, ROLE_DEFS, withStateLo
 import { getAdapter, buildAdapterCommand, launchDirectory, type BuiltCommand } from '../adapters/index.js';
 import { HcClient, modelFingerprint, workerName, isTerminalNotFound, type Terminal, closeView } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
-import { isSlotNumber } from '../shared/validation.js';
+import { handoffPath } from '../shared/assignment-paths.js';
 import { appendEvent, effectiveRoles, isLive } from './store.js';
 import { listRuntime, providerKey, terminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider } from './runtime.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
@@ -39,11 +39,10 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
   if (!dsqCommand.trim()) throw new Error('A runnable command entrypoint is required');
   const contract = roleContract(role, env);
   const reportDir = path.join(session.dir, 'reports');
-  const handoff = role === 'lead' ? undefined : path.join(session.dir, 'handoffs', `${role === 'builder' ? 'b' : 'a'}${slot}.md`);
-  if (handoff && !isSlotNumber(slot)) throw new Error('Worker slot must be 1–99');
-  const startup = role === 'lead'
-    ? `Begin Stage 0 immediately: establish task scope and human-gate state. Read the session's requirements and design.\nPrepare an exact-slot handoff with assignment_id UUID, role, slot and concrete files (or review round/lens/report), and a plan.json. Use ${dsqCommand} request-approval and ask the user to approve the request in an independent terminal. Never approve your own request. Dispatch with ${dsqCommand} dispatch --session ${session.sessionId} --role <builder|auditor> --slot <n>. This command initializes the role and wraps hc send --wait <worker> with durable intent, identity and UI reconciliation. Optional ${dsqCommand} worker start only prewarms a waiting process. Auditor assignments require round, slot, review lens, and exact report path.`
-    : `Worker startup only: load the role contract and await Lead dispatch via hc send --wait.\nRole: ${role}\nSlot: ${slot}\nHandoff path: ${handoff}\nDo not edit source or write reports on startup, even if this handoff exists. Read the assignment only after explicit dispatch.\nRemain in this interactive session while waiting; do not exit for lack of an assignment.\nThe dispatch and handoff must agree on scope; Auditor assignments require round, slot, review lens, and exact report path.`;
+  const handoff = role === 'advisor' ? undefined : path.join(session.dir, handoffPath(role, slot));
+  const startup = role === 'advisor'
+    ? `Begin Stage 0 immediately: establish task scope and human-gate state. Read the session's requirements and design.\nPrepare an exact-slot handoff with assignment_id UUID, role, slot and concrete files (or review round/lens/report), and a plan.json. Use ${dsqCommand} request-approval and ask the user to approve the request in an independent terminal. Never approve your own request. Dispatch with ${dsqCommand} dispatch --session ${session.sessionId} --role <builder|reviewer> --slot <n>. This command initializes the role and wraps hc send --wait <worker> with durable intent, identity and UI reconciliation. Optional ${dsqCommand} worker start only prewarms a waiting process. Reviewer assignments require round, slot, review lens, and exact report path.`
+    : `Worker startup only: load the role contract and await Advisor dispatch via hc send --wait.\nRole: ${role}\nSlot: ${slot}\nHandoff path: ${handoff}\nDo not edit source or write reports on startup, even if this handoff exists. Read the assignment only after explicit dispatch.\nRemain in this interactive session while waiting; do not exit for lack of an assignment.\nThe dispatch and handoff must agree on scope; Reviewer assignments require round, slot, review lens, and exact report path.`;
   const prompt = `${contract.text}\n\nWorkspace: ${workspace}\nSession: ${session.sessionId}\nSession directory: ${session.dir}\nReport directory: ${reportDir}\n${startup}\n`;
   const command = buildAdapterCommand(adapter, { role, mode: ROLE_DEFS[role].mode, writeScope: ROLE_DEFS[role].writeScope,
     model: selected.model, prompt,
@@ -135,7 +134,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       try { terminal = await verifyProvider(session, hc, state, key, record, true); }
       catch (error) { if (!isTerminalNotFound(error)) throw error; }
       if (terminal && isLive(terminal) && record.cli === selected.cli && record.model === model && record.cwd === cwd
-        && (record.workspace ?? record.cwd) === workspace && (record.selection === selection || (!record.selection && role === 'lead'))) {
+        && (record.workspace ?? record.cwd) === workspace && (record.selection === selection || (!record.selection && role === 'advisor'))) {
         return terminal;
       }
       await finishProviderStop(session, hc, key);
@@ -146,7 +145,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       const existing = await hc.listTerminals(filters, true);
       if (existing.length > 1) throw new Error('Ambiguous existing providers: ' + key);
       if (existing.length) {
-        if (existing[0].labels.ds_project || role === 'lead') throw new Error('Unattested existing provider: ' + key);
+        if (existing[0].labels.ds_project || role === 'advisor') throw new Error('Unattested existing provider: ' + key);
         record = legacyRecord(session, state, existing[0], key, selected.cli, model, cwd);
       } else {
         record = { address: '', instance: randomUUID(), cli: selected.cli, model, cwd, workspace, selection, phase: 'starting' };
@@ -160,9 +159,9 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     }
     if (record.cli !== selected.cli || record.model !== model || record.cwd !== cwd || (record.workspace ?? record.cwd) !== workspace
       || record.selection !== selection) throw new Error('Pending startup configuration differs; recover or stop that generation first');
-    const parent = role === 'lead' ? undefined : state.providers['lead/1'];
-    if (role !== 'lead' && !parent?.address) throw new Error('A managed Lead is required before worker startup');
-    if (parent) await verifyProvider(session, hc, state, 'lead/1', parent);
+    const parent = role === 'advisor' ? undefined : state.providers['advisor/1'];
+    if (role !== 'advisor' && !parent?.address) throw new Error('A managed Advisor is required before worker startup');
+    if (parent) await verifyProvider(session, hc, state, 'advisor/1', parent);
     const built = roleCommand(session, role, resolved, slot, options.dsqCommand, parent?.address, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');
     const labels = roleLabels(session, state, key, record);
@@ -173,7 +172,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     return updateRuntime(session, hc, async runtime => {
       const current = runtime.providers[key];
       if (runtime.stopping || runtime.core !== state.core || current?.instance !== instance || current.phase !== 'starting'
-        || (parent && runtime.providers['lead/1']?.instance !== parent.instance)) throw new Error('Provider changed during startup');
+        || (parent && runtime.providers['advisor/1']?.instance !== parent.instance)) throw new Error('Provider changed during startup');
       current.address = terminal.address;
       current.phase = 'running';
       appendEvent(session, 'provider_start', { role, slot, address: terminal.address, instance, core: runtime.core });
@@ -184,10 +183,10 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
 function slotLock(session: Session, key: string) {
   return path.join(session.dir, '.slot-' + key.replace('/', '-') + '.lock');
 }
-export async function stopManagedRoles(session: Session, hc: RuntimeHc = new HcClient(), includeLead = false, filters: { role?: RoleId; slot?: number } = {}): Promise<number> {
+export async function stopManagedRoles(session: Session, hc: RuntimeHc = new HcClient(), includeAdvisor = false, filters: { role?: RoleId; slot?: number } = {}): Promise<number> {
   const keys = await updateRuntime(session, hc, async runtime => {
     runtime.stopping = true;
-    return Object.keys(runtime.providers).filter(key => (includeLead || !key.startsWith('lead/'))
+    return Object.keys(runtime.providers).filter(key => (includeAdvisor || !key.startsWith('advisor/'))
       && (!filters.role || key.startsWith(`${filters.role}/`)) && (!filters.slot || key.endsWith(`/${filters.slot}`)));
   });
   for (const key of keys) {

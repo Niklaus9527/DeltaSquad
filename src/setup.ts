@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getAdapter, listAdapters, validateRoleConfig, type ModelOption } from './adapters/index.js';
-import { configDir, loadPresets, resolveAssetsDir, roleIds, ROLE_DEFS, stateRoot, writeGlobalConfig, type AuthStatus, type GlobalConfig, type RoleId } from './config.js';
+import { configDir, loadPresets, resolveAssetsDir, roleIds, ROLE_DEFS, squadRoles, stateRoot, writeGlobalConfig, type AuthStatus, type GlobalConfig, type RoleId } from './config.js';
 import { catalogReader, diagnostics } from './doctor.js';
 import { compareVersions, isInstallableNpmName } from './shared/validation.js';
 import { execSafe, resolveExecutable } from './hc.js';
@@ -247,7 +247,7 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
       message: 'Choose setup mode',
       options: [
         { value: 'preset', label: 'Use recommended preset (quick start)' },
-        { value: 'custom', label: 'Custom per-role (α Lead → β Builder → γ Auditor)' },
+        { value: 'custom', label: `Custom per-role (${squadRoles})`, hint: 'One CLI can serve all three roles' },
       ],
     }));
     if (mode === 'preset') {
@@ -293,7 +293,7 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
     console.log(`Δ DeltaSquad Setup\n${summary}\nSaved: ${configDir(env)}`);
     if (installError) throw installError;
   } else {
-    p.note(summary, 'α Lead · β Builder · γ Auditor → Δ DeltaSquad');
+    p.note(summary, `${squadRoles} → Δ DeltaSquad`);
     p.outro(`Saved: ${configDir(env)}`);
   }
 }

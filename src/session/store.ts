@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, canonicalWorkspace, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
+import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
 import { getAdapter, validateRoleConfig } from '../adapters/index.js';
 import { planTemplate } from '../control/approvals.js';
 import { sha256 } from '../shared/hash.js';
@@ -58,12 +58,16 @@ function readBucket(root: string, workspace?: string, strict = false) {
   }
   return records;
 }
-function sessionFrom(data: Session, id: string, root: string, env: NodeJS.ProcessEnv): Session {
+function previousSessionError(id: string) {
+  return new Error(`Session ${id} uses the previous role schema. Open it with its original version or choose a new session name.`);
+}
+function sessionFrom(data: Session, id: string, root: string, env: NodeJS.ProcessEnv): Session | undefined {
   const dir = path.join(root, validateSessionId(id));
-  validateConfig({ version: data.version, roles: data.roles });
   if (data.sessionId !== id || data.ws6 !== path.basename(root) || ws6(data.workspace) !== data.ws6 || !data.createdAt || !data.updatedAt) {
     throw new Error('Session metadata does not match the requested workspace and ID');
   }
+  if (data.version === 1 && hasPreviousRoles(data.roles)) return;
+  validateConfig({ version: data.version, roles: data.roles });
   return { ...data, roles: effectiveRoles(data.roles, undefined, {}, env), dir };
 }
 export function loadExistingSession(workspace: string, id: string, env = process.env): Session | undefined {
@@ -71,7 +75,11 @@ export function loadExistingSession(workspace: string, id: string, env = process
   const root = path.join(stateRoot(env), ws6(canonical));
   const dir = path.join(root, validateSessionId(id));
   const data = readBucket(root, canonical).get(id);
-  if (data) return sessionFrom(data, id, root, env);
+  if (data) {
+    const session = sessionFrom(data, id, root, env);
+    if (!session) throw previousSessionError(id);
+    return session;
+  }
   // A malformed, incomplete or redirected entry still occupies its name.
   if (lstatSync(dir, { throwIfNoEntry: false })) throw new Error(`Unreadable session metadata: ${id}`);
 }
@@ -85,7 +93,8 @@ export interface SessionSummary extends Session {
   liveRoles: string[];
   corrupted?: boolean;
 }
-export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: boolean } = {}): Session[] {
+const newestFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId);
+export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: 'latest' | 'batch' } = {}): Session[] {
   const root = stateRoot(env);
   if (!existsSync(root)) return [];
   const canonical = canonicalWorkspace(workspace);
@@ -93,11 +102,12 @@ export function listStoredSessions(workspace = process.cwd(), env = process.env,
     ? readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && isWorkspaceHash(entry.name)).map(entry => entry.name)
     : [ws6(canonical)];
   const sessions: Session[] = [];
+  let previous: Session | undefined;
   for (const bucket of buckets) {
     const directory = path.join(root, bucket);
     let records;
     // A history listing may skip broken records. Never silently select an older target for a mutation.
-    try { records = readBucket(directory, options.all ? undefined : canonical, options.strict); }
+    try { records = readBucket(directory, options.all ? undefined : canonical, !!options.strict); }
     catch (error) {
       if (options.strict) throw error;
       continue;
@@ -106,13 +116,20 @@ export function listStoredSessions(workspace = process.cwd(), env = process.env,
       try {
         if (typeof data.createdAt !== 'string' || typeof data.updatedAt !== 'string'
           || !Number.isFinite(Date.parse(data.createdAt)) || !Number.isFinite(Date.parse(data.updatedAt))) throw new Error('Invalid session timestamps');
-        sessions.push(sessionFrom(data, id, directory, env));
+        const session = sessionFrom(data, id, directory, env);
+        if (session) sessions.push(session);
+        else if (!previous || newestFirst(data, previous) < 0) previous = data;
       } catch (cause) {
         if (options.strict) throw new Error(`Invalid session: ${id}. Specify a session explicitly.`, { cause });
       }
     }
   }
-  return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId));
+  sessions.sort(newestFirst);
+  // A batch targets all supported sessions. An implicit target must be the actual latest session.
+  if (options.strict === 'latest' && previous && (!sessions.length || newestFirst(previous, sessions[0]) <= 0)) {
+    throw previousSessionError(previous.sessionId);
+  }
+  return sessions;
 }
 export async function listSessions(workspace = process.cwd(), env = process.env, hc?: Pick<RuntimeHc, 'listTerminals'>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
   const summaries = listStoredSessions(workspace, env, options).map<SessionSummary>(session => ({

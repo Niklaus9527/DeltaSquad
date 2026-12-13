@@ -44,13 +44,14 @@ you learn something new. Track elapsed time separately.
 - One change to try next, and the observation that would justify keeping it
 ```
 
-For the next iterations, focus on one question at a time.
+When using v0.6.0 to work on v0.7.0, record v0.6.0 as the running
+version and v0.7.0 as the target. Focus on one question at a time.
 
 | Target | What to look for |
 | --- | --- |
-| v0.6.0 | Which open question changed the plan before implementation? What had to be explained twice? |
-| v0.7.0 | Which acceptance criteria had current, independently checkable evidence? What did the human still have to verify? |
-| v0.8.0 | After a break or a change of plan, which decisions survived? What work was repeated or delivered twice? |
+| v0.7.0 | Which open question changed the plan before implementation? What had to be explained twice? |
+| v0.8.0 | Which acceptance criteria had current, independently checkable evidence? What did the human still have to verify? |
+| v0.9.0 | After a break or a change of plan, which decisions survived? What work was repeated or delivered twice? |
 
 For comparisons, use similar tasks with the same acceptance checks, starting
 context, model capabilities and budget. Count time spent clarifying the

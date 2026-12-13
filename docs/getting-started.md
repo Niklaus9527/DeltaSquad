@@ -2,7 +2,17 @@
 
 [DeltaSquad](../README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-Choose a published release or [build v0.5.0 from source](#try-v050-from-source).
+This guide uses **v0.6.0** role names and flags. Check `dsq --version` and
+`dsq start --help` if you have more than one installation.
+
+If the latest release is still v0.5.0, follow the
+[v0.5.0 guide](https://github.com/Niklaus9527/DeltaSquad/blob/v0.5.0/docs/getting-started.md)
+or [build this checkout](#try-the-source-build) to try the new roles.
+
+When switching to v0.6.0, finish active work with the original version and
+save your [configuration](configuration.md#locate-settings-and-state). Run
+`dsq setup` for the new roles and start a fresh session. Earlier sessions
+and approvals stay on disk and require their original version.
 
 ## Choose one installation path
 
@@ -44,24 +54,28 @@ Run the installation command from the first table in the download directory.
   terminal after setup. Otherwise use the installed location printed by the
   script and ensure Node is on PATH. Check `dsq --version` there.
 
-Both `dsq` and `deltasquad` run the same command.
+DeltaSquad installs two names for the same CLI. If `dsq` opens another
+tool, use `deltasquad` throughout this guide, for example `deltasquad setup`.
 After installation, [choose the agents](#choose-the-agents).
 
-## Try v0.5.0 from source
+## Try the source build
 
-Use Node.js 20+ and npm from the root of this checkout. If you want to
-keep existing defaults, skip the setup step. Setup writes to the same
-user configuration as a release installation.
+Use Node.js 20+ and npm from the root of this checkout. Building leaves
+the global launcher alone. **Setup overwrites the same user defaults as
+a release installation.** Save any existing [configuration](configuration.md#locate-settings-and-state)
+you want to keep before running it.
 
 ```sh
 npm ci
 npm run build
-node dist/cli.js --version
-node dist/cli.js setup
+node dist/cli.js start --help
+node dist/cli.js setup --ui plain
 node dist/cli.js doctor
 ```
 
-Check for `0.5.0`. Building leaves the global launcher alone.
+Check for `--advisor-model` and `--reviewer-model`. The role keys are
+`advisor`, `builder` and `reviewer`. Start a fresh session. Use the version
+that created earlier sessions to inspect their records.
 
 When using the source build, replace `dsq` with
 `node` followed by the absolute path to the built `dist/cli.js` from
@@ -70,14 +84,15 @@ also run `node dist/cli.js start feature-search --dir path/to/your/project`.
 
 ## Choose the agents
 
-1. Choose **Terminal** for the simplest setup. This uses Herdr Core (`hc`)
-   to keep the roles running. Herdr TUI and GUI are optional.
+1. Choose **Terminal** for the simplest setup (`--ui plain` selects it for
+   you). Herdr Core (`hc`) keeps the roles running. The TUI and GUI are optional.
 2. Pick a preset if you have the corresponding CLIs. The default
    `agy-codex` preset requires a manual Antigravity CLI installation.
    If you have one supported CLI, choose **Custom per-role** and select it
-   for all three roles. Choose a model your account can use for each role.
-3. Review the dependency plan. Approve the installations you want and
-   complete any manual steps. Use each provider's own CLI to sign in.
+   for all three roles. One CLI can offer several model families.
+3. Review the dependency plan. Setup asks once to install all missing
+   tools it can manage. To install only some, decline and handle those
+   manually. Sign in through each selected CLI.
 4. Run `dsq doctor`. Check that `hc` and your selected CLIs are available.
    Check model visibility and sign-in separately. Confirm that the account
    you intend to use has access to the selected models.
@@ -100,14 +115,16 @@ Alternatively, from another directory, use
 `--dir` for subsequent task commands. If you use a separate Git worktree,
 choose its root here for every role.
 
-The terminal prints the session name and directory and attaches to the Lead.
-In a project with a product list, ask the Lead to
+The terminal prints the session name and directory and attaches to the Advisor.
+In a project with a product list, ask the Advisor to
 [plan and review a search feature](workflow.md). The other roles start
 on demand. Review the requirements first, then the design and test plan.
 Finally check the proposed change against the test outputs and review report.
 
-At each step, wait for the Lead's request ID. In a separate interactive
-terminal in the same project, replace `<id>` with the current ID.
+At each step, check the request ID, project and executable in the command
+the Advisor provides. Run it in a **separate interactive terminal**.
+From the project directory the equivalent commands are shown below.
+Replace `<id>` with the current request ID.
 
 ```text
 dsq status feature-search --local
@@ -115,7 +132,7 @@ dsq approve --session feature-search --request <id>
 ```
 
 Read the exact decision and type `APPROVE` to accept. Otherwise, cancel
-and discuss changes with the Lead. Each revised request has its own ID.
+and discuss changes with the Advisor. Each revised request has its own ID.
 Approval never authorizes commits, pushes or releases.
 
 | When you return | What to run |
@@ -123,7 +140,7 @@ Approval never authorizes commits, pushes or releases.
 | I forgot the name | `dsq sessions` |
 | I want another view of the same live task | `dsq attach feature-search` |
 | I want to continue the saved task | `dsq resume feature-search` |
-| Work is finished and I want to stop all roles in this session | `dsq stop feature-search --include-lead` |
+| Work is finished and I want to stop all roles in this session | `dsq stop feature-search --include-advisor` |
 
 For the TUI, launch `herdr` in the project and start or attach inside a pane.
 For the GUI, open a terminal in the project's space in the Herdr desktop app.

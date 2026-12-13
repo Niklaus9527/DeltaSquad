@@ -8,12 +8,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { canonicalWorkspace, configDir, stateRoot, ws6, writeGlobalConfig, readGlobalConfig, withStateLock, type GlobalConfig } from '../src/config.js';
 import { reserveWorkspace } from '../src/scope.js';
-import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, attachSession, watchSessionViews, claimSessionWriter, releaseSessionWriter, type RuntimeHc } from '../src/session.js';
+import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, watchSessionViews, claimSessionWriter, releaseSessionWriter, type RuntimeHc } from '../src/session.js';
 import { approvalStatus, approvedPlan, requestApproval, confirmApproval, planTemplate, type Gate } from '../src/control/approvals.js';
 import { localStatus } from '../src/control/commands.js';
 import { HcClient, modelFingerprint, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
 
-const roles = { lead: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, auditor: { cli: 'custom', model: 'node -e "0"' } };
+const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'dsq-session-'));
   const workspace = path.join(root, 'project'); mkdirSync(workspace);
@@ -40,7 +40,7 @@ test('M6: configuration roundtrip, malformed schema rejection and atomic cleanup
   const f = fixture();
   try {
     assert.deepEqual(readGlobalConfig(f.env).roles, roles);
-    assert.throws(() => writeGlobalConfig({ version: 1, roles: { lead: roles.lead } } as GlobalConfig, f.env));
+    assert.throws(() => writeGlobalConfig({ version: 1, roles: { advisor: roles.advisor } } as GlobalConfig, f.env));
     assert.deepEqual(readGlobalConfig(f.env).roles, roles);
     assert.deepEqual(readdirSync(configDir(f.env)), ['config.json']);
     writeFileSync(path.join(configDir(f.env), 'config.json'), '{bad json');
@@ -64,7 +64,44 @@ test('M7: session init, resume and contracts preserve existing user content outs
     mkdirSync(path.join(configDir(f.env), 'roles'), { recursive: true });
     writeFileSync(path.join(configDir(f.env), 'roles', 'builder.md'), 'override');
     assert.equal(roleContract('builder', f.env).text, 'override');
-    assert.ok(roleContract('auditor', f.env).text.length > 20);
+    assert.ok(roleContract('reviewer', f.env).text.length > 20);
+  } finally { f.cleanup(); }
+});
+
+test('previous role schema protects saved sessions and pending writes without blocking fresh work', async () => {
+  const f = runtimeFixture();
+  try {
+    const { workspace } = f.session;
+    const { env } = f.options;
+    const old = initSession(workspace, 'previous', {}, env);
+    await reconcileRole(old, 'advisor', 1, f.options, f.hc);
+    const metadata = path.join(old.dir, 'session.json');
+    const runtime = path.join(old.dir, 'runtime.json');
+    const saved = JSON.parse(readFileSync(metadata, 'utf8'));
+    const { advisor, builder, reviewer } = saved.roles;
+    saved.roles = { lead: advisor, builder, auditor: reviewer };
+    const original = JSON.stringify(saved);
+    writeFileSync(metadata, original);
+    const review = { role: 'auditor', state: 'completed' };
+    const state = JSON.parse(readFileSync(runtime, 'utf8'));
+    state.providers = { 'lead/1': state.providers['advisor/1'] };
+    const completed = JSON.stringify({ ...state, assignments: { review } });
+    writeFileSync(runtime, completed);
+
+    assert.throws(() => initSession(workspace, 'previous', {}, env), /previous role schema/);
+    const fresh = initSession(workspace, 'fresh', {}, env);
+    await reconcileRole(fresh, 'advisor', 1, f.options, f.hc);
+    const reserve = () => reserveWorkspace(fresh, fresh.workspace, async () => true);
+    assert.equal(await reserve(), true);
+    await refreshFrontendNames(fresh, f.hc, { kind: 'gui', endpoint: 'test', caller: 'caller', container: 'app' }, env);
+    assert.equal(readFileSync(metadata, 'utf8'), original);
+    assert.equal(readFileSync(runtime, 'utf8'), completed);
+
+    const write = { role: 'builder', state: 'dispatch_unknown' };
+    writeFileSync(runtime, JSON.stringify({ ...state, assignments: { review, write } }));
+    await assert.rejects(reserve(), /Workspace busy in session previous/);
+    writeFileSync(runtime, JSON.stringify({ ...state, assignments: { review: { ...review, role: ['auditor'] } } }));
+    await assert.rejects(reserve(), /Cannot verify workspace assignments/);
   } finally { f.cleanup(); }
 });
 
@@ -108,9 +145,9 @@ test('M8: role precedence, fail-closed CLI changes and explicit empty model', ()
       assert.throws(() => initSession(f.workspace, 'saved', { builder: { cli: 'custom', model } }, f.env));
       assert.equal(readFileSync(path.join(s.dir, 'session.json'), 'utf8'), before);
     }
-    assert.throws(() => initSession(f.workspace, 'invalid', { auditor: { cli: 'unknown', model: '' } }, f.env));
+    assert.throws(() => initSession(f.workspace, 'invalid', { reviewer: { cli: 'unknown', model: '' } }, f.env));
     assert.ok(!existsSync(path.join(stateRoot(f.env), ws6(f.workspace), 'invalid')));
-    assert.equal(effectiveRoles(roles, resumed.roles, { lead: { model: 'override' } }).lead.model, 'override');
+    assert.equal(effectiveRoles(roles, resumed.roles, { advisor: { model: 'override' } }).advisor.model, 'override');
   } finally { f.cleanup(); }
 });
 
@@ -190,12 +227,12 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
   try {
     assert.ok(hc instanceof HcClient, 'reconciliation must execute the production process client');
     const command = { cli: 'custom', model: 'node --prompt "{PROMPT}"' };
-    const s = initSession(f.workspace, 'dispatch', { lead: command, builder: command, auditor: command }, f.env);
-    await reconcileRole(s, 'lead', 1, { dsqCommand: 'node /cli.js', env: external.env }, hc);
-    for (const role of ['builder', 'auditor'] as const) for (const slot of [1, 2]) {
+    const s = initSession(f.workspace, 'dispatch', { advisor: command, builder: command, reviewer: command }, f.env);
+    await reconcileRole(s, 'advisor', 1, { dsqCommand: 'node /cli.js', env: external.env }, hc);
+    for (const role of ['builder', 'reviewer'] as const) for (const slot of [1, 2]) {
       await reconcileRole(s, role, slot, { dsqCommand: 'node /cli.js', env: external.env }, hc);
       const launched = external.commands().at(-1)!;
-      const handoff = path.join(s.dir, 'handoffs', `${role === 'builder' ? 'b' : 'a'}${slot}.md`);
+      const handoff = path.join(s.dir, 'handoffs', `${role === 'builder' ? 'b' : 'r'}${slot}.md`);
       assert.equal(launched.env.DELTASQUAD_SLOT, String(slot));
       assert.equal(launched.env.DELTASQUAD_HANDOFF, handoff);
       assert.equal(existsSync(handoff), false, 'startup must permit handoff preparation before later dispatch');
@@ -203,27 +240,27 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
       assert.ok(prompt.includes(handoff), 'handoff must be delivered in the runtime prompt, not only environment');
       assert.ok(prompt.includes(`Slot: ${slot}`));
       assert.ok(prompt.includes(path.join(s.dir, 'reports')));
-      assert.match(prompt, /await Lead dispatch/);
+      assert.match(prompt, /await Advisor dispatch/);
       assert.match(prompt, /DSQ_RESULT/);
       assert.doesNotMatch(prompt, /write a structured JSON object to/i);
       assert.match(prompt, /hc send --wait/);
       assert.match(prompt, /Do not edit source or write reports on startup/);
       assert.match(prompt, /Remain in this interactive session/);
-      if (role === 'auditor') {
+      if (role === 'reviewer') {
         assert.match(prompt, /round, slot, review lens, and exact report path/);
-        assert.match(prompt, /reports\/r<N>-a<slot>\.md/);
+        assert.match(prompt, /reports\/round-<N>-r<slot>\.md/);
       }
     }
-    assert.equal(new Set(external.commands().filter(command => command.labels.ds_role !== 'lead').map(command => command.env.DELTASQUAD_HANDOFF)).size, 4);
-    const lead = buildRoleCommand(s, 'lead', 'node /cli.js', undefined, f.env);
-    const leadPrompt = lead.argv[lead.argv.indexOf('--prompt') + 1];
-    assert.match(leadPrompt, /Begin Stage 0 immediately/);
-    assert.match(leadPrompt, /handoffs\/b<slot>\.md/);
-    assert.match(leadPrompt, /handoffs\/a<slot>\.md/);
-    assert.match(leadPrompt, /reports\/r<N>-a<slot>\.md/);
-    assert.match(leadPrompt, /hc send --wait <worker>/);
-    assert.match(leadPrompt, /round, slot, review lens, and exact report path/);
-    assert.equal(lead.env.DELTASQUAD_HANDOFF, undefined);
+    assert.equal(new Set(external.commands().filter(command => command.labels.ds_role !== 'advisor').map(command => command.env.DELTASQUAD_HANDOFF)).size, 4);
+    const advisor = buildRoleCommand(s, 'advisor', 'node /cli.js', undefined, f.env);
+    const advisorPrompt = advisor.argv[advisor.argv.indexOf('--prompt') + 1];
+    assert.match(advisorPrompt, /Begin Stage 0 immediately/);
+    assert.match(advisorPrompt, /handoffs\/b<slot>\.md/);
+    assert.match(advisorPrompt, /handoffs\/r<slot>\.md/);
+    assert.match(advisorPrompt, /reports\/round-<N>-r<slot>\.md/);
+    assert.match(advisorPrompt, /hc send --wait <worker>/);
+    assert.match(advisorPrompt, /round, slot, review lens, and exact report path/);
+    assert.equal(advisor.env.DELTASQUAD_HANDOFF, undefined);
   } finally { f.cleanup(); }
 });
 
@@ -232,7 +269,7 @@ test('M9: managed workers reject ownership tampering and replace explicit model 
   try {
     const s = initSession(f.workspace, 'workers', {}, f.env);
     const options = { dsqCommand: 'node /cli.js', env: external.env };
-    await reconcileRole(s, 'lead', 1, options, hc);
+    await reconcileRole(s, 'advisor', 1, options, hc);
     const first = await reconcileRole(s, 'builder', 1, options, hc);
     assert.equal(Object.keys(first.labels).length, 8);
     assert.equal(first.labels.ds_model, modelFingerprint(s.roles.builder.model));
@@ -266,22 +303,22 @@ test('M9: scoped stop defends against unrelated rows returned by hc and logs eve
   const f = fixture(), external = externalHc(f), hc = external.hc;
   try {
     const s = initSession(f.workspace, 'stop', {}, f.env), options = { dsqCommand: 'dsq', env: external.env };
-    const lead = await reconcileRole(s, 'lead', 1, options, hc);
+    const advisor = await reconcileRole(s, 'advisor', 1, options, hc);
     const owned = await reconcileRole(s, 'builder', 1, options, hc);
-    const auditor = await reconcileRole(s, 'auditor', 1, options, hc);
+    const reviewer = await reconcileRole(s, 'reviewer', 1, options, hc);
     external.mutate(state => {
       state.terminals.push({ ...owned, address: 'other-workspace', labels: { ...owned.labels, ds_ws: 'ffffff' } });
       state.terminals.push({ ...owned, address: 'other-session', labels: { ...owned.labels, ds_session: 'other' } });
     });
     assert.equal(await stopManagedRoles(s, hc, false, { role: 'builder', slot: 1 }), 1);
     assert.deepEqual(external.killed(), [owned.address]);
-    assert.ok(external.state().terminals.some(t => t.address === lead.address));
-    assert.ok(external.state().terminals.some(t => t.address === auditor.address));
+    assert.ok(external.state().terminals.some(t => t.address === advisor.address));
+    assert.ok(external.state().terminals.some(t => t.address === reviewer.address));
     assert.equal(await stopManagedRoles(s, hc), 1);
-    assert.deepEqual(external.killed(), [owned.address, auditor.address]);
-    assert.ok(external.state().terminals.some(t => t.address === lead.address));
+    assert.deepEqual(external.killed(), [owned.address, reviewer.address]);
+    assert.ok(external.state().terminals.some(t => t.address === advisor.address));
     assert.equal(await stopManagedRoles(s, hc, true), 1);
-    assert.deepEqual(external.killed(), [owned.address, auditor.address, lead.address]);
+    assert.deepEqual(external.killed(), [owned.address, reviewer.address, advisor.address]);
     assert.deepEqual(external.state().terminals.map(t => t.address).sort(), ['other-session', 'other-workspace']);
     const events = readFileSync(path.join(s.dir, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
     assert.equal(events.filter(e => e.type === 'provider_start').length, 3);
@@ -293,14 +330,14 @@ test('M9: concurrent reconciliation launches once, stale finished worker cleans 
   const f = fixture(), external = externalHc(f), hc = external.hc;
   try {
     const s = initSession(f.workspace, 'concurrent', {}, f.env), options = { dsqCommand: 'dsq', env: external.env };
-    const lead = await reconcileRole(s, 'lead', 1, options, hc);
+    const advisor = await reconcileRole(s, 'advisor', 1, options, hc);
     const [a, b] = await Promise.all([reconcileRole(s, 'builder', 1, options, hc), reconcileRole(s, 'builder', 1, options, hc)]);
     assert.equal(a.address, b.address); assert.equal(external.state().terminals.length, 2);
-    assert.equal(external.calls().filter(args => args[0] === 'run').length, 2, 'the state lock must permit one Lead and prevent duplicate worker launches');
+    assert.equal(external.calls().filter(args => args[0] === 'run').length, 2, 'the state lock must permit one Advisor and prevent duplicate worker launches');
     external.mutate(state => { state.terminals.find(t => t.address === a.address)!.state = 'exited'; });
     await reconcileRole(s, 'builder', 1, options, hc); assert.ok(external.killed().includes(a.address));
     const before = readFileSync(path.join(s.dir, 'session.json'), 'utf8');
-    external.mutate(state => { state.terminals = state.terminals.filter(t => t.address === lead.address); state.failRun = true; });
+    external.mutate(state => { state.terminals = state.terminals.filter(t => t.address === advisor.address); state.failRun = true; });
     await assert.rejects(reconcileRole(s, 'builder', 1, options, hc), /actionable stderr/);
     assert.equal(readFileSync(path.join(s.dir, 'session.json'), 'utf8'), before);
   } finally { f.cleanup(); }
@@ -328,7 +365,7 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
   const workspace = path.join(root, 'project');
   mkdirSync(workspace);
   const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), XDG_STATE_HOME: path.join(root, 'state'), APPDATA: path.join(root, 'config'), LOCALAPPDATA: path.join(root, 'state') };
-  const roles = { lead: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, auditor: { cli: 'custom', model: 'node -e "0"' } };
+  const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
   writeGlobalConfig({ version: 1, roles }, env);
   const session = initSession(workspace, 'login', {}, env);
   const plan = planTemplate(session);
@@ -380,7 +417,7 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
   function handoff(slot = 1, role = 'builder', fields: Record<string, string> = {}) {
     const id = fields.assignment_id || randomUUID();
     const data = { assignment_id: id, role, slot: String(slot), files: `["src/slot${slot}.ts"]`, ...fields };
-    writeFileSync(path.join(session.dir, 'handoffs', `${role === 'builder' ? 'b' : 'a'}${slot}.md`), Object.entries(data).map(([key, value]) => `${key}: ${value}`).join('\n') + '\n\nExecute only this scoped assignment.\n');
+    writeFileSync(path.join(session.dir, 'handoffs', `${role === 'builder' ? 'b' : 'r'}${slot}.md`), Object.entries(data).map(([key, value]) => `${key}: ${value}`).join('\n') + '\n\nExecute only this scoped assignment.\n');
     return id;
   }
   return { session, options, hc, rows, output, sends, starts, approve, handoff, decide, plan, savePlan,
@@ -388,10 +425,10 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
     cleanup() { rmSync(root, { recursive: true, force: true }); } };
 }
 
-test('managed Lead is unique under concurrent start and workers use its parent address', async () => {
+test('managed Advisor is unique under concurrent start and workers use its parent address', async () => {
   const f = runtimeFixture();
   try {
-    const [a, b] = await Promise.all([reconcileRole(f.session, 'lead', 1, f.options, f.hc), reconcileRole(f.session, 'lead', 1, f.options, f.hc)]);
+    const [a, b] = await Promise.all([reconcileRole(f.session, 'advisor', 1, f.options, f.hc), reconcileRole(f.session, 'advisor', 1, f.options, f.hc)]);
     assert.equal(a.address, b.address);
     assert.equal(f.starts.length, 1);
     assert.equal(f.starts[0].parent, undefined);
@@ -418,7 +455,7 @@ test('assignment completes only with matching explicit result and repeat ID neve
   try {
     f.approve();
     const id = f.handoff();
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const first = await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
     const second = await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
     assert.equal(first.id, id);
@@ -434,7 +471,7 @@ test('a new assignment with identical scope gets a new task turn after completio
   const f = runtimeFixture();
   try {
     f.approve();
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const firstId = f.handoff();
     await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
     const secondId = f.handoff();
@@ -449,7 +486,7 @@ test('idle readiness is unknown and rejects a competing task or overlapping file
   try {
     f.approve();
     f.setBehavior('idle');
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = f.handoff();
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).state, 'dispatch_unknown');
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).id, id);
@@ -463,7 +500,7 @@ test('idle readiness is unknown and rejects a competing task or overlapping file
 test('dispatch rejects aliases to an uncreated Builder file, including dangling links', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.setBehavior('idle');
     const src = path.join(f.session.workspace, 'src');
@@ -477,14 +514,14 @@ test('dispatch rejects aliases to an uncreated Builder file, including dangling 
       await assert.rejects(dispatchAssignment(f.session, 'builder', 2, f.options, f.hc), /symlink/i);
     }
     assert.equal(f.sends.length, 1);
-    assert.equal(f.starts.length, 2, 'only Lead and the original Builder start');
+    assert.equal(f.starts.length, 2, 'only Advisor and the original Builder start');
   } finally { f.cleanup(); }
 });
 
 test('dispatch rechecks Builder scope after startup before consuming lightweight approval', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.decide('lightweight');
     const id = f.handoff();
     const launch = f.hc.runRole;
@@ -503,7 +540,7 @@ test('dispatch rechecks Builder scope after startup before consuming lightweight
 test('dispatch recovery frees abandoned preparations without reclaiming live or sent work', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const exited = spawnSync(process.execPath, ['-e', ''], { shell: false });
     assert.equal(exited.status, 0);
@@ -545,7 +582,7 @@ test('send timeout is persisted and late reply recovers without retransmission',
   try {
     f.approve();
     f.setBehavior('throw');
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = f.handoff();
     await assert.rejects(dispatchAssignment(f.session, 'builder', 1, f.options, f.hc), /timed out/);
     const runtime = JSON.parse(readFileSync(path.join(f.session.dir, 'runtime.json'), 'utf8'));
@@ -559,7 +596,7 @@ test('same assignment ID with changed handoff is rejected without another task t
   const f = runtimeFixture();
   try {
     f.approve();
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = f.handoff();
     await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
     f.handoff(1, 'builder', { assignment_id: id, files: '["another.ts"]' });
@@ -570,7 +607,7 @@ test('same assignment ID with changed handoff is rejected without another task t
 test('core mismatch and provider instance drift prevent stop from touching other terminals', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     f.setCore('another-core');
     await assert.rejects(stopManagedRoles(f.session, f.hc), /[Cc]ore identity mismatch/);
@@ -580,21 +617,21 @@ test('core mismatch and provider instance drift prevent stop from touching other
     assert.equal(f.rows.size, 2);
   } finally { f.cleanup(); }
 });
-test('scoped stop preserves managed Lead by default', async () => {
+test('scoped stop preserves managed Advisor by default', async () => {
   const f = runtimeFixture();
   try {
-    const lead = await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    const advisor = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     assert.equal(await stopManagedRoles(f.session, f.hc), 1);
-    assert.deepEqual([...f.rows.keys()], [lead.address]);
+    assert.deepEqual([...f.rows.keys()], [advisor.address]);
   } finally { f.cleanup(); }
 });
-test('malformed Auditor fields reject before starting its provider', async () => {
+test('malformed Reviewer fields reject before starting its provider', async () => {
   const f = runtimeFixture();
   try {
     f.approve();
-    f.handoff(1, 'auditor');
-    await assert.rejects(dispatchAssignment(f.session, 'auditor', 1, f.options, f.hc), /review fields/);
+    f.handoff(1, 'reviewer');
+    await assert.rejects(dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc), /review fields/);
     assert.equal(f.starts.length, 0);
   } finally { f.cleanup(); }
 });
@@ -617,11 +654,11 @@ test('startup intent recovers the created provider after the client loses its re
       f.hc.runRole = launch;
       throw new Error('client exited after external create');
     };
-    await assert.rejects(reconcileRole(f.session, 'lead', 1, f.options, f.hc), /external create/);
-    const intent = JSON.parse(readFileSync(path.join(f.session.dir, 'runtime.json'), 'utf8')).providers['lead/1'];
+    await assert.rejects(reconcileRole(f.session, 'advisor', 1, f.options, f.hc), /external create/);
+    const intent = JSON.parse(readFileSync(path.join(f.session.dir, 'runtime.json'), 'utf8')).providers['advisor/1'];
     assert.equal(intent.phase, 'starting');
     assert.ok(intent.instance);
-    const recovered = await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    const recovered = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     assert.equal(recovered.labels.ds_instance, intent.instance);
     assert.equal(f.starts.length, 1);
   } finally { f.cleanup(); }
@@ -629,7 +666,7 @@ test('startup intent recovers the created provider after the client loses its re
 test('partial stop is durable and worker-only stop allows a subsequent new assignment', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     const second = await reconcileRole(f.session, 'builder', 2, f.options, f.hc);
     const stop = f.hc.killAndRemove;
@@ -653,7 +690,7 @@ test('partial stop is durable and worker-only stop allows a subsequent new assig
 test('managed overrides derive argv labels and cwd from the same effective configuration', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const other = path.join(f.session.workspace, 'worktree');
     mkdirSync(other);
     const first = await reconcileRole(f.session, 'builder', 1, { ...f.options, model: 'node -e "1"', cwd: other }, f.hc);
@@ -679,7 +716,7 @@ test('short workspace bucket collisions are rejected across different session ID
 test('six-label legacy address alone cannot prove ownership in a new core', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.rows.set('legacy', { address: 'legacy', cwd: f.session.workspace, state: 'live', pid: 7, created_ms: 123,
       labels: { ds_ws: f.session.ws6, ds_session: f.session.sessionId, ds_role: 'builder', ds_slot: '1', ds_cli: 'custom', ds_model: modelFingerprint(f.session.roles.builder.model) } });
     writeFileSync(path.join(f.session.dir, 'events.jsonl'), JSON.stringify({ type: 'worker_start', sessionId: f.session.sessionId, role: 'builder', slot: 1, address: 'legacy' }) + '\n');
@@ -691,7 +728,7 @@ test('six-label legacy address alone cannot prove ownership in a new core', asyn
 test('duplicate unknown dispatch reads a matching late acknowledgement without another send', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.setBehavior('idle');
     const id = f.handoff();
@@ -705,9 +742,9 @@ test('duplicate unknown dispatch reads a matching late acknowledgement without a
 test('role labels retain slots and neutralize terminal and bidi control characters', () => {
   const f = runtimeFixture();
   try {
-    assert.equal(roleDisplayLabel(f.session, 'lead', 1, 'api'), 'α Lead · login @ api');
+    assert.equal(roleDisplayLabel(f.session, 'advisor', 1, 'api'), 'α Advisor · login @ api');
     assert.equal(roleDisplayLabel(f.session, 'builder', 1, 'api'), 'β Builder 1 · login @ api');
-    const label = roleDisplayLabel(f.session, 'auditor', 2, 'api\n\u001b\u202e');
+    const label = roleDisplayLabel(f.session, 'reviewer', 2, 'api\n\u001b\u202e');
     assert.doesNotMatch(label, /[\n\u001b\u202e]/);
     assert.match(label, /\\u000a\\u001b\\u202e/);
   } finally { f.cleanup(); }
@@ -742,7 +779,7 @@ test('concurrent dead-generation recovery preserves new participants and launche
         killAndRemove: async () => { throw Error('unrequested cleanup'); }
       };
       const session = loadSession(workspace, id);
-      const terminal = await reconcileRole(session, 'lead', 1, { dsqCommand: 'dsq' }, hc);
+      const terminal = await reconcileRole(session, 'advisor', 1, { dsqCommand: 'dsq' }, hc);
       console.log(terminal.address);
     `;
     const results = await Promise.allSettled(Array.from({ length: 8 }, () => new Promise<string>((resolve, reject) => {
@@ -767,7 +804,7 @@ test('concurrent dead-generation recovery preserves new participants and launche
 test('session writer lease grants one owner and observes until that owner releases', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const first = await claimSessionWriter(f.session, f.hc);
     const second = await claimSessionWriter(f.session, f.hc);
     assert.equal(first.observe, false);
@@ -783,15 +820,15 @@ test('one pending view binding grants exactly one real child process the writer 
   const f = runtimeFixture();
   try {
     f.setCore('isolated/pid-1');
-    const lead = await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    const advisor = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = randomUUID();
     await claimSessionWriter(f.session, f.hc, id);
     const runtimeFile = path.join(f.session.dir, 'runtime.json');
     const runtime = JSON.parse(readFileSync(runtimeFile, 'utf8'));
     runtime.writer.pending = true;
-    runtime.views[id] = { role: 'lead', slot: 1, provider: runtime.providers['lead/1'],
+    runtime.views[id] = { role: 'advisor', slot: 1, provider: runtime.providers['advisor/1'],
       frontend: { kind: 'tui', endpoint: 'test', container: 'test', caller: 'test' },
-      target: { address: lead.address, instance: lead.labels.ds_instance, core: 'isolated/pid-1', observe: false, marker: `dsq-${id}` } };
+      target: { address: advisor.address, instance: advisor.labels.ds_instance, core: 'isolated/pid-1', observe: false, marker: `dsq-${id}` } };
     writeFileSync(runtimeFile, JSON.stringify(runtime));
     const bin = path.join(f.session.dir, 'bin');
     mkdirSync(bin);
@@ -826,7 +863,7 @@ test('one pending view binding grants exactly one real child process the writer 
 test('explicit writer transfer waits for the old process to release its revoked lease', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const module = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/session.js')).href;
     const script = `
       const { loadSession, claimSessionWriter, isSessionWriter, releaseSessionWriter } = await import(process.argv[1]);
@@ -858,49 +895,49 @@ test('explicit writer transfer waits for the old process to release its revoked 
   } finally { f.cleanup(); }
 });
 
-test('Auditor completion requires its exact report and matching assignment identity', async () => {
+test('Reviewer completion requires its exact report and matching assignment identity', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
-    const id = f.handoff(1, 'auditor', { round: '1', lens: 'behavior', report: 'reports/r1-a1.md' });
-    const waiting = await dispatchAssignment(f.session, 'auditor', 1, f.options, f.hc);
+    const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report: 'reports/round-1-r1.md' });
+    const waiting = await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc);
     assert.equal(waiting.state, 'dispatch_unknown');
     assert.match(waiting.error!, /exact report/);
-    writeFileSync(path.join(f.session.dir, 'handoffs', `result-${id}.json`), JSON.stringify({ assignment_id: id, role: 'auditor', slot: 1, status: 'completed' }));
-    writeFileSync(path.join(f.session.dir, 'reports/r1-a1.md'), 'Report for another assignment');
+    writeFileSync(path.join(f.session.dir, 'handoffs', `result-${id}.json`), JSON.stringify({ assignment_id: id, role: 'reviewer', slot: 1, status: 'completed' }));
+    writeFileSync(path.join(f.session.dir, 'reports/round-1-r1.md'), 'Report for another assignment');
     assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'dispatch_unknown');
-    writeFileSync(path.join(f.session.dir, 'reports/r1-a1.md'), `# Independent report\nassignment_id: ${id}\nEvidence verified.\n`);
-    assert.equal((await dispatchAssignment(f.session, 'auditor', 1, f.options, f.hc)).state, 'completed');
+    writeFileSync(path.join(f.session.dir, 'reports/round-1-r1.md'), `# Independent report\nassignment_id: ${id}\nEvidence verified.\n`);
+    assert.equal((await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc)).state, 'completed');
     assert.equal(f.sends.length, 1);
   } finally { f.cleanup(); }
 });
 
-test('Auditor dispatch fits below the macOS canonical PTY input limit', async t => {
+test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t => {
   const f = runtimeFixture(mkdtempSync(path.join(tmpdir(), 'long-session-directory-' + 'x'.repeat(48))));
   try {
     f.approve();
-    const report = 'reports/r1-a1.md';
-    const id = f.handoff(1, 'auditor', { round: '1', lens: 'behavior', report });
+    const report = 'reports/round-1-r1.md';
+    const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report });
     writeFileSync(path.join(f.session.dir, report), `assignment_id: ${id}\n`);
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const sendAssignment = f.hc.sendAssignment;
     let payload = '';
     f.hc.sendAssignment = async (address, message, timeoutMs) => {
       payload = message;
       return sendAssignment(address, message, timeoutMs);
     };
-    const assignment = await dispatchAssignment(f.session, 'auditor', 1, f.options, f.hc);
+    const assignment = await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc);
     assert.equal(assignment.state, 'completed');
     const message = JSON.parse(payload);
     assert.deepEqual(Object.keys(message).sort(), ['assignment_id', 'candidateId', 'design', 'digest', 'handoff', 'instruction', 'lens', 'report', 'requirements', 'role', 'round', 'slot', 'source']);
-    assert.equal(message.assignment_id, id); assert.equal(message.role, 'auditor'); assert.equal(message.slot, 1);
+    assert.equal(message.assignment_id, id); assert.equal(message.role, 'reviewer'); assert.equal(message.slot, 1);
     assert.equal(message.candidateId, assignment.candidateId);
     assert.match(message.candidateId, /^[a-f0-9]{64}$/);
     assert.equal(message.round, 1); assert.equal(message.lens, 'behavior');
     assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design });
     assert.equal(message.handoff, `handoffs/dispatch-${id}.md`);
-    assert.equal(message.source, 'handoffs/a1.md');
+    assert.equal(message.source, 'handoffs/r1.md');
     assert.equal(message.digest, createHash('sha256').update(readFileSync(path.join(f.session.dir, message.handoff))).digest('hex'));
     assert.equal(message.report, report);
     for (const [key, original] of [['requirements', '01-requirements.md'], ['design', '02-design.md']]) {
@@ -912,8 +949,8 @@ test('Auditor dispatch fits below the macOS canonical PTY input limit', async t 
     assert.ok(!payload.includes(f.session.dir));
     assert.match(message.instruction, /SHA-256/); assert.match(message.instruction, /DELTASQUAD_SESSION_DIR/); assert.match(message.instruction, /DSQ_RESULT/);
     const bytes = Buffer.byteLength(payload, 'utf8');
-    assert.ok(bytes < 900, `Auditor dispatch payload is ${bytes} bytes; expected fewer than 900`);
-    t.diagnostic(`Auditor dispatch payload: ${bytes} UTF-8 bytes`);
+    assert.ok(bytes < 900, `Reviewer dispatch payload is ${bytes} bytes; expected fewer than 900`);
+    t.diagnostic(`Reviewer dispatch payload: ${bytes} UTF-8 bytes`);
   } finally { f.cleanup(); }
 });
 
@@ -979,7 +1016,7 @@ test('full GUI attach write replaces an exited viewer while preserving its physi
   const f = runtimeFixture();
   try {
     const gui = guiProcessFixture(f);
-    const lead = await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    const advisor = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     gui.providers();
     await attachSession(f.session, gui.options, f.hc);
     const runtimeFile = path.join(f.session.dir, 'runtime.json');
@@ -996,7 +1033,7 @@ test('full GUI attach write replaces an exited viewer while preserving its physi
     assert.ok(after!.writer);
     assert.deepEqual(gui.snapshot().closed, []);
     assert.ok(gui.snapshot().spaces[0].tabs.some((tab: any) => tab.id === old.view.tab), 'exited or repurposed physical pane remains untouched');
-    assert.equal(after!.providers['lead/1'].address, lead.address);
+    assert.equal(after!.providers['advisor/1'].address, advisor.address);
     assert.equal(f.starts.length, 1);
   } finally { f.cleanup(); }
 });
@@ -1004,7 +1041,7 @@ test('a new assignment reopens only its explicitly dispatched closed GUI slot', 
   const f = runtimeFixture();
   try {
     const gui = guiProcessFixture(f);
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     gui.providers();
     await attachSession(f.session, gui.options, f.hc);
     f.approve();
@@ -1040,14 +1077,14 @@ test('lifecycle events restore short project names when the conflicting workspac
     const a = initSession(workspaceA, 'login', {}, f.options.env), b = initSession(workspaceB, 'login', {}, f.options.env);
     const corrupt = path.join(stateRoot(f.options.env), 'ffffff', 'broken'); mkdirSync(corrupt, { recursive: true });
     writeFileSync(path.join(corrupt, 'session.json'), '{broken'); writeFileSync(path.join(corrupt, 'runtime.json'), '{broken');
-    await reconcileRole(a, 'lead', 1, f.options, f.hc);
-    await reconcileRole(b, 'lead', 1, f.options, f.hc);
+    await reconcileRole(a, 'advisor', 1, f.options, f.hc);
+    await reconcileRole(b, 'advisor', 1, f.options, f.hc);
     gui.providers();
     await attachSession(a, gui.options, f.hc);
     await attachSession(b, { ...gui.options, env: { ...gui.options.env, HC_TERMINAL_ID: 'caller-b' } }, f.hc);
     const expanded = gui.snapshot();
-    assert.ok(expanded.spaces[0].tabs.some((tab: any) => tab.name === 'α Lead · login @ a/api'));
-    assert.ok(expanded.spaces[1].tabs.some((tab: any) => tab.name === 'α Lead · login @ b/api'));
+    assert.ok(expanded.spaces[0].tabs.some((tab: any) => tab.name === 'α Advisor · login @ a/api'));
+    assert.ok(expanded.spaces[1].tabs.some((tab: any) => tab.name === 'α Advisor · login @ b/api'));
     await stopManagedRoles(b, f.hc, true);
     assert.equal(f.starts.length, 2);
     assert.equal(f.sends.length, 0);
@@ -1059,7 +1096,7 @@ test('dispatch replaces an owned view when a missing provider gets a new generat
   const f = runtimeFixture();
   try {
     const gui = guiProcessFixture(f);
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc); gui.providers();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc); gui.providers();
     await attachSession(f.session, gui.options, f.hc);
     f.approve(); f.handoff();
     const first = await dispatchAssignment(f.session, 'builder', 1, gui.options, f.hc);
@@ -1079,7 +1116,7 @@ test('same-core restart preserves unresolved ownership until explicit stop', asy
   const f = runtimeFixture();
   try {
     f.setCore('isolated-core-A/pid-1');
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve(); f.setBehavior('idle');
     const id = f.handoff();
     const task = await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
@@ -1100,7 +1137,7 @@ test('same-core restart preserves unresolved ownership until explicit stop', asy
 test('missing external provider is recreated without bricking its slot', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const before = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     f.rows.delete(before.address);
     const after = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
@@ -1112,7 +1149,7 @@ test('missing external provider is recreated without bricking its slot', async (
 test('dispatch preserves prewarmed worktree overrides and collects the result outside the worktree', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const cwd = path.join(path.dirname(f.session.workspace), 'worktree'); mkdirSync(cwd);
     const worker = await reconcileRole(f.session, 'builder', 1, { ...f.options, cwd, model: 'node -e "1"' }, f.hc);
     const runtimeFile = path.join(f.session.dir, 'runtime.json');
@@ -1136,7 +1173,7 @@ test('dispatch preserves prewarmed worktree overrides and collects the result ou
 test('dispatch replaces a finished prewarmed provider instead of preserving it', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     f.rows.get(worker.address)!.state = 'finished';
     f.approve(); f.handoff();
@@ -1149,7 +1186,7 @@ test('dispatch replaces a finished prewarmed provider instead of preserving it',
 test('explicit dispatch adapter changes still require an explicit model', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     f.approve(); f.handoff();
     await assert.rejects(dispatchAssignment(f.session, 'builder', 1, { ...f.options, cli: 'claude' }, f.hc), /requires.*model/);
@@ -1161,7 +1198,7 @@ test('explicit dispatch adapter changes still require an explicit model', async 
 test('dispatch binds send intent to the provider generation selected for delivery', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     f.approve(); f.handoff();
     const coreIdentity = f.hc.coreIdentity;
@@ -1185,7 +1222,7 @@ test('dispatch binds send intent to the provider generation selected for deliver
 test('result file recovery takes precedence over terminal output', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve(); f.setBehavior('idle'); const id = f.handoff();
     await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
     writeFileSync(path.join(f.session.dir, 'handoffs', `result-${id}.json`), JSON.stringify({ assignment_id: id, role: 'builder', slot: 1, status: 'completed', summary: 'done' }));
@@ -1196,7 +1233,7 @@ test('result file recovery takes precedence over terminal output', async () => {
 test('wrapped bulleted terminal results recover and no-wait leaves intent', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve(); f.setBehavior('idle'); const id = f.handoff();
     const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true } as any, f.hc);
     assert.equal(task.state, 'intent');
@@ -1221,7 +1258,7 @@ test('approval helper merges exact document hashes and lightweight approval perm
     f.handoff();
     await assert.rejects(dispatchAssignment(f.session, 'builder', 1, f.options, f.hc), /stale/);
     f.decide('lightweight');
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).state, 'completed');
     assert.equal(approvalStatus(f.session).lightweight, true);
   } finally { f.cleanup(); }
@@ -1246,14 +1283,14 @@ test('session discovery sorts histories, skips corrupt directories and enriches 
     writeFileSync(path.join(corruptNull, 'session.json'), 'null');
     const corruptBucket = path.join(stateRoot(env), 'ffffff', 'broken'); mkdirSync(corruptBucket, { recursive: true });
     writeFileSync(path.join(corruptBucket, 'session.json'), 'null');
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     let queries = 0;
     const hc = { listTerminals: async (filters = {}) => { queries++; return f.hc.listTerminals(filters); } };
     const local = await listSessions(f.session.workspace, env, hc);
     assert.deepEqual(local.map(session => session.sessionId), ['zeta', 'alpha', 'login']);
     assert.equal(queries, 1);
-    assert.deepEqual(local[2].liveRoles, ['builder/1', 'lead/1']); assert.equal(local[2].live, true);
+    assert.deepEqual(local[2].liveRoles, ['advisor/1', 'builder/1']); assert.equal(local[2].live, true);
     const all = await listSessions(undefined, env, undefined, { all: true });
     assert.equal(all.length, 4); assert.ok(all.some(session => session.dir === foreign.dir));
     const offline = await listSessions(f.session.workspace, env, { listTerminals: async () => { throw new Error('offline'); } });
@@ -1264,7 +1301,7 @@ test('session discovery sorts histories, skips corrupt directories and enriches 
 test('recovery rejects symlink results and ignores malformed or mismatched file evidence', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve(); f.setBehavior('idle'); const id = f.handoff();
     const task = await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
     const file = path.join(f.session.dir, 'handoffs', `result-${id}.json`);
@@ -1287,7 +1324,7 @@ test('recovery rejects symlink results and ignores malformed or mismatched file 
 test('legacy runtime identity migrates and same-core restart closes only stale views', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
     const file = path.join(f.session.dir, 'runtime.json');
     const runtime = JSON.parse(readFileSync(file, 'utf8'));
@@ -1298,7 +1335,7 @@ test('legacy runtime identity migrates and same-core restart closes only stale v
     f.rows.get(worker.address)!.labels.ds_instance = 'foreign';
     f.setCore('isolated-core-A/pid-2');
     const healed = (await listRuntime(f.session, f.hc))!;
-    assert.ok(healed.providers['lead/1']); assert.equal(healed.providers['builder/1'], undefined);
+    assert.ok(healed.providers['advisor/1']); assert.equal(healed.providers['builder/1'], undefined);
     assert.equal(healed.views.fake.closed, true);
     assert.equal(f.rows.get(worker.address)!.labels.ds_instance, 'foreign', 'restart cleanup does not kill unowned terminals');
   } finally { f.cleanup(); }
@@ -1311,10 +1348,10 @@ test('user adapter environment flows through session creation, resume and manage
     const directory = path.join(configDir(env), 'adapters'); mkdirSync(directory, { recursive: true });
     writeFileSync(path.join(directory, 'fixture-agent.json'), JSON.stringify({ version: 1, id: 'fixture-agent', displayName: 'Fixture Agent',
       familyHint: 'fixture', isolation: 'prompt-only', binary: 'fixture-agent', install: { kind: 'manual', hint: 'fixture', login: 'fixture' },
-      argv: { base: ['fixture-agent'], modelFlag: '--model', lead: ['--prompt', '{PROMPT}'], builder: ['--prompt', '{PROMPT}'] } }));
-    const session = initSession(f.session.workspace, 'plugins', { lead: { cli: 'fixture-agent', model: 'lead-model' }, builder: { cli: 'fixture-agent', model: 'worker-model' } }, env);
+      argv: { base: ['fixture-agent'], modelFlag: '--model', advisor: ['--prompt', '{PROMPT}'], builder: ['--prompt', '{PROMPT}'] } }));
+    const session = initSession(f.session.workspace, 'plugins', { advisor: { cli: 'fixture-agent', model: 'advisor-model' }, builder: { cli: 'fixture-agent', model: 'worker-model' } }, env);
     assert.equal(loadSession(f.session.workspace, 'plugins', env).roles.builder.cli, 'fixture-agent');
-    await reconcileRole(session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(session, 'advisor', 1, f.options, f.hc);
     const worker = await reconcileRole(session, 'builder', 1, f.options, f.hc);
     assert.equal(worker.labels.ds_cli, 'fixture-agent');
     assert.deepEqual(f.starts[1].input.argv.slice(0, 3), ['fixture-agent', '--model', 'worker-model']);
@@ -1345,7 +1382,7 @@ test('Gate 2 requires the current Gate 1 and a fresh Gate 1 revokes previous con
 test('lightweight approval binds both revisions and allows just one new assignment', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const approve = () => f.decide('lightweight');
     approve();
     const id = f.handoff();
@@ -1367,7 +1404,7 @@ test('lightweight approval binds both revisions and allows just one new assignme
 test('dispatch rechecks consent after worker startup and pins the approved documents', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.handoff();
     const design = path.join(f.session.dir, '02-design.md');
@@ -1391,7 +1428,7 @@ test('dispatch rechecks consent after worker startup and pins the approved docum
 test('terminal receipts survive scrollback loss and a disappearing provider', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     for (const status of ['completed', 'failed']) {
       const id = f.handoff();
@@ -1413,7 +1450,7 @@ test('terminal receipts survive scrollback loss and a disappearing provider', as
 test('a blocked receipt can advance and cannot be downgraded by empty output', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const id = f.handoff();
     const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
@@ -1428,7 +1465,7 @@ test('a blocked receipt can advance and cannot be downgraded by empty output', a
 test('an acknowledgement error cannot undo a concurrent successful status check', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const id = f.handoff();
     const send = f.hc.sendAssignment;
@@ -1448,8 +1485,8 @@ test('oversized UTF-8 review lenses fail before startup or send', async () => {
   const f = runtimeFixture();
   try {
     f.approve();
-    f.handoff(1, 'auditor', { round: '1', lens: '审'.repeat(305), report: 'reports/r1-a1.md' });
-    await assert.rejects(dispatchAssignment(f.session, 'auditor', 1, f.options, f.hc), /bytes/i);
+    f.handoff(1, 'reviewer', { round: '1', lens: '审'.repeat(305), report: 'reports/round-1-r1.md' });
+    await assert.rejects(dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc), /bytes/i);
     assert.equal(f.starts.length, 0);
     assert.equal(f.sends.length, 0);
   } finally { f.cleanup(); }
@@ -1458,7 +1495,7 @@ test('oversized UTF-8 review lenses fail before startup or send', async () => {
 test('wrapped terminal output preserves UUID hyphens and punctuation in the summary', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const id = f.handoff();
     const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
@@ -1470,15 +1507,15 @@ test('wrapped terminal output preserves UUID hyphens and punctuation in the summ
   } finally { f.cleanup(); }
 });
 
-test('an Auditor can correct a provisional completion that lacks the assigned report', async () => {
+test('a Reviewer can correct a provisional completion that lacks the assigned report', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
-    const id = f.handoff(1, 'auditor', { round: '1', lens: 'behavior', report: 'reports/r1-a1.md' });
-    const task = await dispatchAssignment(f.session, 'auditor', 1, f.options, f.hc);
+    const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report: 'reports/round-1-r1.md' });
+    const task = await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc);
     assert.equal(task.state, 'dispatch_unknown');
-    const reply = { assignment_id: id, role: 'auditor', slot: 1, status: 'failed', summary: 'Report write failed' };
+    const reply = { assignment_id: id, role: 'reviewer', slot: 1, status: 'failed', summary: 'Report write failed' };
     f.output.set(task.provider!.address, f.output.get(task.provider!.address) + 'DSQ_RESULT ' + JSON.stringify(reply));
     const corrected = await recoverAssignment(f.session, id, f.hc);
     assert.equal(corrected.state, 'failed');
@@ -1490,7 +1527,7 @@ test('an Auditor can correct a provisional completion that lacks the assigned re
 test('parallel lightweight dispatches cannot share an approval between slots', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.handoff(1); f.handoff(2);
     f.decide('lightweight');
     const attempts = await Promise.allSettled([1, 2].map(slot => dispatchAssignment(f.session, 'builder', slot, f.options, f.hc)));
@@ -1506,7 +1543,7 @@ test('parallel lightweight dispatches cannot share an approval between slots', a
 test('a reused document snapshot with altered contents prevents dispatch', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.handoff();
     await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
@@ -1523,7 +1560,7 @@ test('design drift leaves in-flight collection intact but blocks a new UUID unti
   const f = runtimeFixture();
   try {
     f.approve();
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = f.handoff();
     const before = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
     assert.equal(before.state, 'intent');
@@ -1547,7 +1584,7 @@ test('design drift leaves in-flight collection intact but blocks a new UUID unti
 test('legacy evidence cannot authorize a fresh dispatch but a previously sent task remains recoverable', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const id = f.handoff();
     const assignment = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
@@ -1573,7 +1610,7 @@ test('legacy evidence cannot authorize a fresh dispatch but a previously sent ta
 test('unapproved files, prewarmed overrides and partial overrides fail before any new external effects', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.handoff(1, 'builder', { files: '["src/outside.ts"]' });
     await assert.rejects(dispatchAssignment(f.session, 'builder', 1, f.options, f.hc), /approved scope/);
@@ -1626,7 +1663,7 @@ test('separate processes share one writer reservation until verified terminal st
           return {ok:true}
         }};
       try {
-        await reconcileRole(s,'lead',1,opts,hc);
+        await reconcileRole(s,'advisor',1,opts,hc);
         const task=await dispatchAssignment(s,'builder',1,opts,hc);
         console.log(task.id)
       } catch(e) {
@@ -1685,7 +1722,7 @@ test('stop recovers an unacknowledged startup without touching a foreign generat
       f.rows.set('foreign', { ...created, address: 'foreign', labels: { ...created.labels, ds_instance: randomUUID() } });
       throw new Error('lost startup response');
     };
-    await assert.rejects(reconcileRole(f.session, 'lead', 1, f.options, f.hc), /lost startup/);
+    await assert.rejects(reconcileRole(f.session, 'advisor', 1, f.options, f.hc), /lost startup/);
     assert.equal(await stopManagedRoles(f.session, f.hc, true), 1);
     assert.deepEqual([...f.rows.keys()], ['foreign']);
   } finally { f.cleanup(); }
@@ -1702,7 +1739,7 @@ test('startup and terminal collection release state locks and recheck changes be
         return Reflect.apply(original, f.hc, args);
       } });
     }
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.handoff();
     const launch = f.hc.runRole;
@@ -1731,7 +1768,7 @@ test('nested workspaces share ownership, separate workspaces run in parallel', a
       writeFileSync(path.join(session.dir, 'plan.json'), JSON.stringify({ ...f.plan, workspace: session.workspace }));
       for (const gate of [1, 2] as const) confirmApproval(session, requestApproval(session, gate).id);
       writeFileSync(path.join(session.dir, 'handoffs/b1.md'), 'assignment_id: ' + randomUUID() + '\nrole: builder\nslot: 1\nfiles: ["src/slot1.ts"]\n');
-      await reconcileRole(session, 'lead', 1, f.options, f.hc);
+      await reconcileRole(session, 'advisor', 1, f.options, f.hc);
       return dispatchAssignment(session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
     };
     const work = f.session.workspace;
@@ -1748,22 +1785,22 @@ function plainAttachOptions(f: ReturnType<typeof runtimeFixture>) {
     viewerArgv: () => { throw new Error('Plain attachment must not open a frontend'); } };
 }
 
-test('plain attach refuses a foreign terminal at a reused Lead address', async () => {
+test('plain attach refuses a foreign terminal at a reused Advisor address', async () => {
   const f = runtimeFixture();
   try {
-    const { verifiedLeadAddress } = await import('../src/session.js');
-    const lead = await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    const { verifiedAdvisorAddress } = await import('../src/session.js');
+    const advisor = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const options = plainAttachOptions(f);
     assert.equal(await attachSession(f.session, options, f.hc), undefined);
-    assert.equal(await verifiedLeadAddress(f.session, f.hc), lead.address);
-    f.rows.get(lead.address)!.labels.ds_instance = randomUUID();
+    assert.equal(await verifiedAdvisorAddress(f.session, f.hc), advisor.address);
+    f.rows.get(advisor.address)!.labels.ds_instance = randomUUID();
     await assert.rejects(attachSession(f.session, options, f.hc), /ownership/);
-    await assert.rejects(verifiedLeadAddress(f.session, f.hc), /ownership/);
+    await assert.rejects(verifiedAdvisorAddress(f.session, f.hc), /ownership/);
     assert.equal((await listRuntime(f.session, f.hc))!.writer, undefined);
   } finally { f.cleanup(); }
 });
 
-function replaceLeadDuringProbe(f: ReturnType<typeof runtimeFixture>, ready: () => boolean) {
+function replaceAdvisorDuringProbe(f: ReturnType<typeof runtimeFixture>, ready: () => boolean) {
   const getTerminal = f.hc.getTerminal;
   const file = path.join(f.session.dir, 'runtime.json');
   const instance = randomUUID();
@@ -1773,7 +1810,7 @@ function replaceLeadDuringProbe(f: ReturnType<typeof runtimeFixture>, ready: () 
     if (ready()) {
       // Another writer publishes a new generation before this probe returns.
       const runtime = JSON.parse(readFileSync(file, 'utf8'));
-      runtime.providers['lead/1'].instance = instance;
+      runtime.providers['advisor/1'].instance = instance;
       writeFileSync(file, JSON.stringify(runtime));
     }
     return observed;
@@ -1781,28 +1818,28 @@ function replaceLeadDuringProbe(f: ReturnType<typeof runtimeFixture>, ready: () 
   return instance;
 }
 
-test('plain attach rechecks the Lead generation after probing outside the session lock', async () => {
+test('plain attach rechecks the Advisor generation after probing outside the session lock', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
-    const instance = replaceLeadDuringProbe(f, () => true);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const instance = replaceAdvisorDuringProbe(f, () => true);
     await assert.rejects(attachSession(f.session, plainAttachOptions(f), f.hc), /changed during attach/);
     const state = (await listRuntime(f.session, f.hc))!;
-    assert.equal(state.providers['lead/1'].instance, instance);
+    assert.equal(state.providers['advisor/1'].instance, instance);
     assert.equal(state.writer, undefined);
   } finally { f.cleanup(); }
 });
 
-test('a GUI view created during Lead replacement is retired without touching the caller', async () => {
+test('a GUI view created during Advisor replacement is retired without touching the caller', async () => {
   const f = runtimeFixture();
   try {
     const gui = guiProcessFixture(f);
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     gui.providers();
-    const instance = replaceLeadDuringProbe(f, () => gui.snapshot().serial > 0);
+    const instance = replaceAdvisorDuringProbe(f, () => gui.snapshot().serial > 0);
     await attachSession(f.session, gui.options, f.hc);
     const state = (await listRuntime(f.session, f.hc))!;
-    assert.equal(state.providers['lead/1'].instance, instance);
+    assert.equal(state.providers['advisor/1'].instance, instance);
     assert.equal(state.writer, undefined);
     assert.ok(Object.values(state.views).every(view => view.closed));
     const physical = gui.snapshot();
@@ -1811,11 +1848,11 @@ test('a GUI view created during Lead replacement is retired without touching the
   } finally { f.cleanup(); }
 });
 
-test('concurrent GUI attachments share one physical Lead view', async () => {
+test('concurrent GUI attachments share one physical Advisor view', async () => {
   const f = runtimeFixture();
   try {
     const gui = guiProcessFixture(f);
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     gui.providers();
     await Promise.all([attachSession(f.session, gui.options, f.hc), attachSession(f.session, gui.options, f.hc)]);
     const state = (await listRuntime(f.session, f.hc))!;
@@ -1828,7 +1865,7 @@ test('concurrent GUI attachments share one physical Lead view', async () => {
 test('a restored v0.3 in-flight assignment blocks another session even without a writer index', async () => {
   const f = runtimeFixture();
   try {
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const id = f.handoff();
     await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
@@ -1843,7 +1880,7 @@ test('a restored v0.3 in-flight assignment blocks another session even without a
     writeFileSync(path.join(other.dir, 'plan.json'), JSON.stringify(f.plan));
     for (const gate of [1, 2] as const) confirmApproval(other, requestApproval(other, gate).id);
     writeFileSync(path.join(other.dir, 'handoffs/b2.md'), 'assignment_id: ' + randomUUID() + '\nrole: builder\nslot: 2\nfiles: ["src/slot2.ts"]\n');
-    await reconcileRole(other, 'lead', 1, f.options, f.hc);
+    await reconcileRole(other, 'advisor', 1, f.options, f.hc);
     const dispatch = () => dispatchAssignment(other, 'builder', 2, f.options, f.hc);
     await assert.rejects(dispatch(), /Workspace busy/);
     assert.equal(f.sends.length, 1);
@@ -1863,7 +1900,7 @@ test('damaged historical sessions only block dispatch to a related workspace', a
     writeFileSync(path.join(brokenRuntime.dir, 'runtime.json'), '{');
     writeFileSync(path.join(brokenMetadata.dir, 'runtime.json'), JSON.stringify({ version: 1, assignments: {} }));
     rmSync(path.join(brokenMetadata.dir, 'session.json'));
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     f.handoff();
     const dispatch = () => dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
@@ -1889,11 +1926,11 @@ test('damaged state preserves registered worktree overrides across unrelated res
     const target = checkout('target'), unrelated = checkout('unrelated');
     f.plan.workspace = target.workspace;
     f.savePlan(); f.approve(); f.handoff();
-    await reconcileRole(f.session, 'lead', 1, f.options, f.hc);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     await dispatchAssignment(f.session, 'builder', 1, { ...f.options, cwd: target.workspace, noWait: true }, f.hc);
     writeFileSync(path.join(f.session.dir, 'runtime.json'), '{');
     rmSync(path.join(f.session.dir, 'plan.json'));
-    await reconcileRole(unrelated, 'lead', 1, f.options, f.hc);
+    await reconcileRole(unrelated, 'advisor', 1, f.options, f.hc);
     assert.equal(await reserveWorkspace(unrelated, unrelated.workspace, async () => 'ok'), 'ok');
     await assert.rejects(reserveWorkspace(target, target.workspace, async () => 'unsafe'), /Cannot verify previous workspace owner/);
   } finally { f.cleanup(); }

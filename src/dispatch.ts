@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteText, type RoleId } from './config.js';
+import { atomicWriteText, type WorkerRole } from './config.js';
+import { handoffPath, isReviewReport } from './shared/assignment-paths.js';
 import { approvedPlan, bindLightweight, type Context } from './control/approvals.js';
 import { scopedFiles } from './scope.js';
 import { sha256 } from './shared/hash.js';
@@ -16,9 +17,9 @@ function snapshot(dir: string, relative: string, contents: string): void {
   else if (!existing.isFile() || readFileSync(file, 'utf8') !== contents) throw new Error('Immutable assignment snapshot mismatch');
 }
 
-export function readHandoff(session: { dir: string; workspace: string }, role: RoleId, slot: number) {
+export function readHandoff(session: { dir: string; workspace: string }, role: WorkerRole, slot: number) {
   const dir = realpathSync(session.dir);
-  const source = `handoffs/${role === 'builder' ? 'b' : 'a'}${slot}.md`;
+  const source = handoffPath(role, slot);
   const file = path.join(dir, source);
   if (realpathSync(file) !== file || !statSync(file).isFile()) throw new Error('Handoff must be a canonical file inside this session');
   const text = readFileSync(file, 'utf8');
@@ -33,11 +34,12 @@ export function readHandoff(session: { dir: string; workspace: string }, role: R
   const scope: string[] = role === 'builder' ? JSON.parse(field('files') || 'null') : [];
   if (!Array.isArray(scope) || (role === 'builder' && !scope.length) || scope.some(file => typeof file !== 'string'
     || path.isAbsolute(file) || file.split(/[\\/]/).some(part => !part || part === '..' || part === '.'))) throw new Error('Builder handoff requires explicit relative files');
-  const report = role === 'auditor' ? field('report') : undefined;
-  const round = role === 'auditor' ? Number(field('round')) : undefined;
-  const lens = role === 'auditor' ? field('lens')?.trim() : undefined;
-  if (role === 'auditor' && (!round || !Number.isSafeInteger(round) || round < 1 || String(round) !== field('round')
-    || !lens || report !== `reports/r${round}-a${slot}.md`)) throw new Error('Auditor review fields are invalid');
+  const report = role === 'reviewer' ? field('report') : undefined;
+  const round = role === 'reviewer' ? Number(field('round')) : undefined;
+  const lens = role === 'reviewer' ? field('lens')?.trim() : undefined;
+  if (role === 'reviewer' && (!lens || String(round) !== field('round') || !isReviewReport(report, round, slot))) {
+    throw new Error('Invalid review fields. Check the round, lens and report path.');
+  }
   return { id, dir, source, file, scope, text, report, round, lens, role, slot, hash: sha256(text) };
 }
 

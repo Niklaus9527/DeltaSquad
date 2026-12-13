@@ -1,10 +1,10 @@
 {
   "name": "copilot-codex",
-  "title": "Interactive Lead",
-  "description": "Interactive Lead with specialist implementation and audit",
+  "title": "GitHub Copilot CLI + Codex CLI",
+  "description": "Claude Advisor · GPT Builder · GPT Reviewer",
   "order": 4,
   "roles": {
-    "lead": {
+    "advisor": {
       "cli": "copilot",
       "model": "claude-sonnet-4.5"
     },
@@ -12,7 +12,7 @@
       "cli": "codex",
       "model": "gpt-6.1-sol"
     },
-    "auditor": {
+    "reviewer": {
       "cli": "codex",
       "model": "gpt-6.1-terra"
     }

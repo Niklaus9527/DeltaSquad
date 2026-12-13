@@ -1,12 +1,14 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, type RoleId } from './config.js';
+import { isReviewReport } from './shared/assignment-paths.js';
 
 interface Identity {
   id: string;
   role: RoleId;
   slot: number;
   report?: string;
+  round?: number;
 }
 
 interface Receipt {
@@ -53,7 +55,7 @@ export async function collectReceipt(sessionDir: string, task: Identity, readOut
   const file = path.join(root, `result-${task.id}.json`);
   if (realpathSync(root) !== root || path.dirname(file) !== root) throw new Error('Invalid receipt directory');
   const definitive = (receipt: Receipt) => receipt.status === 'failed' ||
-    (receipt.status === 'completed' && (task.role !== 'auditor' || reportMatches(sessionDir, task)));
+    (receipt.status === 'completed' && (task.role !== 'reviewer' || reportMatches(sessionDir, task)));
   const saved = storedReceipt(file, task);
   if (saved && definitive(saved)) return saved;
   const reply = terminalReceipt(await readOutput(), task);
@@ -67,7 +69,7 @@ export async function collectReceipt(sessionDir: string, task: Identity, readOut
 }
 
 export function reportMatches(sessionDir: string, task: Identity): boolean {
-  if (!task.report || !/^reports\/r[1-9]\d*-a[1-9]\d?\.md$/.test(task.report)) return false;
+  if (!isReviewReport(task.report, task.round, task.slot)) return false;
   const file = path.join(realpathSync(sessionDir), task.report);
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file) return false;
   return readFileSync(file, 'utf8').includes(task.id);

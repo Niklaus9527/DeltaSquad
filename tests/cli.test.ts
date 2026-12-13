@@ -16,7 +16,7 @@ function fixture(project = 'project') {
     XDG_STATE_HOME: path.join(root, 'state'), XDG_RUNTIME_DIR: path.join(root, 'runtime'),
     APPDATA: path.join(root, 'config'), LOCALAPPDATA: path.join(root, 'state'),
     PATH: `${bin}${path.delimiter}${process.env.PATH}`, DSQ_TEST_STATE: path.join(root, 'workers.json'),
-    DSQ_TEST_LEAD: path.join(root, 'lead.json'), DSQ_TEST_CALLS: path.join(root, 'calls.jsonl'),
+    DSQ_TEST_ADVISOR: path.join(root, 'advisor.json'), DSQ_TEST_CALLS: path.join(root, 'calls.jsonl'),
     DSQ_TEST_ATTACH_PID: path.join(root, 'attach.pid'), DSQ_TEST_CORE_PID: String(process.pid) };
   for (const key of ['CODEX_HOME', 'HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_WORKSPACE_ID', 'HERDR_SESSION',
     'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_PARENT', 'DELTASQUAD_ROLE', 'DELTASQUAD_SESSION',
@@ -55,7 +55,7 @@ switch (args[0]) {
   case 'run': {
     result = {address: 't' + Date.now(), cwd: value('--cwd'), labels, state: 'running', status: 'idle', pid: 1, exit_code: null};
     terminals.push(result); save();
-    if (labels.ds_role === 'lead') {
+    if (labels.ds_role === 'advisor') {
       let command = args.slice(args.indexOf('--') + 1);
       const environment = {...process.env};
       if (command[0] === 'env') {
@@ -70,7 +70,7 @@ switch (args[0]) {
         Object.assign(environment, JSON.parse(command[boundary - 1]));
         command = command.slice(boundary + 1);
       }
-      fs.writeFileSync(process.env.DSQ_TEST_LEAD, JSON.stringify({argv: command.slice(1), env: environment}));
+      fs.writeFileSync(process.env.DSQ_TEST_ADVISOR, JSON.stringify({argv: command.slice(1), env: environment}));
     }
     break;
   }
@@ -83,10 +83,10 @@ switch (args[0]) {
   case 'send': {
     const message = JSON.parse(args.at(-1));
     if (message.result_file) throw new Error('Worker cannot write outside its sandbox');
-    if (message.role === 'auditor') {
+    if (message.role === 'reviewer') {
       const {assignment_id, candidateId, slot, round, lens} = message;
       if (!candidateId) throw new Error('Unbound review');
-      fs.writeFileSync(require('node:path').join(process.env.DSQ_TEST_AUDIT_ROOT, message.report),
+      fs.writeFileSync(require('node:path').join(process.env.DSQ_TEST_REVIEW_ROOT, message.report),
         'DSQ_REVIEW ' + JSON.stringify({assignment_id, candidateId, slot, round, lens, findings: []}));
     }
     if (!process.env.DSQ_TEST_NO_RESULT) fs.writeFileSync(file + '.reply-' + args.at(-2), 'DSQ_RESULT ' +
@@ -113,7 +113,7 @@ if (['models', 'debug models'].includes(args.join(' '))) {
     console.log(JSON.stringify({models: ['only-visible']}));
   }
 } else {
-  fs.writeFileSync(process.env.DSQ_TEST_LEAD, JSON.stringify({argv:args,env:process.env}));
+  fs.writeFileSync(process.env.DSQ_TEST_ADVISOR, JSON.stringify({argv:args,env:process.env}));
 }
 `);
   const cli = path.resolve('dist/cli.js');
@@ -127,12 +127,86 @@ if (['models', 'debug models'].includes(args.join(' '))) {
   }
   function start(id = 'task', ...args: string[]) {
     ok('start', id, ...args);
-    const lead = JSON.parse(readFileSync(env.DSQ_TEST_LEAD!, 'utf8'));
-    return { lead, dir: String(lead.env.DELTASQUAD_SESSION_DIR) };
+    const advisor = JSON.parse(readFileSync(env.DSQ_TEST_ADVISOR!, 'utf8'));
+    return { advisor, dir: String(advisor.env.DELTASQUAD_SESSION_DIR) };
   }
   function terminals(): { address: string; labels: Record<string, string> }[] { return JSON.parse(readFileSync(env.DSQ_TEST_STATE!, 'utf8')); }
   return { root, env, cli, workspace, run, ok, calls, start, terminals, clean: () => rmSync(root, { recursive: true, force: true }) };
 }
+
+test('role names match across CLI help, session overrides, workers and the review plan', () => {
+  const f = fixture();
+  try {
+    const help = f.ok('--help').stdout;
+    for (const label of ['α Advisor', 'β Builder', 'γ Reviewer']) assert.ok(help.includes(label), label);
+    const start = f.ok('start', '--help').stdout;
+    for (const role of ['advisor', 'builder', 'reviewer']) {
+      for (const field of ['cli', 'model']) assert.ok(start.includes(`--${role}-${field}`));
+    }
+    assert.match(f.ok('stop', '--help').stdout, /--include-advisor/);
+    f.ok('setup', '--preset', 'agy-codex', '--yes');
+    const { advisor, dir } = f.start('task', '--advisor-cli', 'codex', '--advisor-model', 'plan-model',
+      '--reviewer-cli', 'claude', '--reviewer-model', 'review-model', '--with', 'reviewer=1');
+    assert.equal(advisor.env.DELTASQUAD_ROLE, 'advisor');
+    const { roles } = JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8'));
+    assert.deepEqual(Object.keys(roles).sort(), ['advisor', 'builder', 'reviewer']);
+    assert.equal(roles.advisor.model, 'plan-model');
+    const plan = JSON.parse(readFileSync(path.join(dir, 'plan.json'), 'utf8'));
+    assert.deepEqual(Object.keys(plan.roles).sort(), ['builder', 'reviewer']);
+    assert.equal(plan.roles.reviewer.cli, 'claude');
+    assert.equal(plan.roles.reviewer.model, 'review-model');
+    const workers = JSON.parse(f.ok('worker', 'list', '--session', 'task', '--role', 'reviewer').stdout);
+    assert.equal(workers.length, 1);
+    assert.equal(workers[0].labels.ds_role, 'reviewer');
+    const calls = f.calls();
+    for (const args of [
+      ['start', 'task', '--lead-cli', 'codex'],
+      ['start', 'task', '--lead-model', 'old'],
+      ['start', 'task', '--auditor-cli', 'claude'],
+      ['start', 'task', '--auditor-model', 'old'],
+      ['start', 'task', '--with', 'auditor=1'],
+      ['worker', 'list', '--session', 'task', '--role', 'auditor'],
+      ['dispatch', '--session', 'task', '--role', 'auditor'],
+      ['resume', 'task', '--confirm-legacy-lead-stopped'],
+      ['stop', 'task', '--include-lead'],
+    ]) {
+      const result = f.run(...args);
+      assert.notEqual(result.status, 0, args.join(' '));
+      assert.match(result.stderr, /unknown option|builder.*reviewer/i);
+    }
+    assert.deepEqual(f.calls(), calls, 'obsolete options must not contact Core');
+  } finally { f.clean(); }
+});
+
+test('mixed role schemas keep historical sessions untouched and never redirect an implicit command', () => {
+  const f = fixture();
+  try {
+    f.ok('setup', '--preset', 'agy-codex', '--yes');
+    const { dir } = f.start('current', '--with', 'builder=1');
+    const other = path.join(path.dirname(dir), 'previous');
+    mkdirSync(other);
+    const data = JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8'));
+    const { advisor, builder, reviewer } = data.roles;
+    const metadata = path.join(other, 'session.json');
+    const old = { ...data, sessionId: 'previous', roles: { lead: advisor, builder, auditor: reviewer } };
+    writeFileSync(metadata, JSON.stringify({ ...old, updatedAt: '2000-01-01T00:00:00.000Z' }));
+    f.ok('start', '--last');
+    assert.equal(JSON.parse(f.ok('status', '--json').stdout).sessionId, 'current');
+    const latest = JSON.stringify({ ...old, updatedAt: '2099-01-01T00:00:00.000Z' });
+    writeFileSync(metadata, latest);
+    const calls = f.calls();
+    for (const args of [['start', '--last'], ['stop'], ['worker', 'stop'], ['status', '--local']]) {
+      const result = f.run(...args);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /previous role schema/);
+    }
+    assert.deepEqual(f.calls(), calls);
+    f.ok('stop', '--all');
+    assert.deepEqual(f.terminals().map(t => t.labels.ds_role), ['advisor']);
+    assert.equal(readFileSync(metadata, 'utf8'), latest);
+    f.ok('stop', 'current', '--include-advisor');
+  } finally { f.clean(); }
+});
 
 test('implicit commands never fall back to another session when metadata is damaged', () => {
   const f = fixture();
@@ -156,19 +230,19 @@ test('implicit commands never fall back to another session when metadata is dama
     assert.deepEqual(f.calls(), calls);
     assert.equal(readFileSync(path.join(dir, 'session.json'), 'utf8'), original);
     assert.equal(JSON.parse(f.ok('sessions', '--json').stdout).length, 1);
-    f.ok('stop', 'first', '--include-lead');
+    f.ok('stop', 'first', '--include-advisor');
   } finally { f.clean(); }
 });
 
 test('M11 compiled commands, override inheritance, fail-closed behavior and isolation', () => {
   const f = fixture();
   try {
-    const setup = f.ok('setup', '--preset', 'agy-codex', '--yes'); assert.match(setup.stdout, /α Lead/);
+    const setup = f.ok('setup', '--preset', 'agy-codex', '--yes'); assert.match(setup.stdout, /α Advisor/);
     const doctor = f.ok('doctor');
-    assert.match(doctor.stdout, /os-sandbox/); assert.match(doctor.stdout, /models from different providers/); assert.match(doctor.stdout, /can share one CLI/); assert.match(doctor.stdout, /Lead:/);
+    assert.match(doctor.stdout, /os-sandbox/); assert.match(doctor.stdout, /models from different providers/); assert.match(doctor.stdout, /can share one CLI/); assert.match(doctor.stdout, /Advisor:/);
     assert.notEqual(f.run('doctor', 'unexpected-dir').status, 0);
-    const { lead, dir } = f.start('task', '--with', 'builder=1,auditor=1', '--builder-model', 'persisted model');
-    assert.ok(lead.env.DELTASQUAD_DSQ_BIN.includes(f.cli)); assert.match(lead.argv.join(' '), /worker/);
+    const { advisor, dir } = f.start('task', '--with', 'builder=1,reviewer=1', '--builder-model', 'persisted model');
+    assert.ok(advisor.env.DELTASQUAD_DSQ_BIN.includes(f.cli)); assert.match(advisor.argv.join(' '), /worker/);
     const metadataPath = path.join(dir, 'session.json');
     assert.equal(JSON.parse(readFileSync(metadataPath, 'utf8')).roles.builder.model, 'persisted model');
     const before = readFileSync(metadataPath, 'utf8');
@@ -179,7 +253,7 @@ test('M11 compiled commands, override inheritance, fail-closed behavior and isol
     assert.notEqual(f.run('start', '../escape').status, 0);
     f.ok('worker', 'start', '--session', 'task', '--role', 'builder'); assert.equal(f.terminals().length, 3);
     const listed = JSON.parse(f.ok('worker', 'list', '--session', 'task').stdout);
-    const live = f.terminals().filter(item => item.labels.ds_role !== 'lead'); assert.equal(listed.length, 2);
+    const live = f.terminals().filter(item => item.labels.ds_role !== 'advisor'); assert.equal(listed.length, 2);
     for (const terminal of live) {
       const row = listed.find((item: { address: string }) => item.address === terminal.address);
       assert.ok(row, `worker list missing ${terminal.address}`); assert.equal(row.state, 'running'); assert.equal(row.labels.ds_role, terminal.labels.ds_role);
@@ -188,7 +262,7 @@ test('M11 compiled commands, override inheritance, fail-closed behavior and isol
     const brief = f.ok('status', 'task').stdout;
     assert.match(brief, /Session dir:/);
     assert.match(brief, /Next:/);
-    assert.match(brief, /α Lead · task @ project/);
+    assert.match(brief, /α Advisor · task @ project/);
     assert.doesNotMatch(brief, /provider_start|ds_instance|Approved scope:/);
     assert.doesNotMatch(brief, /identity mismatch/);
     const terminals = f.terminals();
@@ -200,12 +274,12 @@ test('M11 compiled commands, override inheritance, fail-closed behavior and isol
     const status = f.ok('status', 'task', '--details');
     assert.match(status.stdout, /provider_start/);
     for (const terminal of f.terminals()) { assert.ok(status.stdout.includes(terminal.address)); assert.ok(status.stdout.includes(terminal.labels.ds_role)); }
-    assert.match(status.stdout, /α Lead · task @ project/); assert.match(status.stdout, /β Builder 1 · task @ project/);
+    assert.match(status.stdout, /α Advisor · task @ project/); assert.match(status.stdout, /β Builder 1 · task @ project/);
     f.ok('attach', 'task'); assert.notEqual(f.run('dispatch', '--session', 'task', '--role', 'builder').status, 0);
-    assert.notEqual(f.run('stop', '--include-lead').status, 0); f.ok('status', '--all');
+    assert.notEqual(f.run('stop', '--include-advisor').status, 0); f.ok('status', '--all');
     f.ok('worker', 'stop', '--session', 'task', '--role', 'builder'); assert.equal(f.terminals().length, 2);
     f.ok('stop', 'task'); assert.equal(f.terminals().length, 1);
-    f.ok('start', '--last'); f.ok('stop', 'task', '--include-lead'); assert.equal(f.terminals().length, 0);
+    f.ok('start', '--last'); f.ok('stop', 'task', '--include-advisor'); assert.equal(f.terminals().length, 0);
     assert.equal(existsSync(path.join(f.workspace, '.workflow')), false);
     for (const dir of ['.claude', '.codex', '.gemini', '.copilot']) assert.equal(existsSync(path.join(f.root, dir)), false);
   } finally { f.clean(); }
@@ -219,29 +293,29 @@ test('M11 sessions and ls discover current/all workspaces with JSON and clear em
     f.ok('setup', '--preset', 'agy-codex', '--yes'); f.start();
     const rows = JSON.parse(f.ok('sessions', '--json').stdout);
     assert.equal(rows.length, 1); assert.equal(rows[0].sessionId, 'task'); assert.equal(rows[0].live, true);
-    assert.deepEqual(rows[0].liveRoles, ['lead/1']);
+    assert.deepEqual(rows[0].liveRoles, ['advisor/1']);
     const text = f.ok('ls').stdout;
-    assert.match(text, /task.*live.*lead\/1/); assert.match(text, /agy\/codex\/codex/); assert.ok(text.includes(rows[0].updatedAt));
+    assert.match(text, /task.*live.*advisor\/1/); assert.match(text, /agy\/codex\/codex/); assert.ok(text.includes(rows[0].updatedAt));
     const other = path.join(f.root, 'other'); mkdirSync(other); f.ok('start', 'elsewhere', '--dir', other);
     assert.equal(JSON.parse(f.ok('sessions', '--json').stdout).length, 1);
     const all = JSON.parse(f.ok('sessions', '--all', '--json').stdout);
     assert.equal(all.length, 2); assert.deepEqual(all.map((row: { sessionId: string }) => row.sessionId).sort(), ['elsewhere', 'task']);
     assert.ok(f.ok('ls', '--all').stdout.includes(other));
-    f.ok('stop', 'task', '--include-lead'); assert.match(f.ok('sessions').stdout, /task.*stopped/);
+    f.ok('stop', 'task', '--include-advisor'); assert.match(f.ok('sessions').stdout, /task.*stopped/);
   } finally { f.clean(); }
 });
 
-test('M11 resume restores explicit sessions, rejects non-TTY selection and confirms legacy Lead shutdown', () => {
+test('M11 resume restores explicit sessions, rejects non-TTY selection and confirms legacy Advisor shutdown', () => {
   const f = fixture();
   try {
     assert.match(f.run('resume').stderr, /No sessions.*run dsq start/);
     f.ok('setup', '--preset', 'agy-codex', '--yes'); const { dir } = f.start();
     assert.match(f.run('resume').stderr, /Specify a session ID.*dsq sessions/);
-    f.ok('stop', 'task', '--include-lead'); assert.equal(f.terminals().length, 0);
+    f.ok('stop', 'task', '--include-advisor'); assert.equal(f.terminals().length, 0);
     assert.match(f.ok('resume', 'task').stdout, /Session: task\nSession dir:/); assert.equal(f.terminals().length, 1);
-    f.ok('stop', 'task', '--include-lead'); unlinkSync(path.join(dir, 'runtime.json'));
-    assert.match(f.run('resume', 'task').stderr, /--confirm-legacy-lead-stopped/); assert.equal(f.terminals().length, 0);
-    f.ok('resume', 'task', '--confirm-legacy-lead-stopped'); assert.equal(f.terminals().length, 1);
+    f.ok('stop', 'task', '--include-advisor'); unlinkSync(path.join(dir, 'runtime.json'));
+    assert.match(f.run('resume', 'task').stderr, /--confirm-legacy-advisor-stopped/); assert.equal(f.terminals().length, 0);
+    f.ok('resume', 'task', '--confirm-legacy-advisor-stopped'); assert.equal(f.terminals().length, 1);
   } finally { f.clean(); }
 });
 
@@ -252,10 +326,10 @@ test('M11 attach without a name selects the latest live session and rejects a st
     f.ok('setup', '--preset', 'agy-codex', '--yes'); f.start('older'); f.start('newer');
     const newerAddress = f.terminals().find(row => row.labels.ds_session === 'newer')!.address;
     f.ok('attach'); assert.equal(f.calls().filter(row => row[0] === 'attach').at(-1)!.at(-1), newerAddress);
-    f.ok('stop', 'newer', '--include-lead');
+    f.ok('stop', 'newer', '--include-advisor');
     const olderAddress = f.terminals().find(row => row.labels.ds_session === 'older')!.address;
     f.ok('attach'); assert.equal(f.calls().filter(row => row[0] === 'attach').at(-1)!.at(-1), olderAddress);
-    f.ok('stop', 'older', '--include-lead'); assert.match(f.run('attach').stderr, /(?:Specify|specify|<session>|No live)/);
+    f.ok('stop', 'older', '--include-advisor'); assert.match(f.run('attach').stderr, /(?:Specify|specify|<session>|No live)/);
   } finally { f.clean(); }
 });
 
@@ -308,7 +382,7 @@ test('M11 approval requests bind exact documents and refuse scripted, managed or
       const nonInteractive = attempt();
       assert.notEqual(nonInteractive.status, 0);
       assert.match(nonInteractive.stderr, /interactive|TTY|terminal/i);
-      f.env.DELTASQUAD_ROLE = 'lead';
+      f.env.DELTASQUAD_ROLE = 'advisor';
       const managed = attempt();
       delete f.env.DELTASQUAD_ROLE;
       assert.notEqual(managed.status, 0);
@@ -334,15 +408,15 @@ test('M11 approval requests bind exact documents and refuse scripted, managed or
   } finally { f.clean(); }
 });
 
-test('M11 records current checks and auditor evidence, then invalidates Gate 3 on edits', () => {
+test('M11 records current checks and reviewer evidence, then invalidates Gate 3 on edits', () => {
   const f = fixture();
   try {
     f.ok('setup', '--preset', 'agy-codex', '--yes'); const { dir } = f.start();
     const control = approvalFixture(f, dir);
     control.approve(1); control.approve(2);
-    const task = (role: 'builder' | 'auditor', fields: string) => {
+    const task = (role: 'builder' | 'reviewer', fields: string) => {
       const id = randomUUID();
-      writeFileSync(path.join(dir, 'handoffs', role === 'builder' ? 'b1.md' : 'a1.md'),
+      writeFileSync(path.join(dir, 'handoffs', role === 'builder' ? 'b1.md' : 'r1.md'),
         `assignment_id: ${id}\nrole: ${role}\nslot: 1\n${fields}\n\nCheck the fixture.\n`);
       const result = JSON.parse(f.ok('dispatch', '--session', 'task', '--role', role).stdout);
       assert.equal(result.id, id);
@@ -365,8 +439,8 @@ test('M11 records current checks and auditor evidence, then invalidates Gate 3 o
     f.ok('record-checks', '--session', 'task', '--file', 'checks.json');
     assert.equal(control.status().delivery.checks[0].status, 'passed');
     assert.equal(control.status().delivery.ready, false);
-    f.env.DSQ_TEST_AUDIT_ROOT = dir;
-    const review = task('auditor', 'round: 1\nlens: behavior\nreport: reports/r1-a1.md');
+    f.env.DSQ_TEST_REVIEW_ROOT = dir;
+    const review = task('reviewer', 'round: 1\nlens: behavior\nreport: reports/round-1-r1.md');
     assert.equal(review.candidateId, candidate.id);
     assert.equal(control.status().delivery.ready, true);
     control.approve(3);
@@ -391,7 +465,7 @@ test('M11 records current checks and auditor evidence, then invalidates Gate 3 o
     writeFileSync(path.join(dir, 'checks.json'), JSON.stringify(record));
     f.ok('record-checks', '--session', 'task', '--file', 'checks.json');
     assert.equal(control.status().delivery.ready, false);
-    const followUp = task('auditor', 'round: 2\nlens: behavior\nreport: reports/r2-a1.md');
+    const followUp = task('reviewer', 'round: 2\nlens: behavior\nreport: reports/round-2-r1.md');
     assert.equal(followUp.candidateId, second.id);
     control.approve(3);
     const accepted = control.status();
@@ -491,7 +565,7 @@ test('approval instructions keep the active CLI and quote the actual workspace f
   const f = fixture("Delta's project $demo");
   try {
     f.ok('setup', '--preset', 'agy-codex', '--yes');
-    const { dir, lead } = f.start();
+    const { dir, advisor } = f.start();
     const control = approvalFixture(f, dir);
     const result = spawnSync(process.execPath, [f.cli, 'request-approval', '--session', 'task', '--gate', '1', '--dir', f.workspace],
       { env: f.env, cwd: f.root, shell: false, encoding: 'utf8' });
@@ -500,7 +574,7 @@ test('approval instructions keep the active CLI and quote the actual workspace f
     const escape = process.platform === 'win32' ? "''" : "'\"'\"'";
     const dirArg = "'" + control.ctx.workspace.replaceAll("'", escape) + "'";
     const command = result.stdout.trim().split('\n').at(-1)!;
-    assert.equal(command, lead.env.DELTASQUAD_DSQ_BIN + ' approve --session task --request ' + id + ' --dir ' + dirArg);
+    assert.equal(command, advisor.env.DELTASQUAD_DSQ_BIN + ' approve --session task --request ' + id + ' --dir ' + dirArg);
     assert.ok(command.includes(f.cli));
     if (process.platform === 'win32') assert.ok(command.startsWith("& '"));
   } finally { f.clean(); }
@@ -512,8 +586,8 @@ test('model preflight covers resume, prewarm and effective dispatch without prob
     f.ok('setup', '--preset', 'agy-codex', '--yes');
     const log = path.join(f.root, 'queries');
     f.env.DSQ_TEST_CATALOG_LOG = log;
-    const { dir } = f.start('task', '--lead-model', 'lead-model');
-    assert.match(f.ok('resume', 'task').stderr, /lead-model/);
+    const { dir } = f.start('task', '--advisor-model', 'advisor-model');
+    assert.match(f.ok('resume', 'task').stderr, /advisor-model/);
     const workerArgs = ['--session', 'task', '--role', 'builder'];
     assert.match(f.ok('worker', 'start', ...workerArgs, '--model', 'override-model').stderr, /override-model/);
     const control = approvalFixture(f, dir);

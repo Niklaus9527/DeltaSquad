@@ -8,7 +8,7 @@ import { canonicalWorkspace, configDir, type DeclarativeAdapterManifest } from '
 import { diagnostics, modelWarnings, roleModelWarning } from '../src/doctor.js';
 import { tokenizeCommand } from '../src/adapters/custom.js';
 import { tomlQuote } from '../src/adapters/codex.js';
-const req = (changes: Partial<BuildRequest> = {}): BuildRequest => ({ role: 'auditor', mode: 'worker', writeScope: 'report_dir', model: 'selected model', prompt: 'read source; report only', cwd: '/work tree', workspaceDir: '/work tree', sessionId: 'session-1', sessionDir: '/state/session-1', reportDir: '/state/session-1/reports', contractPath: '/roles/auditor.md', dsqCommand: 'node /tool/cli.js', ...changes });
+const req = (changes: Partial<BuildRequest> = {}): BuildRequest => ({ role: 'reviewer', mode: 'worker', writeScope: 'report_dir', model: 'selected model', prompt: 'read source; report only', cwd: '/work tree', workspaceDir: '/work tree', sessionId: 'session-1', sessionDir: '/state/session-1', reportDir: '/state/session-1/reports', contractPath: '/roles/reviewer.md', dsqCommand: 'node /tool/cli.js', ...changes });
 const valueAfter = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
 function executable(root: string, binary: string, source = 'process.exit(0);'): string {
@@ -85,15 +85,15 @@ test('registry rejects unknown CLI and exposes orthogonal capabilities', () => {
     assert.equal(built.env.DELTASQUAD_PROJECT_DIR, '/work tree');
     assert.equal(built.env.DELTASQUAD_SESSION, 'session-1');
     assert.equal(built.env.DELTASQUAD_DSQ_BIN, 'node /tool/cli.js');
-    assert.equal(built.env.DELTASQUAD_ROLE_CONTRACT, '/roles/auditor.md');
+    assert.equal(built.env.DELTASQUAD_ROLE_CONTRACT, '/roles/reviewer.md');
   }
 });
-for (const role of ['lead', 'builder', 'auditor'] as const) test(`agy ${role} uses only CLI flags with auditor plan mode`, () => {
-  const built = adapters.agy.build(req({ role, mode: role === 'lead' ? 'lead' : 'worker', writeScope: role === 'auditor' ? 'report_dir' : 'workspace' }));
+for (const role of ['advisor', 'builder', 'reviewer'] as const) test(`agy ${role} uses only CLI flags with reviewer plan mode`, () => {
+  const built = adapters.agy.build(req({ role, mode: role === 'advisor' ? 'advisor' : 'worker', writeScope: role === 'reviewer' ? 'report_dir' : 'workspace' }));
   assert.equal(built.argv[0], 'agy');
   assert.equal(valueAfter(built.argv, '--model'), 'selected model');
-  assert.equal(built.argv.includes('--mode'), role === 'auditor');
-  if (role === 'auditor') assert.equal(valueAfter(built.argv, '--mode'), 'plan');
+  assert.equal(built.argv.includes('--mode'), role === 'reviewer');
+  if (role === 'reviewer') assert.equal(valueAfter(built.argv, '--mode'), 'plan');
   assert.equal(valueAfter(built.argv, '--prompt-interactive'), req().prompt);
   assert.ok(!built.argv.some(v => /settings/.test(v)));
 });
@@ -109,10 +109,10 @@ test('agy builds across all roles create no files in isolated HOME or XDG direct
   try {
     Object.assign(process.env, isolated);
     assert.deepEqual(readdirSync(root), []);
-    for (const role of ['lead', 'builder', 'auditor'] as const) {
+    for (const role of ['advisor', 'builder', 'reviewer'] as const) {
       adapters.agy.build(req({
-        role, mode: role === 'lead' ? 'lead' : 'worker',
-        writeScope: role === 'lead' ? 'session_dir' : role === 'builder' ? 'workspace' : 'report_dir',
+        role, mode: role === 'advisor' ? 'advisor' : 'worker',
+        writeScope: role === 'advisor' ? 'session_dir' : role === 'builder' ? 'workspace' : 'report_dir',
         cwd: root, workspaceDir: root, sessionDir: path.join(root, 'session'),
         reportDir: path.join(root, 'session', 'reports'),
       }));
@@ -134,16 +134,16 @@ test('agy model discovery deduplicates and pins recommendations, failing gracefu
     writeFileSync(script, 'console.log("Gemini 4 Neon (High)\\nDiscovered model\\nDiscovered model");');
     writeFileSync(path.join(root, shim), process.platform === 'win32' ? '@ECHO off\r\n"%dp0%\\models.cjs" %*\r\n' : `#!/usr/bin/env node\nconsole.log("Gemini 4 Neon (High)\\nDiscovered model\\nDiscovered model");\n`, { mode: 0o755 });
     process.env.PATH = root + path.delimiter + path.dirname(process.execPath);
-    const models = await adapters.agy.listModels('lead');
+    const models = await adapters.agy.listModels('advisor');
     assert.equal(models[0].value, 'Gemini 4 Neon (High)');
     assert.equal(models.filter(m => m.value === 'Discovered model').length, 1);
     assert.equal(models.filter(m => m.value === models[0].value).length, 1);
     process.env.PATH = root + path.sep + 'absent';
-    assert.equal((await adapters.agy.listModels('lead'))[0].value, 'Gemini 4 Neon (High)');
+    assert.equal((await adapters.agy.listModels('advisor'))[0].value, 'Gemini 4 Neon (High)');
   } finally { process.env.PATH = oldPath; rmSync(root, { recursive: true, force: true }); }
 });
-for (const role of ['lead', 'builder', 'auditor'] as const) test(`codex ${role} has explicit sandbox, prompt injection and cwd`, () => {
-  const built = adapters.codex.build(req({ role, mode: role === 'lead' ? 'lead' : 'worker', writeScope: role === 'auditor' ? 'report_dir' : 'workspace' }));
+for (const role of ['advisor', 'builder', 'reviewer'] as const) test(`codex ${role} has explicit sandbox, prompt injection and cwd`, () => {
+  const built = adapters.codex.build(req({ role, mode: role === 'advisor' ? 'advisor' : 'worker', writeScope: role === 'reviewer' ? 'report_dir' : 'workspace' }));
   assert.deepEqual(built.argv.slice(0, 3), ['codex', '--no-daemon', '--no-alt-screen']);
   assert.equal(valueAfter(built.argv, '-s'), 'workspace-write');
   assert.equal(valueAfter(built.argv, '-a'), 'on-request');
@@ -151,9 +151,9 @@ for (const role of ['lead', 'builder', 'auditor'] as const) test(`codex ${role} 
   assert.ok(built.argv.includes('check_for_update_on_startup=false'));
   assert.ok(built.argv.includes(`developer_instructions=${tomlQuote(req().prompt)}`));
   assert.equal(valueAfter(built.argv, '-m'), 'selected model');
-  assert.equal(built.cwd, role === 'auditor' ? req().reportDir : req().cwd);
-  if (role === 'auditor') assert.equal(valueAfter(built.argv, '-C'), req().reportDir);
-  if (role === 'lead') assert.equal(built.argv.at(-1), req().prompt);
+  assert.equal(built.cwd, role === 'reviewer' ? req().reportDir : req().cwd);
+  if (role === 'reviewer') assert.equal(valueAfter(built.argv, '-C'), req().reportDir);
+  if (role === 'advisor') assert.equal(built.argv.at(-1), req().prompt);
 });
 test('codex readonly and empty model remain explicit without empty model argv', () => {
   const built = adapters.codex.build(req({ writeScope: 'readonly', model: '' }));
@@ -175,29 +175,29 @@ test('codex cache lookup is read only, handles both schemas and malformed files'
     writeFileSync(cache, content);
     const builder = await adapters.codex.listModels('builder', env);
     assert.equal(builder[0].value, 'gpt-6.1-sol');
-    assert.equal((await adapters.codex.listModels('auditor', env))[0].value, 'gpt-6.1-terra');
+    assert.equal((await adapters.codex.listModels('reviewer', env))[0].value, 'gpt-6.1-terra');
     assert.equal(builder.filter(m => m.value === 'gpt-6.1-sol').length, 1);
     assert.ok(builder.some(m => m.value === 'cached-model'));
     assert.equal(readFileSync(cache, 'utf8'), content);
     writeFileSync(cache, JSON.stringify([{ id: 'top-level' }]));
-    assert.ok((await adapters.codex.listModels('lead', env)).some(m => m.value === 'top-level'));
+    assert.ok((await adapters.codex.listModels('advisor', env)).some(m => m.value === 'top-level'));
     writeFileSync(cache, '{');
-    assert.ok((await adapters.codex.listModels('lead', env)).length >= 2);
+    assert.ok((await adapters.codex.listModels('advisor', env)).length >= 2);
     rmSync(cache);
-    assert.ok((await adapters.codex.listModels('lead', env)).length >= 2);
+    assert.ok((await adapters.codex.listModels('advisor', env)).length >= 2);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
-for (const role of ['lead', 'builder', 'auditor'] as const) test(`claude ${role} has scope-specific tool policy`, () => {
-  const built = adapters.claude.build(req({ role, mode: role === 'lead' ? 'lead' : 'worker', writeScope: role === 'auditor' ? 'report_dir' : role === 'lead' ? 'session_dir' : 'workspace', reportDir: 'C:\\state\\reports' }));
+for (const role of ['advisor', 'builder', 'reviewer'] as const) test(`claude ${role} has scope-specific tool policy`, () => {
+  const built = adapters.claude.build(req({ role, mode: role === 'advisor' ? 'advisor' : 'worker', writeScope: role === 'reviewer' ? 'report_dir' : role === 'advisor' ? 'session_dir' : 'workspace', reportDir: 'C:\\state\\reports' }));
   assert.equal(valueAfter(built.argv, '--append-system-prompt'), req().prompt);
-  if (role === 'auditor') {
+  if (role === 'reviewer') {
     assert.equal(valueAfter(built.argv, '--disallowedTools'), 'NotebookEdit');
     const tools = valueAfter(built.argv, '--allowedTools');
     assert.ok(tools.includes('Write(C:/state/reports/**)'));
     assert.ok(tools.includes('Edit(C:/state/reports/**)'));
     assert.ok(!tools.includes('Bash(*)'));
   }
-  if (role === 'lead') {
+  if (role === 'advisor') {
     const tools = valueAfter(built.argv, '--allowedTools');
     assert.ok(tools.includes('Bash(hc *)'));
     assert.ok(tools.includes(`Write(${req().sessionDir}/**)`));
@@ -210,7 +210,7 @@ test('claude readonly denies every write tool', () => {
   assert.ok(!valueAfter(built.argv, '--allowedTools').includes('Write('));
   assert.ok(!built.argv.includes('--model'));
 });
-for (const parent of [undefined, 't12', 'remote/t12', 'bad id', '*', 't1;rm', '']) test(`copilot auditor parent policy ${String(parent)}`, () => {
+for (const parent of [undefined, 't12', 'remote/t12', 'bad id', '*', 't1;rm', '']) test(`copilot reviewer parent policy ${String(parent)}`, () => {
   const built = adapters.copilot.build(req({ parentTerminalId: parent }));
   assert.equal(valueAfter(built.argv, '--mode'), 'interactive');
   assert.equal(valueAfter(built.argv, '--add-dir'), req().reportDir);
@@ -221,7 +221,7 @@ for (const parent of [undefined, 't12', 'remote/t12', 'bad id', '*', 't1;rm', ''
   assert.ok(!built.argv.some(v => v.includes('hc send:*')));
   assert.equal(valueAfter(built.argv, '-i'), req().prompt);
 });
-test('copilot builder does not receive auditor grants', () => {
+test('copilot builder does not receive reviewer grants', () => {
   const built = adapters.copilot.build(req({ role: 'builder', writeScope: 'workspace', model: '' }));
   assert.ok(!built.argv.some(v => v.startsWith('--allow-tool')));
   assert.ok(!built.argv.includes('--model'));
@@ -287,8 +287,8 @@ function manifest(changes: Partial<DeclarativeAdapterManifest> = {}): Declarativ
     models: ['sample-1', 'sample-2', 'sample-1'],
     auth: { args: ['auth', 'status'], requiredPattern: 'sign in required' },
     argv: { base: ['sample-agent', '--workspace={WORKSPACE_DIR}', '{CWD}', '{SESSION_DIR}', '{REPORT_DIR}'],
-      modelFlag: '--model', lead: ['--lead', '{PROMPT}'], builder: ['--build', '{PROMPT}'],
-      auditor: ['--audit', '{PROMPT}'], readonly: ['--readonly', '{PROMPT}'] },
+      modelFlag: '--model', advisor: ['--advisor', '{PROMPT}'], builder: ['--build', '{PROMPT}'],
+      reviewer: ['--review', '{PROMPT}'], readonly: ['--readonly', '{PROMPT}'] },
     ...changes,
   };
 }
@@ -315,14 +315,14 @@ test('declarative plugins load from the supplied config directory and preserve l
     const adapter = getAdapter('sample-agent', env);
     assert.equal(adapter.builtin, false);
     assert.equal(adapter.displayName, 'Sample Agent');
-    assert.deepEqual((await adapter.listModels('lead', env)).map(item => item.value), ['sample-1', 'sample-2']);
+    assert.deepEqual((await adapter.listModels('advisor', env)).map(item => item.value), ['sample-1', 'sample-2']);
     assert.doesNotThrow(() => validateRoleConfig({ cli: adapter.id, model: 'free-form model' }, env));
     const request = req({ prompt: '" ; $(touch injected) `pwd` $HOME\n{MODEL}', model: 'model; $HOME',
       cwd: '/cwd ;', workspaceDir: '/work $HOME', sessionDir: '/session `pwd`', reportDir: '/report $(id)' });
-    for (const role of ['lead', 'builder', 'auditor'] as const) {
+    for (const role of ['advisor', 'builder', 'reviewer'] as const) {
       const built = adapter.build({ ...request, role });
       assert.deepEqual(built.argv, ['sample-agent', '--workspace=/work $HOME', '/cwd ;', '/session `pwd`',
-        '/report $(id)', '--model', 'model; $HOME', role === 'lead' ? '--lead' : role === 'builder' ? '--build' : '--audit', request.prompt]);
+        '/report $(id)', '--model', 'model; $HOME', role === 'advisor' ? '--advisor' : role === 'builder' ? '--build' : '--review', request.prompt]);
       assert.equal(built.cwd, request.cwd);
       assert.equal(built.env.DELTASQUAD_SESSION_DIR, request.sessionDir);
     }
@@ -385,6 +385,8 @@ test('malformed user plugins stay isolated and report clear validation errors', 
       ['models', { models: ['model', 1] }], ['argv', { argv: { base: [] } }],
       ['argv', { argv: { base: ['different-binary'] } }],
       ['argv', { argv: { base: ['sample-agent'], builder: ['bad\0arg'] } }],
+      ['Unsupported argv field', { argv: { base: ['sample-agent'], lead: ['--plan', '{PROMPT}'] } }],
+      ['Unsupported argv field', { argv: { base: ['sample-agent'], auditor: ['--review', '{PROMPT}'] } }],
       ['modelFlag', { argv: { base: ['sample-agent'], modelFlag: 1 } }],
     ];
     for (const [field, invalid] of cases) {
@@ -428,7 +430,7 @@ test('doctor exposes plugin warnings and probes selected plugins in the supplied
     writeFileSync(path.join(configDir(env), 'adapters', 'broken.json'), '{');
     executable(root, 'sample-agent');
     const role = { cli: 'sample-agent', model: 'sample-1' };
-    const config = { version: 1 as const, roles: { lead: role, builder: role, auditor: role } };
+    const config = { version: 1 as const, roles: { advisor: role, builder: role, reviewer: role } };
     const lines = await diagnostics(config, env);
     assert.ok(lines.some(line => /warning.*broken\.json/i.test(line)));
     assert.equal(lines.filter(line => line.includes('Sample Agent') && line.endsWith('available')).length, 3);
@@ -445,15 +447,15 @@ test('doctor recommends model diversity without inferring the provider from a sh
   const root = mkdtempSync(path.join(tmpdir(), 'dsq-doctor-models-'));
   try {
     const env = isolatedEnv(root);
-    for (const [cli, lead, builder, auditor] of [
+    for (const [cli, advisor, builder, reviewer] of [
       ['copilot', 'gemini-2.5-pro', 'gpt-5', 'claude-sonnet-4.5'],
       ['copilot', '', '', ''],
       ['custom', 'run-agent', 'run-agent', 'run-agent'],
     ]) {
-      const roles = { lead: { cli, model: lead }, builder: { cli, model: builder }, auditor: { cli, model: auditor } };
+      const roles = { advisor: { cli, model: advisor }, builder: { cli, model: builder }, reviewer: { cli, model: reviewer } };
       const output = (await diagnostics({ version: 1, roles }, env)).join('\n');
       assert.doesNotMatch(output, /share a model family|same (model|provider)/i);
-      assert.match(output, /consider models from different providers for Lead, Builder, and Auditor/);
+      assert.match(output, /consider models from different providers for Advisor, Builder, and Reviewer/);
       assert.match(output, /can share one CLI/);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -468,7 +470,7 @@ test('model discovery honors explicit home and environment without writing provi
     writeFileSync(file, JSON.stringify([{ id: 'isolated-cache-model' }]));
     assert.ok((await adapters.codex.listModels('builder', env)).some(model => model.value === 'isolated-cache-model'));
     executable(root, 'agy', 'console.log(JSON.stringify({models: [{id: "isolated-discovery"}]}));');
-    assert.ok((await adapters.agy.listModels('lead', env)).some(model => model.value === 'isolated-discovery'));
+    assert.ok((await adapters.agy.listModels('advisor', env)).some(model => model.value === 'isolated-discovery'));
     assert.equal(readFileSync(file, 'utf8'), JSON.stringify([{ id: 'isolated-cache-model' }]));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -495,7 +497,7 @@ test('live CLI catalog supersedes conflicting cache, suppresses hidden models an
     assert.equal(choices[0].hint, 'Listed by CLI');
     for (const items of [[], [{ slug: 'hidden', visibility: 'hide' }]]) {
       env.MODELS = JSON.stringify(items);
-      assert.deepEqual(await adapters.codex.listModels('lead', env), []);
+      assert.deepEqual(await adapters.codex.listModels('advisor', env), []);
     }
     assert.equal(readFileSync(cache, 'utf8'), cached);
     assert.deepEqual(readdirSync(env.CODEX_HOME), ['models_cache.json']);
@@ -514,13 +516,13 @@ test('an inaccessible catalog keeps cache and static suggestions separate from a
     executable(root, 'codex', 'console.log("malformed"); process.exit(Number(process.env.EXIT_CODE));');
     for (const code of ['0', '1']) {
       env.EXIT_CODE = code;
-      const choices = await adapters.codex.listModels('lead', env);
+      const choices = await adapters.codex.listModels('advisor', env);
       assert.equal(choices.filter(m => m.value === 'cached').length, 1);
       assert.match(choices.find(m => m.value === 'cached')!.hint!, /cached.*unverified/i);
       assert.ok(choices.some(m => m.hint?.includes('Static suggestion')));
       assert.ok(!choices.some(m => m.value === 'gpt-6.1-sol'));
     }
-    const roles = { lead: { cli: 'codex', model: 'cached' }, builder: { cli: 'codex', model: 'manual' }, auditor: { cli: 'codex', model: '' } };
+    const roles = { advisor: { cli: 'codex', model: 'cached' }, builder: { cli: 'codex', model: 'manual' }, reviewer: { cli: 'codex', model: '' } };
     assert.deepEqual(await modelWarnings({ version: 1, roles }, env), []);
     const output = (await diagnostics({ version: 1, roles }, env)).join('\n');
     assert.match(output, /Cached only.*visibility unknown/);
@@ -544,7 +546,7 @@ test('doctor probes each CLI once, explains an unlisted model and never substitu
     `);
     env.VISIBLE = 'usable';
     const selection = { cli: 'codex', model: 'usable' };
-    const roles = { lead: selection, builder: { cli: 'codex', model: 'formerly-listed' }, auditor: selection };
+    const roles = { advisor: selection, builder: { cli: 'codex', model: 'formerly-listed' }, reviewer: selection };
     const output = (await diagnostics({ version: 1, roles }, env)).join('\n');
     assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').sort(), ['debug models', 'login status']);
     assert.match(output, /Authentication: verified/);
@@ -556,8 +558,8 @@ test('doctor probes each CLI once, explains an unlisted model and never substitu
     env.VISIBLE = 'formerly-listed';
     const changed = await modelWarnings({ version: 1, roles }, env);
     assert.equal(changed.length, 2);
-    assert.match(changed[0], /--lead-model/);
-    assert.match(changed[1], /--auditor-model/);
+    assert.match(changed[0], /--advisor-model/);
+    assert.match(changed[1], /--reviewer-model/);
     assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').slice(2), ['debug models', 'debug models']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -576,9 +578,9 @@ test('single-role preflight uses the selected CLI and explicit model without run
     const issue = await roleModelWarning('builder', selected, env);
     assert.match(issue!, /Builder.*selected-override.*not listed/);
     assert.match(issue!, /--builder-model/);
-    assert.equal(await roleModelWarning('auditor', { cli: 'agy', model: 'visible' }, env), undefined);
+    assert.equal(await roleModelWarning('reviewer', { cli: 'agy', model: 'visible' }, env), undefined);
     assert.equal(await roleModelWarning('builder', { cli: 'codex', model: '' }, env), undefined);
-    assert.equal(await roleModelWarning('auditor', { cli: 'custom', model: 'agy private' }, env), undefined);
+    assert.equal(await roleModelWarning('reviewer', { cli: 'custom', model: 'agy private' }, env), undefined);
     assert.deepEqual(readFileSync(env.LOG, 'utf8').trim().split('\n'), ['debug models', 'models']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -588,7 +590,7 @@ test('custom commands are not model identifiers and do not appear in diagnostics
   try {
     const env = isolatedEnv(root);
     const selection = { cli: 'custom', model: 'manual-tool --arg PRIVATE-ARGUMENT' };
-    const config = { version: 1 as const, roles: { lead: selection, builder: selection, auditor: selection } };
+    const config = { version: 1 as const, roles: { advisor: selection, builder: selection, reviewer: selection } };
     assert.deepEqual(await modelWarnings(config, env), []);
     const output = (await diagnostics(config, env)).join('\n');
     assert.match(output, /Custom command.*model unknown/);
@@ -607,11 +609,11 @@ test('adapter launch directory uses the resolved worktree or a declared report d
     assert.throws(() => buildAdapterCommand(adapters.codex, req({ cwd, workspaceDir: cwd, reportDir: cwd, sessionDir: root })),
       /report directory/);
     for (const adapter of listAdapters(env)) {
-      for (const role of ['lead', 'builder', 'auditor'] as const) {
-        const writeScope = role === 'lead' ? 'session_dir' : role === 'auditor' ? 'report_dir' : 'workspace';
-        const request = req({ role, mode: role === 'lead' ? 'lead' : 'worker', writeScope, cwd, workspaceDir: cwd,
+      for (const role of ['advisor', 'builder', 'reviewer'] as const) {
+        const writeScope = role === 'advisor' ? 'session_dir' : role === 'reviewer' ? 'report_dir' : 'workspace';
+        const request = req({ role, mode: role === 'advisor' ? 'advisor' : 'worker', writeScope, cwd, workspaceDir: cwd,
           reportDir, sessionDir: root, model: adapter.id === 'custom' ? 'tool --flag' : '' });
-        const expected = canonicalWorkspace(adapter.id === 'codex' && role === 'auditor' ? reportDir : cwd);
+        const expected = canonicalWorkspace(adapter.id === 'codex' && role === 'reviewer' ? reportDir : cwd);
         assert.equal(launchDirectory(adapter, role, cwd, reportDir), expected);
         const command = buildAdapterCommand(adapter, request);
         assert.equal(command.cwd, expected);

@@ -5,10 +5,10 @@ arguments for an interactive CLI. The [session coordinator](../ARCHITECTURE.md)
 owns startup, dispatch and recovery. For an existing adapter, use
 [role configuration](configuration.md) to select it.
 
-**Choose the model independently of the CLI.** For example, a single CLI can
-offer models from several providers. Conversely, two different CLIs can run
-the same model. The adapter's `familyHint` describes the integration and
-cannot verify which provider served a request.
+**Choose the model independently of the CLI.** One CLI can offer several
+model families. Two different CLIs can run the same model. The adapter's
+`familyHint` describes the integration and cannot verify which provider
+served a request.
 
 ## Built-in choices
 
@@ -31,11 +31,11 @@ with you. Discovery never sends a prompt or edits provider settings.
 
 ### What protects the review workspace?
 
-The [Auditor contract](../assets/roles/auditor.md) directs the agent to read
+The [Reviewer contract](../assets/roles/reviewer.md) directs the agent to read
 the project and write only its assigned report. Each adapter requests
 different controls from the host CLI.
 
-| Adapter | Declared isolation | Auditor launch behavior |
+| Adapter | Declared isolation | Reviewer launch behavior |
 | --- | --- | --- |
 | `agy` | `soft-policy` | Requests plan mode. Verify the agent can save its report. |
 | `codex` | `os-sandbox` | Passes `-C` with the report directory, requests workspace writes and disables sandbox network access. |
@@ -50,9 +50,9 @@ boundary in a disposable workspace before relying on it.
 
 The [launcher](../src/session/providers.ts) uses the working directory
 validated by the [registry](../src/adapters/index.ts). Builders work in the
-approved worktree. For a Codex Auditor both the process directory and
+approved worktree. For a Codex Reviewer both the process directory and
 `-C` point to the session's `reports/` directory. `DELTASQUAD_PROJECT_DIR`
-still identifies the worktree to read. Other built-ins start the Auditor
+still identifies the worktree to read. Other built-ins start the Reviewer
 in the worktree.
 
 ## Register a CLI without changing the source
@@ -79,9 +79,9 @@ Replace the executable and options with those your tool supports.
   "argv": {
     "base": ["my-agent"],
     "modelFlag": "--model",
-    "lead": ["--prompt", "{PROMPT}"],
+    "advisor": ["--prompt", "{PROMPT}"],
     "builder": ["--prompt", "{PROMPT}"],
-    "auditor": ["--prompt", "{PROMPT}"]
+    "reviewer": ["--prompt", "{PROMPT}"]
   }
 }
 ```
@@ -90,7 +90,7 @@ Run `dsq setup`, select **Custom per-role**, then choose **My Agent**.
 Run `dsq doctor` to inspect the configuration and any loading errors.
 Before using real project data, try a [small assignment](workflow.md).
 Workers must stay interactive, wait for dispatch and return a matching
-`DSQ_RESULT`. Test report writing separately for the Auditor.
+`DSQ_RESULT`. Test report writing separately for the Reviewer.
 
 ### Manifest rules
 
@@ -101,6 +101,8 @@ Workers must stay interactive, wait for dispatch and return a matching
   item in `argv.base`. When both `modelFlag` and a model are set, the adapter
   appends that pair before the role's arguments. A read-only request
   selects `argv.readonly` instead of the role's arguments.
+- Use `advisor`, `builder` and `reviewer` for role-specific arrays. The only
+  other supported `argv` keys are `base`, `modelFlag` and `readonly`.
 - Each array item is one literal argument. Placeholders are `{PROMPT}`,
   `{MODEL}`, `{CWD}`, `{WORKSPACE_DIR}`, `{SESSION_DIR}` and `{REPORT_DIR}`.
   DeltaSquad substitutes values within each argument and uses `shell: false`.
@@ -124,7 +126,7 @@ Implement it under `src/adapters/` and add it to the
 [registry](../src/adapters/index.ts). Keep vendor logic there and reusable
 role combinations in [presets](../assets/presets/). The `build` method
 returns arguments, a working directory and environment data. A built-in that
-launches an Auditor in the report directory declares `auditorCwd: 'report_dir'`.
+launches a Reviewer in the report directory declares `reviewerCwd: 'report_dir'`.
 Use `modelCatalog` only for bounded discovery and return an unknown result
 when access cannot be determined. Leave process launch and orchestration
 to the coordinator.

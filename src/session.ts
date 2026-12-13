@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { roleIds, withStateLock, type RoleConfig, type RoleId } from './config.js';
+import { roleIds, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
 import { HcClient, isTerminalNotFound, type Terminal } from './hc.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline, sealReport } from './control/evidence.js';
@@ -19,12 +19,11 @@ export { listRuntime, matchesProvider } from './session/runtime.js';
 export * from './session/providers.js';
 export * from './session/views.js';
 
-type Worker = Exclude<RoleId, 'lead'>;
 type DispatchOptions = (AttachOptions | WorkerOptions) & {
-  preflight?: (role: Worker, selection: RoleConfig) => Promise<void>;
+  preflight?: (role: WorkerRole, selection: RoleConfig) => Promise<void>;
 };
 
-function verifyTarget(session: Session, role: Worker, plan: Plan, provider: ProviderRecord, env = process.env) {
+function verifyTarget(session: Session, role: WorkerRole, plan: Plan, provider: ProviderRecord, env = process.env) {
   const expected = resolveRole(session, role, { ...plan.roles[role], cwd: plan.workspace, env });
   if (provider.cli !== expected.selected.cli || provider.model !== expected.model || provider.selection !== expected.selection
     || provider.workspace !== plan.workspace || provider.cwd !== expected.cwd) {
@@ -32,7 +31,7 @@ function verifyTarget(session: Session, role: Worker, plan: Plan, provider: Prov
   }
 }
 
-async function resolveWorker(session: Session, role: Worker, key: string, options: WorkerOptions,
+async function resolveWorker(session: Session, role: WorkerRole, key: string, options: WorkerOptions,
   plan: Plan, runtime: Runtime, hc: RuntimeHc): Promise<Terminal | undefined> {
   const prior = runtime.providers[key];
   if (options.cwd === undefined && options.cli === undefined && options.model === undefined && prior?.phase === 'running') {
@@ -61,7 +60,7 @@ function existingTask(runtime: Runtime, handoff: ReturnType<typeof readHandoff>)
 
 export async function dispatchAssignment(session: Session, role: RoleId, slot: number, options: DispatchOptions,
   hc: RuntimeHc = new HcClient(options.env)): Promise<Assignment> {
-  if (role === 'lead') throw new Error('Lead cannot receive worker dispatch');
+  if (role === 'advisor') throw new Error('Advisor cannot receive worker dispatch');
   const key = providerKey(role, slot);
   const handoff = readHandoff(session, role, slot);
   const { id, report, round, lens } = handoff;
@@ -96,7 +95,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (report && tasks.some(a => a.report === report && a.state !== 'failed')) throw new Error('Use a fresh review round and report path');
     ensureBaseline(session, fresh);
     if (role === 'builder') assertCanBuild(session, fresh);
-    const candidateId = role === 'auditor' ? captureCandidate(session, fresh).id : undefined;
+    const candidateId = role === 'reviewer' ? captureCandidate(session, fresh).id : undefined;
     // Baseline and candidate capture can run Git while the drafts remain editable.
     const prepared = prepareDispatch(session, handoff, recheckApproval('during reservation'), candidateId);
     runtime.assignments[id] = { id, role, slot, digest: handoff.hash, scope, workspace, approvalId: approval.id,
@@ -129,7 +128,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       verifyTarget(session, role, plan, record, options.env);
       const fresh = recheckApproval('during startup');
       if (role === 'builder') assertCanBuild(session, fresh);
-      if (role === 'auditor' && captureCandidate(session, fresh).id !== assignment.candidateId) {
+      if (role === 'reviewer' && captureCandidate(session, fresh).id !== assignment.candidateId) {
         throw new Error('Candidate changed before dispatch');
       }
       const current = JSON.parse(readFileSync(path.join(session.dir, 'session.json'), 'utf8'));
@@ -180,12 +179,12 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
     if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
       || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
     if (!pending(task)) return task;
-    if (reply?.status === 'completed' && task.role === 'auditor' && !reportMatches(session.dir, task)) {
+    if (reply?.status === 'completed' && task.role === 'reviewer' && !reportMatches(session.dir, task)) {
       task.state = 'dispatch_unknown';
-      task.error = 'Auditor completion requires the exact report with matching assignment identity';
+      task.error = 'Reviewer completion requires the exact report with matching assignment identity';
     } else if (reply) {
       const { report, candidateId, approvalId, round, lens } = task;
-      if (reply.status === 'completed' && task.role === 'auditor' && report && candidateId && approvalId && round && lens) {
+      if (reply.status === 'completed' && task.role === 'reviewer' && report && candidateId && approvalId && round && lens) {
         sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens });
       }
       task.state = reply.status;

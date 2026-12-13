@@ -1,10 +1,10 @@
 {
   "name": "claude-codex",
-  "title": "Reasoning Lead",
-  "description": "Reasoning Lead with specialist implementation and audit",
+  "title": "Claude Code + Codex CLI",
+  "description": "Claude Advisor · GPT Builder · GPT Reviewer",
   "order": 2,
   "roles": {
-    "lead": {
+    "advisor": {
       "cli": "claude",
       "model": "claude-opus-5-5"
     },
@@ -12,7 +12,7 @@
       "cli": "codex",
       "model": "gpt-6.1-sol"
     },
-    "auditor": {
+    "reviewer": {
       "cli": "codex",
       "model": "gpt-6.1-terra"
     }

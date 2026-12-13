@@ -21,7 +21,7 @@ function fixture(t: TestContext) {
     return canonicalWorkspace(location);
   };
   const ctx: Context = { dir, workspace: tree('project'), sessionId: 'demo', roles: {
-    lead: { cli: 'tool', model: 'one' }, builder: { cli: 'tool', model: 'two' }, auditor: { cli: 'tool', model: 'three' },
+    advisor: { cli: 'tool', model: 'one' }, builder: { cli: 'tool', model: 'two' }, reviewer: { cli: 'tool', model: 'three' },
   } };
   const write = (name: string, value: string | Buffer) => writeFileSync(path.join(dir, name), value);
   const plan: Plan = { ...planTemplate(ctx), files: ['src/a.ts'], checks: [{ id: 'build', command: 'npm run build' }] };
@@ -127,11 +127,11 @@ test('Gate 3 requires fresh candidate evidence when requested, confirmed and sub
   const { ctx, approve } = fixture(t);
   approve(1);
   approve(2);
-  const view = { ready: true, digest: 'current version', summary: 'check and auditor references' };
+  const view = { ready: true, digest: 'current version', summary: 'check and reviewer references' };
   const bad = { ...view, ready: false, summary: 'Missing original report' };
   assert.throws(() => requestApproval(ctx, 3, bad), /Missing original report/);
   const pending = requestApproval(ctx, 3, view);
-  assert.match(pending.summary, /check and auditor references/);
+  assert.match(pending.summary, /check and reviewer references/);
   const modified = { ...view, digest: 'new version' };
   assert.throws(() => confirmApproval(ctx, pending.id, modified), /stale/);
   assert.throws(() => confirmApproval(ctx, pending.id, bad), /Missing original report/);
@@ -142,7 +142,7 @@ test('Gate 3 requires fresh candidate evidence when requested, confirmed and sub
   assert.equal(approvalStatus(ctx, view).gate3, false);
 });
 
-test('lightweight access binds one Builder, permits audit, and cannot replace a missing standard prerequisite', async t => {
+test('lightweight access binds one Builder, permits review, and cannot replace a missing standard prerequisite', async t => {
   const { ctx, approve, write } = fixture(t);
   const light = approve('lightweight');
   const assignments = [randomUUID(), randomUUID()];
@@ -169,13 +169,13 @@ test('plan supports another canonical tree with shared CLI and distinct declared
   plan.files = ['src/空间 文件.ts', 'docs/new.md'];
   plan.review.differentProvider = true;
   plan.roles.builder.provider = 'a';
-  plan.roles.auditor.provider = 'b';
+  plan.roles.reviewer.provider = 'b';
   write('plan.json', JSON.stringify(plan));
   approve(1);
   approve(2);
   assert.deepEqual(approvedPlan(ctx).plan, plan);
   for (const provider of ['a', ' A ', 'unknown', undefined]) {
-    plan.roles.auditor.provider = provider;
+    plan.roles.reviewer.provider = provider;
     assert.throws(() => parsePlan(JSON.stringify(plan)), /distinct declared/);
   }
 });
@@ -188,7 +188,7 @@ test('plans reject ambiguous or incomplete file scopes, check definitions, role 
   }
   assert.throws(() => parse({ workspace: '.' }), /canonical/);
   assert.throws(() => parse({ rules: {} }), /plan.json root/);
-  assert.throws(() => parse({ roles: { auditor: plan.roles.auditor } }), /builder/);
+  assert.throws(() => parse({ roles: { reviewer: plan.roles.reviewer } }), /builder/);
   assert.throws(() => parse({ review: { required: 'yes' } }), /review/);
   assert.throws(() => parse({ checks: [] }), /mandatory/);
   assert.throws(() => parse({ checks: [{ ...plan.checks[0], optional: true }] }), /mandatory/);

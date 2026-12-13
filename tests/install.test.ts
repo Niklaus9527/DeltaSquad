@@ -16,7 +16,7 @@ function fixture() {
   for (const name of Object.keys(env)) if (name.toUpperCase() === 'PATH' || name === 'DELTASQUAD_EXECUTABLES') delete env[name];
   env.PATH = path.dirname(process.execPath);
   const command = { cli: 'custom', model: '"' + process.execPath.replaceAll('\\', '\\\\') + '" -e ""' };
-  const config: GlobalConfig = { version: 1, roles: { lead: command, builder: command, auditor: command } };
+  const config: GlobalConfig = { version: 1, roles: { advisor: command, builder: command, reviewer: command } };
   return { root, env, config };
 }
 function executable(directory: string, name: string, body: string): string {
@@ -39,10 +39,10 @@ function plugin(env: NodeJS.ProcessEnv, install: 'npm' | 'manual' = 'npm', minim
     install: { kind: install, ...(install === 'npm' ? { package: '@fixture/agent' } : {}), minimumNode,
       hint: 'Install fixture from the official channel', login: 'Run fixture-plugin login', docs: 'https://install.invalid/plugin' },
     auth: { args: ['auth', 'status'], requiredPattern: 'not logged in' }, models: [],
-    argv: { base: ['fixture-plugin'], lead: ['{PROMPT}'], builder: ['{PROMPT}'], auditor: ['{PROMPT}'] },
+    argv: { base: ['fixture-plugin'], advisor: ['{PROMPT}'], builder: ['{PROMPT}'], reviewer: ['{PROMPT}'] },
   }));
   const selected = { cli: 'fixture-plugin', model: '' };
-  return { version: 1, roles: { lead: selected, builder: selected, auditor: selected } };
+  return { version: 1, roles: { advisor: selected, builder: selected, reviewer: selected } };
 }
 function dependency(body: string, binary = 'fixture'): Dependency {
   return {
@@ -440,7 +440,7 @@ test('interactive setup selects interface first, includes user plugins and skips
     assert.equal(selections[0].message, 'Interface');
     assert.equal(events.some(event => /Install the missing tools/.test(event.message)), false);
     assert.equal(selections.filter(event => event.options!.includes('fixture-plugin')).length, 3);
-    assert.equal(JSON.parse(readFileSync(path.join(configDir(env), 'config.json'), 'utf8')).roles.lead.cli, 'fixture-plugin');
+    assert.equal(JSON.parse(readFileSync(path.join(configDir(env), 'config.json'), 'utf8')).roles.advisor.cli, 'fixture-plugin');
     assert.equal(existsSync(path.join(root, '.workflow')), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

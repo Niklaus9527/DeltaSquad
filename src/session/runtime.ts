@@ -88,7 +88,7 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
   });
 }
 export function providerKey(role: RoleId, slot: number): string {
-  if (!roleIds.includes(role) || !isSlotNumber(slot) || (role === 'lead' && slot !== 1)) {
+  if (!roleIds.includes(role) || !isSlotNumber(slot) || (role === 'advisor' && slot !== 1)) {
     throw new Error('Invalid role or slot');
   }
   return `${role}/${slot}`;

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ROLE_DEFS, stateRoot, withStateLock, ws6, type RoleId } from '../config.js';
+import { ROLE_DEFS, stateRoot, validateConfig, withStateLock, ws6, type RoleId } from '../config.js';
 import { HcClient, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
 import { isUuid, isWorkspaceHash } from '../shared/validation.js';
@@ -57,7 +57,7 @@ const displayText = (text: string) => text.normalize('NFC').replace(/[\u0000-\u0
   character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 export function roleDisplayLabel(session: Session, role: RoleId, slot: number, project = path.basename(session.workspace) || path.parse(session.workspace).root): string {
   providerKey(role, slot);
-  return `${ROLE_DEFS[role].label}${role === 'lead' ? '' : ` ${slot}`} · ${displayText(session.sessionId)} @ ${displayText(project)}`;
+  return `${ROLE_DEFS[role].label}${role === 'advisor' ? '' : ` ${slot}`} · ${displayText(session.sessionId)} @ ${displayText(project)}`;
 }
 function projectLabels(projects: string[]): Map<string, string> {
   const unique = [...new Set(projects)];
@@ -88,6 +88,7 @@ function knownSessions(session: Session): Session[] {
       if (!existsSync(path.join(directory, 'session.json')) || !existsSync(path.join(directory, 'runtime.json'))) continue;
       try {
         const metadata = JSON.parse(readFileSync(path.join(directory, 'session.json'), 'utf8')) as Session;
+        validateConfig({ version: metadata.version, roles: metadata.roles });
         if (metadata.ws6 !== bucket.name || metadata.sessionId !== entry.name || ws6(metadata.workspace) !== bucket.name) continue;
         sessions.push({ ...metadata, dir: directory });
       } catch { continue; }
@@ -172,7 +173,7 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
   const previous = Object.entries(runtime.views).find(([, stored]) =>
     frontendIdentity(stored.frontend) === identity && providerKey(stored.role, stored.slot) === key);
   const same = previous && currentView(runtime, previous[0], previous[1]);
-  const forceWriter = role === 'lead' && options.write && options.writeFrontend === identity;
+  const forceWriter = role === 'advisor' && options.write && options.writeFrontend === identity;
   await verifyProvider(session, hc, runtime, key, provider);
   if (previous?.[1].view) {
     const open = await getView(previous[1].view, options.env);
@@ -191,7 +192,7 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
   }
   const id = randomUUID();
   const marker = `dsq-${id}`;
-  const useCaller = role === 'lead' && frontend.kind === 'tui' && (!same || !!forceWriter);
+  const useCaller = role === 'advisor' && frontend.kind === 'tui' && (!same || !!forceWriter);
   const label = roleDisplayLabel(session, role, slot);
   const binding = await updateRuntime(session, hc, async state => {
     if (state.stopping || !sameProvider(state, key, provider, runtime.core)) return;
@@ -202,7 +203,7 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
       if (writer?.id === previous[0] && writer.pid === process.pid && writer.generation === performance.timeOrigin
         && !writer.revoked) delete state.writer;
     }
-    const observe = role !== 'lead' || !claimWriter(state, id, !useCaller);
+    const observe = role !== 'advisor' || !claimWriter(state, id, !useCaller);
     const stored: StoredView = { role, slot, provider: { ...provider }, frontend,
       target: { address: provider.address, instance: provider.instance, core: state.core, observe, marker, label } };
     state.views[id] = stored;
@@ -257,7 +258,7 @@ export async function syncSessionViews(session: Session, options: AttachOptions,
       if (!state || state.stopping) return;
       const current = state.frontends.find(item => frontendIdentity(item) === identity);
       if (!current) return;
-      const active = new Set(['lead/1', ...Object.values(state.assignments)
+      const active = new Set(['advisor/1', ...Object.values(state.assignments)
         .filter(a => a.provider && a.state !== 'preparing' && a.state !== 'interrupted').map(a => providerKey(a.role, a.slot))]);
       for (const [key, provider] of Object.entries(state.providers)) {
         if (provider.phase === 'running' && active.has(key)) await syncRoleView(session, hc, state, key, current, options, reopen);
@@ -266,24 +267,24 @@ export async function syncSessionViews(session: Session, options: AttachOptions,
     });
   }
 }
-async function verifyLead(session: Session, hc: RuntimeHc, register?: (runtime: Runtime) => void): Promise<string> {
-  if (!existsSync(runtimePath(session))) throw new Error('This session has no managed Lead; run dsq start after ending the old Lead');
+async function verifyAdvisor(session: Session, hc: RuntimeHc, register?: (runtime: Runtime) => void): Promise<string> {
+  if (!existsSync(runtimePath(session))) throw new Error('This session has no managed Advisor; run dsq start after ending the old Advisor');
   const snapshot = await listRuntime(session, hc);
-  const lead = snapshot?.providers['lead/1'];
-  if (!snapshot || snapshot.stopping || lead?.phase !== 'running') throw new Error('Session has no managed Lead');
-  await verifyProvider(session, hc, snapshot, 'lead/1', lead);
+  const advisor = snapshot?.providers['advisor/1'];
+  if (!snapshot || snapshot.stopping || advisor?.phase !== 'running') throw new Error('Session has no managed Advisor');
+  await verifyProvider(session, hc, snapshot, 'advisor/1', advisor);
   return updateRuntime(session, hc, async runtime => {
-    if (runtime.stopping || !sameProvider(runtime, 'lead/1', lead, snapshot.core)) throw new Error('Lead changed during attach');
+    if (runtime.stopping || !sameProvider(runtime, 'advisor/1', advisor, snapshot.core)) throw new Error('Advisor changed during attach');
     register?.(runtime);
-    return lead.address;
+    return advisor.address;
   });
 }
-export function verifiedLeadAddress(session: Session, hc: RuntimeHc): Promise<string> {
-  return verifyLead(session, hc);
+export function verifiedAdvisorAddress(session: Session, hc: RuntimeHc): Promise<string> {
+  return verifyAdvisor(session, hc);
 }
 export async function attachSession(session: Session, options: AttachOptions, hc: RuntimeHc = new HcClient(options.env)): Promise<{ frontend: Frontend; target?: ViewerTarget } | undefined> {
   const frontend = await detectFrontend(options.env);
-  await verifyLead(session, hc, runtime => {
+  await verifyAdvisor(session, hc, runtime => {
     if (!frontend) return;
     const id = frontendIdentity(frontend);
     const previous = runtime.frontends.find(value => frontendIdentity(value) === id);
@@ -294,7 +295,7 @@ export async function attachSession(session: Session, options: AttachOptions, hc
   if (!frontend) return undefined;
   if (options.write) {
     const runtime = (await listRuntime(session, hc))!;
-    const binding = Object.entries(runtime.views).find(([, stored]) => stored.role === 'lead' && frontendIdentity(stored.frontend) === frontendIdentity(frontend));
+    const binding = Object.entries(runtime.views).find(([, stored]) => stored.role === 'advisor' && frontendIdentity(stored.frontend) === frontendIdentity(frontend));
     if (binding) await claimSessionWriter(session, hc, binding[0], true);
     else {
       await updateRuntime(session, hc, async current => {
@@ -310,8 +311,8 @@ export async function attachSession(session: Session, options: AttachOptions, hc
   }
   await syncSessionViews(session, { ...options, writeFrontend: frontendIdentity(frontend) }, hc, true);
   const runtime = (await listRuntime(session, hc))!;
-  const caller = Object.values(runtime.views).find(stored => stored.role === 'lead' && !stored.closed && stored.view && !stored.view.managed
-    && sameProvider(runtime, 'lead/1', stored.provider, stored.target.core)
+  const caller = Object.values(runtime.views).find(stored => stored.role === 'advisor' && !stored.closed && stored.view && !stored.view.managed
+    && sameProvider(runtime, 'advisor/1', stored.provider, stored.target.core)
     && stored.frontend.caller === frontend.caller && frontendIdentity(stored.frontend) === frontendIdentity(frontend));
   return { frontend, target: caller?.target };
 }

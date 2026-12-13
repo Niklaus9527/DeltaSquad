@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-labelledby="title">
+  <title id="title">DeltaSquad — You decide. Your squad delivers.</title>
+  <defs>
+    <linearGradient id="advisor" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#2563EB"/><stop offset="1" stop-color="#62C9FF"/>
+    </linearGradient>
+    <linearGradient id="builder" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#059779"/><stop offset="1" stop-color="#38ECBA"/>
+    </linearGradient>
+    <linearGradient id="reviewer" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#7041E7"/><stop offset="1" stop-color="#BA90FF"/>
+    </linearGradient>
+    <!-- Three copies of the same folded ribbon form the delta. -->
+    <g id="fold">
+      <path d="M-55.43-16 -10.39-94Q0-112 10.39-94L38.1-46 18.48-12 0-44-16.17-16Z"/>
+      <path fill="#102859" opacity=".23" d="M0-44 10.39-94 38.1-46 18.48-12Z"/>
+    </g>
+    <linearGradient id="bg" x2="1" y2=".28">
+      <stop stop-color="#F5F9FF"/><stop offset=".38" stop-color="#EEF5FF"/><stop offset="1" stop-color="#F8FAFF"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#489BFF" stop-opacity="0.15"/><stop offset="1" stop-color="#489BFF" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.15" fill="#6886B8"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white"/><stop offset=".44" stop-color="white" stop-opacity="0"/>
+      <stop offset=".74" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <mask id="edges"><rect width="1280" height="320" fill="url(#fade)"/></mask>
+    <clipPath id="frame"><rect width="1280" height="320" rx="20"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="320" fill="url(#bg)"/>
+    <rect width="1280" height="320" fill="url(#dots)" mask="url(#edges)" opacity=".35"/>
+    <ellipse cx="246" cy="145" rx="348" ry="300" fill="url(#halo)"/>
+    <g fill="none" stroke="#6886B8" stroke-width="1">
+      <path opacity=".3" d="M246-10V302M0 263H410M95 316 292-24M397 316 200-24"/>
+      <path opacity=".34" d="M158 303a143 143 0 1 1 176 0" stroke-dasharray="3 7"/>
+      <path opacity=".18" d="M104 266a161 161 0 1 1 284 0"/>
+      <path stroke-width="2" opacity=".75" d="M239 47H253M109 263H131M120 252V274M361 263H383M372 252V274"/>
+    </g>
+    <g transform="translate(246 190) scale(1.3)">
+      <use xlink:href="#fold" fill="url(#advisor)"/>
+      <use xlink:href="#fold" fill="url(#builder)" transform="rotate(-120)"/>
+      <use xlink:href="#fold" fill="url(#reviewer)" transform="rotate(120)"/>
+    </g>
+    <!-- Outlined wordmark keeps letter spacing independent of local fonts. -->
+    <g fill="#102444" fill-rule="evenodd" transform="translate(434 81)" aria-label="DeltaSquad">
+      <path d="M0 0H34C62 0 79 17 79 44S62 88 34 88H0ZM18 16V72H33C51 72 60 62 60 44S51 16 33 16Z"/>
+      <path transform="translate(86)" d="M65 60H17C18 70 25 76 35 76Q46 76 50 68L64 73Q56 90 34 90C13 90 0 76 0 55S14 20 33 20C54 20 67 35 65 60ZM17 48H48C47 39 42 34 33 34S19 39 17 48Z"/>
+      <path d="M162-3H180V88H162Z"/>
+      <path transform="translate(188)" d="M0 22H12V5H30V22H46V36H30V65Q30 74 39 74H46V88Q41 89 35 89Q12 89 12 67V36H0Z"/>
+      <path id="letter-a" transform="translate(241)" d="M2 41Q5 20 33 20C51 20 62 28 62 45V88H45V80Q38 90 23 90C9 90 0 82 0 70C0 58 8 51 25 49L40 47Q45 46 45 42Q45 33 32 33Q20 33 19 43ZM45 57 29 60Q17 62 17 69Q17 77 28 77C38 77 45 71 45 62Z"/>
+      <path transform="translate(314)" d="M68 24 51 28Q48 13 33 13C24 13 19 17 19 23C19 29 24 32 32 34L45 37C62 41 70 49 70 63C70 79 56 90 35 90Q4 90 0 64L18 60Q20 75 36 75C46 75 52 71 52 65C52 59 48 56 38 54L25 51Q1 45 1 25C1 9 15-2 34-2Q63-2 68 24Z"/>
+      <path transform="translate(391)" d="M69 22V113H51V80Q44 90 30 90C13 90 0 76 0 55S13 20 30 20Q44 20 52 31V22ZM18 55C18 67 25 75 35 75S52 67 52 55S45 35 35 35S18 43 18 55Z"/>
+      <path transform="translate(473)" d="M0 22H18V60Q18 75 31 75Q46 75 46 57V22H64V88H47V79Q40 90 25 90Q0 90 0 63Z"/>
+      <use xlink:href="#letter-a" x="306"/>
+      <path transform="translate(619)" d="M69-3V88H52V79Q45 90 30 90C13 90 0 76 0 55S13 20 30 20Q44 20 51 30V-3ZM18 55C18 67 25 75 35 75S52 67 52 55S45 35 35 35S18 43 18 55Z"/>
+    </g>
+    <text x="434" y="244" font-family="Helvetica Neue, Arial, sans-serif" font-size="42" font-weight="400" letter-spacing="-.8" text-anchor="start" fill="#385477">You decide. Your squad delivers.</text>
+  </g>
+</svg>
