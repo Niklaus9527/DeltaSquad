@@ -1,25 +1,27 @@
 import { Command } from 'commander';
 import * as p from '@clack/prompts';
-import { existsSync, readFileSync, readdirSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { roleIds, stateRoot, withStateLock, ws6, type RoleConfig, type RoleId } from './config.js';
+import { roleIds, withStateLock, type RoleConfig, type RoleId } from './config.js';
 import { HcClient, runViewer, type Frontend, type ViewerTarget } from './hc.js';
 import {
-  effectiveRoles, initSession, loadSession, validateSessionId,
+  resolveRole, initSession, loadSession, loadExistingSession, listStoredSessions,
   type RoleOverrides, type Session,
-  reconcileRole, dispatchAssignment, recoverAssignment, listSessions, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
+  reconcileRole, dispatchAssignment, recoverAssignment, listSessions, attachSession, listRuntime, matchesProvider, readViewerTarget, stopManagedRoles,
   roleDisplayLabel, verifiedLeadAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
 import { localStatus, quoteCliArgument, registerControl, renderStatus } from './control/commands.js';
+import { escapeTerminalText, isSlotNumber, isSlotText } from './shared/validation.js';
+import { update } from './update.js';
 import { doctor, modelWarnings, roleModelWarning } from './doctor.js';
 
 type Options = Record<string, string | boolean | undefined>;
 const program = new Command()
   .name('dsq')
   .description('α Lead · β Builder · γ Auditor → Δ DeltaSquad')
-  .version('0.4.0');
+  .version('0.5.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
@@ -85,19 +87,11 @@ async function warnWorkerModel(role: RoleId, selected: RoleConfig): Promise<void
   const issue = await roleModelWarning(role, selected);
   if (issue) console.warn(issue);
 }
-function sessionIds(dir: string): string[] {
-  const root = path.join(stateRoot(), ws6(dir));
-  if (!existsSync(root)) return [];
-  return readdirSync(root).filter(id => existsSync(path.join(root, id, 'session.json'))).sort((a, b) => {
-    const left = loadSession(dir, a);
-    const right = loadSession(dir, b);
-    return right.updatedAt.localeCompare(left.updatedAt) || b.localeCompare(a);
-  });
-}
 function existing(dir: string, id?: string): Session {
-  const selected = id || sessionIds(dir)[0];
-  if (!selected) throw new Error('No session for this workspace; run dsq start');
-  return loadSession(dir, validateSessionId(selected));
+  if (id) return loadSession(dir, id);
+  const latest = listStoredSessions(dir, process.env, { strict: true })[0];
+  if (!latest) throw new Error('No session for this workspace; run dsq start');
+  return latest;
 }
 async function pickSession(dir: string, promptMessage: string, preferLive = false): Promise<string | undefined> {
   const sessions = await listSessions(dir, process.env, hc);
@@ -131,17 +125,17 @@ function workerRole(value: unknown): RoleId {
 }
 function slotNumber(value: unknown): number {
   const slot = Number(value ?? 1);
-  if (!Number.isInteger(slot) || slot < 1 || slot > 99) throw new Error('Slot/count must be an integer from 1 to 99');
+  if (!isSlotNumber(slot)) throw new Error('Slot/count must be an integer from 1 to 99');
   return slot;
 }
 function prelaunch(value: unknown): [RoleId, number][] {
   if (value === undefined) return [];
   const seen = new Set<string>();
   return String(value).split(',').map(item => {
-    const match = /^(builder|auditor)=([1-9][0-9]?)$/.exec(item);
-    if (!match || seen.has(match[1])) throw new Error('--with requires unique builder=N,auditor=N entries (1–99)');
+    const match = /^(builder|auditor)=(.*)$/.exec(item);
+    if (!match || !isSlotText(match[2]) || seen.has(match[1])) throw new Error('--with requires unique builder=N,auditor=N entries (1–99)');
     seen.add(match[1]);
-    return [workerRole(match[1]), slotNumber(match[2])];
+    return [workerRole(match[1]), Number(match[2])];
   });
 }
 program.command('setup')
@@ -152,6 +146,22 @@ program.command('setup')
   .option('--install-deps', 'Install missing tools from the displayed plan')
   .action(options => setup(options));
 program.command('doctor').description('Show dependencies and isolation declarations').action(() => doctor());
+program.command('update')
+  .description('Check GitHub Releases and update the current npm installation after confirmation')
+  .option('--check', 'Only compare the installed and latest stable versions')
+  .action(options => update(program.version()!, options));
+
+async function launchSession(session: Session, workers: [RoleId, number][] = []): Promise<void> {
+  await warnSessionModels(session);
+  const dsqCommand = invocation();
+  const lead = await reconcileRole(session, 'lead', 1, { dsqCommand }, hc);
+  for (const [role, count] of workers) {
+    for (let slot = 1; slot <= count; slot++) await reconcileRole(session, role, slot, { dsqCommand }, hc);
+  }
+  console.log(`Session: ${session.sessionId}\nSession dir: ${session.dir}`);
+  await attachLead(session, lead.address);
+}
+
 const start = program.command('start [session]')
   .description('Create or resume a task and launch Lead')
   .option('--dir <path>')
@@ -169,18 +179,9 @@ start.action(async (id: string | undefined, options: Options) => {
     const model = options[`${role}Model`];
     overrides[role] = { ...(cli !== undefined ? { cli: String(cli) } : {}), ...(model !== undefined ? { model: String(model) } : {}) };
   }
-  const selected = options.last ? existing(dir).sessionId : id;
-  const previous = selected && sessionIds(dir).includes(selected) ? loadSession(dir, selected) : undefined;
+  const previous = options.last ? existing(dir) : id ? loadExistingSession(dir, id) : undefined;
   if (previous) confirmLegacyStopped(previous, options);
-  const session = initSession(dir, selected, overrides);
-  await warnSessionModels(session);
-  const dsqCommand = invocation();
-  const lead = await reconcileRole(session, 'lead', 1, { dsqCommand }, hc);
-  for (const [role, count] of workers) for (let slot = 1; slot <= count; slot++) {
-    await reconcileRole(session, role, slot, { dsqCommand }, hc);
-  }
-  console.log(`Session: ${session.sessionId}\nSession dir: ${session.dir}`);
-  await attachLead(session, lead.address);
+  await launchSession(initSession(dir, previous?.sessionId ?? id, overrides), workers);
 });
 program.command('sessions')
   .alias('ls')
@@ -208,11 +209,7 @@ program.command('resume [session]')
     const selected = id ?? await pickSession(dir, 'Select session to resume');
     if (!selected) return;
     confirmLegacyStopped(existing(dir, selected), options);
-    const session = initSession(dir, selected, {});
-    await warnSessionModels(session);
-    const lead = await reconcileRole(session, 'lead', 1, { dsqCommand: invocation() }, hc);
-    console.log(`Session: ${session.sessionId}\nSession dir: ${session.dir}`);
-    await attachLead(session, lead.address);
+    await launchSession(initSession(dir, selected));
   });
 program.command('attach [session]')
   .description('Attach existing roles to this terminal or Herdr workspace')
@@ -298,7 +295,7 @@ program.command('worker <action>')
       const slot = slotNumber(options.slot);
       if (!existsSync(path.join(session.dir, 'runtime.json'))) throw new Error('Restore the legacy session with start before managing workers');
       const override = { cli: options.cli as string | undefined, model: options.model as string | undefined };
-      const selected = effectiveRoles(session.roles, undefined, { [role]: override })[role];
+      const { selected } = resolveRole(session, role, override);
       await warnWorkerModel(role, selected);
       const terminal = await reconcileRole(session, role, slot, { dsqCommand: invocation(), parentTerminalId: process.env.HC_TERMINAL_ID,
         cwd: options.cwd as string | undefined, cli: selected.cli, model: selected.model }, hc);
@@ -322,19 +319,20 @@ program.command('status [session]')
   .description('Show approvals, evidence, next steps and live workers')
   .option('--json', 'Local structured status without contacting Core')
   .option('--local', 'Inspect persisted status without contacting Core')
+  .option('--details', 'Include full scopes, assignments and diagnostic details')
   .option('--all')
   .option('--dir <path>')
   .action(async (id: string | undefined, options: Options) => {
     if (id && options.all) throw new Error('Choose a session name or --all');
     const dir = workspace(options);
-    const sessions = options.all ? sessionIds(dir).map(name => loadSession(dir, name)) : [existing(dir, id)];
+    const sessions = options.all ? listStoredSessions(dir) : [existing(dir, id)];
     if (options.json) {
       const statuses = sessions.map(localStatus);
       console.log(JSON.stringify(options.all ? statuses : statuses[0], null, 2));
       return;
     }
     for (const session of sessions) {
-      console.log(renderStatus(localStatus(session)));
+      console.log(renderStatus(localStatus(session), Boolean(options.details)));
       if (options.local) continue;
       const runtime = await listRuntime(session, hc);
       if (runtime) {
@@ -345,13 +343,18 @@ program.command('status [session]')
           try {
             const terminal = await hc.getTerminal(provider.address);
             return { role, slot: Number(slot), label, ...provider, state: terminal.state, status: terminal.status,
-              identityMatches: terminal.labels.ds_instance === provider.instance };
+              identityMatches: matchesProvider(session, runtime, key, provider, terminal) };
           } catch (error) {
             return { role, slot: Number(slot), label, ...provider, state: 'unavailable', error: String(error) };
           }
         }));
-        console.log(JSON.stringify({ ...runtime, providers }, null, 2));
+        if (options.details) console.log(JSON.stringify({ ...runtime, providers }, null, 2));
+        else for (const provider of providers) {
+          const identity = 'identityMatches' in provider && provider.identityMatches === false ? ' (identity mismatch)' : '';
+          console.log(escapeTerminalText(`${provider.label} · ${provider.state}${identity}`));
+        }
       }
+      if (!options.details) continue;
       console.log(JSON.stringify(await hc.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }), null, 2));
       const events = path.join(session.dir, 'events.jsonl');
       console.log(existsSync(events) ? readFileSync(events, 'utf8').trim().split('\n').slice(-8).join('\n') : 'No events');
@@ -366,9 +369,10 @@ program.command('stop [session]')
     if (id && options.all) throw new Error('Choose a session name or --all');
     if (options.includeLead && (!id || options.all)) throw new Error('--include-lead requires one explicit session');
     const dir = workspace(options);
-    const sessions = options.all ? sessionIds(dir).map(name => loadSession(dir, name)) : [existing(dir, id)];
+    const sessions = options.all ? listStoredSessions(dir, process.env, { strict: true }) : [existing(dir, id)];
     let stopped = 0;
-    for (const session of sessions) {
+    for (const row of sessions) {
+      const session = options.all ? loadSession(dir, row.sessionId) : row;
       if (!existsSync(path.join(session.dir, 'runtime.json'))) throw new Error(`Legacy session ${session.sessionId} requires verified restoration before stopping`);
       stopped += await stopManagedRoles(session, hc, Boolean(options.includeLead));
     }

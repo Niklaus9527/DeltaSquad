@@ -1,4 +1,4 @@
-import { resolveExecutable, execSafe } from '../hc.js';
+import { binaryCheck, execSafe } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
 const readTools = 'Read,Glob,Grep,LS,Bash(git status*),Bash(git diff*),Bash(git log*),Bash(hc read *),Bash(hc send *)';
 const policyPath = (value: string) => {
@@ -15,10 +15,7 @@ export const claude: Adapter = {
     login: 'Launch claude and complete its official sign-in',
     docs: 'https://code.claude.com/docs/en/overview',
   },
-  async checkBinary(_model, env = process.env) {
-    const path = resolveExecutable('claude', env);
-    return { ok: Boolean(path), path, bin: 'claude' };
-  },
+  checkBinary: (_model, env) => binaryCheck('claude', env),
   async checkAuth(env = process.env) {
     const result = await execSafe('claude', ['auth', 'status', '--json'], { env, timeout: 5000 });
     if (result.ok) return 'verified';

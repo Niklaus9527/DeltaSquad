@@ -2,8 +2,6 @@
 
 [English](README.md) · [安装指南](docs/getting-started.md) · [命令参考](docs/cli.md) · [版本发布](https://github.com/Niklaus9527/DeltaSquad/releases)
 
-> [安装 v0.4.0](docs/getting-started.md#choose-one-installation-path) · [从旧版升级](docs/getting-started.md#upgrade-an-existing-installation)
-
 **让你常用的 AI 编程工具分工协作，分别负责需求梳理、代码实现和独立审查。**
 
 在终端里把任务交给 Lead。你确认需求、批准方案、验收结果。
@@ -30,7 +28,7 @@ DeltaSquad 支持 macOS、Linux 和 Windows。普通终端通过
 
 ### 1. 安装并选择工具
 
-按照[安装指南](docs/getting-started.md#choose-one-installation-path)下载并校验 v0.4.0 安装包。
+按照[安装指南](docs/getting-started.md#choose-one-installation-path)下载并校验正式版安装包。
 安装脚本会自动打开配置向导。通过 npm 安装的用户可运行 `dsq setup`。
 
 ```sh
@@ -74,7 +72,8 @@ dsq approve --session feature-search --request <id>
 | 我想做什么 | 命令 |
 | --- | --- |
 | 查找会话 | `dsq sessions` |
-| 查看运行中的角色，找到审查文件所在目录 | `dsq status feature-search` |
+| 查看进展、阻碍和下一步 | `dsq status feature-search` |
+| 查看派工明细、运行中的角色与最近事件 | `dsq status feature-search --details` |
 | 离线读取审批记录和验证证据，不连接 Core | `dsq status feature-search --json` |
 | 从另一个终端连接到现有会话 | `dsq attach feature-search` |
 | 恢复已保存的任务 | `dsq resume feature-search` |
@@ -105,10 +104,12 @@ dsq approve --session feature-search --request <id>
 
 | 目标 | 文档 |
 | --- | --- |
-| 安装、升级或卸载 | [入门指南](docs/getting-started.md) |
+| 安装或卸载 DeltaSquad | [入门指南](docs/getting-started.md) |
+| 检查并安装更新 | [更新命令](docs/cli.md#check-or-install-an-update) |
 | 从提出需求到审查验收 | [协作流程](docs/workflow.md) |
 | 查命令或恢复会话 | [命令参考](docs/cli.md) · [故障排查](docs/troubleshooting.md) |
 | 选择工具或接入新 CLI | [配置说明](docs/configuration.md) · [适配器](docs/adapters.md) |
+| 对比真实任务中的人工投入、返工和结果 | [任务记录模板](docs/field-notes.md) |
 | 理解架构或参与开发 | [架构设计](ARCHITECTURE.md) · [贡献指南](CONTRIBUTING.md) |
 
 [MIT 许可证](LICENSE)

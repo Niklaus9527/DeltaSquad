@@ -5,8 +5,9 @@ import path from 'node:path';
 import { canonicalWorkspace } from '../config.js';
 import { worktreeRoot } from '../scope.js';
 import { resolveCommand } from '../hc.js';
+import { sha256 } from '../shared/hash.js';
 
-export const sha256 = (bytes: string | Buffer): string => createHash('sha256').update(bytes).digest('hex');
+export { sha256 };
 
 export interface Snapshot {
   workspace: string;

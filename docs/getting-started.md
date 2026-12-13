@@ -2,20 +2,19 @@
 
 [DeltaSquad](../README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-Choose an installer for **v0.4.0** or [build from source](#try-v040-from-source).
-If you have active sessions, read [upgrading](#upgrade-an-existing-installation) first.
+Choose a published release or [build v0.5.0 from source](#try-v050-from-source).
 
 ## Choose one installation path
 
-Download **one** of the following files and [SHA256SUMS](https://github.com/Niklaus9527/DeltaSquad/releases/download/v0.4.0/SHA256SUMS)
-from the [v0.4.0 release](https://github.com/Niklaus9527/DeltaSquad/releases/tag/v0.4.0).
-The source archives are for developers.
+Open the [latest stable release](https://github.com/Niklaus9527/DeltaSquad/releases/latest).
+Download `SHA256SUMS` and **one** of the assets below from the same release.
+Replace `X.Y.Z` in the commands with its version, without the leading `v`.
 
 | Your environment | Download | Run after verifying |
 | --- | --- | --- |
-| Node.js 20+ and npm with a writable global prefix | [deltasquad-0.4.0.tgz](https://github.com/Niklaus9527/DeltaSquad/releases/download/v0.4.0/deltasquad-0.4.0.tgz) | `npm install -g ./deltasquad-0.4.0.tgz` |
-| macOS or Linux with curl and tar | [install.sh](https://github.com/Niklaus9527/DeltaSquad/releases/download/v0.4.0/install.sh) | `sh ./install.sh` |
-| Windows with PowerShell | [install.ps1](https://github.com/Niklaus9527/DeltaSquad/releases/download/v0.4.0/install.ps1) | `.\install.ps1` |
+| Node.js 20+ and npm with a writable global prefix | `deltasquad-X.Y.Z.tgz` | `npm install -g --ignore-scripts ./deltasquad-X.Y.Z.tgz` |
+| macOS or Linux with curl and tar | `install.sh` | `sh ./install.sh` |
+| Windows with PowerShell | `install.ps1` | `.\install.ps1` |
 
 ### Verify the download
 
@@ -24,9 +23,9 @@ the name of the script if you chose an installer.
 
 | Platform | Command |
 | --- | --- |
-| macOS | `shasum -a 256 deltasquad-0.4.0.tgz` |
-| Linux | `sha256sum deltasquad-0.4.0.tgz` |
-| PowerShell | `Get-FileHash -Algorithm SHA256 .\deltasquad-0.4.0.tgz` |
+| macOS | `shasum -a 256 deltasquad-X.Y.Z.tgz` |
+| Linux | `sha256sum deltasquad-X.Y.Z.tgz` |
+| PowerShell | `Get-FileHash -Algorithm SHA256 .\deltasquad-X.Y.Z.tgz` |
 
 Compare the full digest with the line for that filename in `SHA256SUMS`.
 Stop on a mismatch. Both scripts are unsigned. If PowerShell policy
@@ -37,7 +36,7 @@ installation.
 
 Run the installation command from the first table in the download directory.
 
-- **npm package** — Run `dsq --version` and check for `0.4.0`. Then run
+- **npm package** — Run `dsq --version` and check for the release version. Then run
   `dsq setup` to open the wizard.
 - **Installer** — The script prepares a user-level Node runtime if needed,
   checks the downloaded package against an embedded digest and opens setup
@@ -48,7 +47,7 @@ Run the installation command from the first table in the download directory.
 Both `dsq` and `deltasquad` run the same command.
 After installation, [choose the agents](#choose-the-agents).
 
-## Try v0.4.0 from source
+## Try v0.5.0 from source
 
 Use Node.js 20+ and npm from the root of this checkout. If you want to
 keep existing defaults, skip the setup step. Setup writes to the same
@@ -62,7 +61,7 @@ node dist/cli.js setup
 node dist/cli.js doctor
 ```
 
-Check for `0.4.0`. Building leaves the global launcher alone.
+Check for `0.5.0`. Building leaves the global launcher alone.
 
 When using the source build, replace `dsq` with
 `node` followed by the absolute path to the built `dist/cli.js` from
@@ -130,24 +129,10 @@ For the TUI, launch `herdr` in the project and start or attach inside a pane.
 For the GUI, open a terminal in the project's space in the Herdr desktop app.
 [CLI reference](cli.md) covers input transfer and stopping individual workers.
 
-## Upgrade an existing installation
+## Updates
 
-- Finish active assignments before switching versions. Keep the original
-  [configuration and state directories](configuration.md#locate-settings-and-state).
-  A new installation can still pick up old role overrides.
-- Install the verified archive using the same npm environment or run the
-  corresponding release installer. Check `dsq --version` and `dsq doctor`.
-  Use `dsq setup` if you need to change global defaults.
-- **From v0.3.0 to v0.4.0** — Collect outstanding results and stop
-  the old roles before switching. Inspect old overrides under
-  `<configDir>/roles/` for obsolete approval instructions. The new CLI can
-  [read an old session](troubleshooting.md#legacy-sessions), but a new
-  assignment needs a current plan and fresh human approval.
-- **From v0.2.0** — For a session that used a foreground Lead, confirm that
-  process has exited before [restoring it](troubleshooting.md#legacy-sessions).
-- **From the Bash release** — Keep the old checkout and run history.
-  Check for old launcher and role links and follow the
-  [v0.2.0 migration notes](https://github.com/Niklaus9527/DeltaSquad/releases/tag/v0.2.0).
+See [Check or install an update](cli.md#check-or-install-an-update) for
+`dsq update --check` and `dsq update`.
 
 ## Uninstall
 

@@ -2,12 +2,29 @@
 
 [DeltaSquad](../README.md) · [Installation](getting-started.md) · [CLI reference](cli.md)
 
-These commands target [v0.4.0](getting-started.md#choose-one-installation-path).
+These commands target [v0.5.0](getting-started.md#choose-one-installation-path).
 Keep the original workspace path, session name and assignment UUID during
 recovery. From the project, replace `feature-search` with your session name.
 Use `dsq status feature-search --local` for a readable summary or
 `dsq status feature-search --json` for structured details. Both work without
 connecting to Core. Omit both flags to also inspect live processes.
+
+## An update did not complete
+
+Check `dsq --version` and `deltasquad --version` in the original terminal.
+If either is missing or the versions differ, locate both launchers and
+check your Node environment. With multiple Node installations, each may
+have its own global npm prefix.
+
+A failed version check, unexpected release, rejected launcher or incorrect
+checksum stops the update before installation. Keep the working version
+and retry after resolving the cause. For a source checkout, rebuild from
+the chosen revision.
+
+If npm started and the installation broke, check the recovery message for
+the release and npm prefix. [Verify the archive](getting-started.md#verify-the-download)
+and reinstall it in that prefix. There is no automatic rollback. Keep the
+existing configuration and sessions.
 
 ## A CLI rejects the selected model
 
@@ -53,7 +70,7 @@ may still be able to alter local files.
 
 **Check the existing UUID before sending anything else.** Find it in the
 original dispatch output, the handoff or the assignments shown by
-`dsq status feature-search`. Substitute that UUID in the following command.
+`dsq status feature-search --local --details`. Substitute that UUID in the following command.
 
 ```text
 dsq dispatch --session feature-search --status <uuid>
@@ -72,7 +89,7 @@ loss. An uncaptured reply can scroll out of reach.
 | `completed` | Inspect the diff, actual test output and any report. Confirm that they still cover the code under review. |
 | `failed` or `interrupted` | Inspect partial changes and confirm the Worker has stopped working on this task before preparing a replacement with a fresh UUID. |
 
-If the outcome remains unclear, inspect the terminal address in `dsq status`
+If the outcome remains unclear, inspect the terminal address in `dsq status --details`
 and read that Worker with `hc read <address>` when `hc` is on your PATH. An idle
 terminal alone cannot establish success. Preserve the evidence and ask the
 user before stopping an unresolved Worker.
@@ -149,19 +166,12 @@ interactive terminal. Outstanding findings still require resolution.
    `dsq attach feature-search --write`. If the transfer times out, detach
    the previous input view and retry.
 
-### Legacy sessions
+### Recover a session without runtime metadata
 
-For a v0.3.0 session, inspect local status and recover earlier replies by
-their original IDs. Legacy approvals and receipts remain historical
-evidence. They cannot authorize new work. Review old role overrides,
-then have the Lead prepare `plan.json` and request fresh approval. Keep
-old and new versions from running the session concurrently.
-
-When a session lacks `runtime.json`, first locate the old foreground Lead
-and confirm it has exited. Only then use
-`dsq resume feature-search --confirm-legacy-lead-stopped`.
-The same flag is available on `start`. It lets restoration proceed and
-cannot stop an old process.
+If `runtime.json` is missing, confirm that the foreground Lead has exited
+before running `dsq resume feature-search --confirm-legacy-lead-stopped`.
+The same flag is available on `start`. It allows recovery to proceed and
+cannot stop a running process.
 
 ### Core identity or lock errors
 
@@ -169,6 +179,11 @@ For a Core identity mismatch, check the original user, Core session and socket.
 Reconnect to the original Core before operating on managed roles. A restart
 under the same Core ID triggers revalidation. A different Core ID blocks
 automatic reuse.
+
+The state directory and the npm prefix used for updates must support hard
+links within a directory. If an error mentions `link` or unsupported file
+operations, verify permissions and use a local filesystem that supports
+hard links. Keep the original records when moving state.
 
 For a busy lock, wait for the named process to finish. DeltaSquad can recover
 a lock after verifying its owner has exited. If it reports a malformed or

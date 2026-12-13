@@ -1,4 +1,4 @@
-import { resolveExecutable, execSafe } from '../hc.js';
+import { binaryCheck, execSafe } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog } from '../config.js';
 import { parseCatalog } from './shared/catalog.js';
 const recommended = ['Gemini 4 Neon (High)', 'Gemini 4 Neon (Low)'];
@@ -28,10 +28,7 @@ export const agy: Adapter = {
     docs: 'https://antigravity.google/docs/getting-started/?tab=cli',
   },
   leadHint: 'Allow hc in the CLI policy, or pre-launch workers: dsq start --with builder=1,auditor=1',
-  async checkBinary(_model, env = process.env) {
-    const path = resolveExecutable('agy', env);
-    return { ok: Boolean(path), path, bin: 'agy' };
-  },
+  checkBinary: (_model, env) => binaryCheck('agy', env),
   async checkAuth() { return 'unknown'; },
   modelCatalog,
   async listModels(_role, env = process.env, catalog) {

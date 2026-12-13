@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { sha256 } from './shared/hash.js';
+import { isSlotNumber, isWorkspaceHash } from './shared/validation.js';
 import path from 'node:path';
 
 export interface ProcessOptions {
@@ -18,13 +19,12 @@ export interface WorkerInput {
   argv: string[]; env: Record<string, string>;
   parentTerminalId?: string | null;
 }
-const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-export const modelFingerprint = (model: string) => hash(model).slice(0, 12);
+export const modelFingerprint = (model: string) => sha256(model).slice(0, 12);
 export function workerName(ws: string, session: string, role: string, slot: number): string {
-  if (!/^[a-f0-9]{6}$/.test(ws) || !/^(lead|builder|auditor)$/.test(role) || !Number.isInteger(slot) || slot < 1 || slot > 99) {
+  if (!isWorkspaceHash(ws) || !/^(lead|builder|auditor)$/.test(role) || !isSlotNumber(slot)) {
     throw new Error('Invalid worker identity (slot must be 1–99)');
   }
-  return `${role}-${ws}-${hash(session).slice(0, 6)}-${slot}`;
+  return `${role}-${ws}-${sha256(session).slice(0, 6)}-${slot}`;
 }
 export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
   if (!bin || /[\0\r\n]/.test(bin)) return undefined;

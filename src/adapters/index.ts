@@ -4,7 +4,8 @@ import {
   baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions,
   type Adapter, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId,
 } from '../config.js';
-import { execSafe, resolveExecutable } from '../hc.js';
+import { isAdapterId, isInstallableNpmName } from '../shared/validation.js';
+import { execSafe, binaryCheck } from '../hc.js';
 import { agy } from './agy.js';
 import { codex } from './codex.js';
 import { claude } from './claude.js';
@@ -13,7 +14,7 @@ import { custom } from './custom.js';
 
 export type { ModelOption, BuildRequest, BuiltCommand, Adapter, AuthStatus, AdapterInstallSpec, DeclarativeAdapterManifest } from '../config.js';
 export { baseDeltaSquadEnv, modelOptions } from '../config.js';
-export { binaryCheck } from '../hc.js';
+export { binaryCheck };
 export const adapters: Record<string, Adapter> = { agy, codex, claude, copilot, custom };
 
 export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string, reportDir: string): string {
@@ -53,7 +54,7 @@ function validateManifest(value: unknown): DeclarativeAdapterManifest {
   const item = object(value, 'manifest');
   if (item.version !== 1) throw new Error('version must be 1');
   text(item.id, 'id');
-  if (!/^[a-z][a-z0-9-]*$/.test(item.id)) throw new Error('id must contain lowercase letters, digits and hyphens');
+  if (!isAdapterId(item.id)) throw new Error('id must contain lowercase letters, digits and hyphens');
   if (Object.hasOwn(adapters, item.id)) throw new Error(`id ${item.id} is reserved for a built-in adapter`);
   text(item.displayName, 'displayName');
   text(item.familyHint, 'familyHint');
@@ -68,8 +69,7 @@ function validateManifest(value: unknown): DeclarativeAdapterManifest {
   if (typeof install.kind !== 'string' || !['npm', 'manual'].includes(install.kind)) throw new Error('install.kind must be npm or manual');
   if (install.kind === 'npm' || install.package !== undefined) {
     text(install.package, 'install.package');
-    if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(install.package)
-      || install.package.startsWith('-')) {
+    if (!isInstallableNpmName(install.package)) {
       throw new Error('install.package must be a valid npm package name');
     }
   }
@@ -112,10 +112,7 @@ function compileAdapter(manifest: DeclarativeAdapterManifest, env: NodeJS.Proces
   return {
     id: manifest.id, displayName: manifest.displayName, familyHint: manifest.familyHint,
     isolation: manifest.isolation, install: manifest.install, builtin: false,
-    async checkBinary(_model, callEnv = env) {
-      const found = resolveExecutable(manifest.binary, callEnv);
-      return { ok: Boolean(found), path: found, bin: manifest.binary };
-    },
+    checkBinary: (_model, callEnv = env) => binaryCheck(manifest.binary, callEnv),
     async checkAuth(callEnv = env) {
       if (!manifest.auth) return 'unknown';
       const result = await execSafe(manifest.binary, manifest.auth.args, { env: callEnv, timeout: 5000 });

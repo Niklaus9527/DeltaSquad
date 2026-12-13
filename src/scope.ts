@@ -2,6 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import path from 'node:path';
 import type { Assignment, Runtime, Session } from './session/types.js';
 import { atomicWriteJson, canonicalWorkspace, withStateLock, ws6 } from './config.js';
+import { isWorkspaceHash } from './shared/validation.js';
 
 // Validate even uncreated files. Never resolve a symlink before checking its component.
 export function assertScopedFile(workspace: string, relative: string): string {
@@ -40,6 +41,16 @@ export function overlaps(a: string, b: string): boolean {
   return left === right || left.startsWith(right + path.sep) || right.startsWith(left + path.sep);
 }
 
+export function scopedFiles(workspace: string, files: string[]): string[] {
+  const paths = files.map(file => assertScopedFile(workspace, file));
+  for (const [index, file] of paths.entries()) {
+    for (let i = 0; i < index; i++) {
+      if (overlaps(file, paths[i])) throw new Error('Duplicate or overlapping files in scope');
+    }
+  }
+  return paths;
+}
+
 type Claim = { session: string; workspace: string; createdAt: string };
 export const pending = (task: {state: string}) => ['preparing', 'intent', 'dispatch_unknown', 'blocked'].includes(task.state);
 
@@ -70,7 +81,7 @@ function liveClaims(root: string, previous: Claim[], targetBucket: string, confl
   const claims: Claim[] = [];
   const registered = new Map(previous.map(claim => [claim.session, claim.createdAt]));
   for (const bucket of readdirSync(root, { withFileTypes: true })) {
-    if (!bucket.isDirectory() || !/^[a-f\d]{6}$/.test(bucket.name)) continue;
+    if (!bucket.isDirectory() || !isWorkspaceHash(bucket.name)) continue;
     const base = path.join(root, bucket.name);
     for (const item of readdirSync(base, { withFileTypes: true })) {
       if (!item.isDirectory()) continue;

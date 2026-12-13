@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { withStateLock } from '../src/config.js';
 
 const configModule = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/config.js')).href;
@@ -131,6 +131,30 @@ test('SIGKILL of an actual lock holder permits competing real processes to recov
     f.cleanup();
   }
 });
+test('interruption before writing owner data cannot leave an empty public lock', async () => {
+  const f = fixture();
+  try {
+    // Terminate a separate process immediately after its real exclusive open.
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const { withStateLock } = await import(process.argv[1]);
+      const open = fs.openSync;
+      fs.openSync = (...args) => {
+        const fd = open(...args);
+        if (args[1] === 'wx') process.exit(73);
+        return fd;
+      };
+      syncBuiltinESMExports();
+      await withStateLock(process.argv[2], async () => process.exit(74));
+    `, configModule, f.lock], { shell: false, encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, 73, child.stderr);
+    assert.equal(existsSync(f.lock), false);
+    await withStateLock(f.lock, async () => assert.equal(JSON.parse(readFileSync(f.lock, 'utf8')).pid, process.pid));
+    assertReleased(f.root, f.lock);
+  } finally { f.cleanup(); }
+});
+
 test('single-file lock creates its parent and controls directory and file permissions', async () => {
   const f = fixture();
   const lock = path.join(f.root, 'new-parent', '.state.lock');

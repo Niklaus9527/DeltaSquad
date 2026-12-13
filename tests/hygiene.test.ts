@@ -69,6 +69,7 @@ const isUtility = (id: string) => /^(config|hc)(\.ts$|\/)/.test(id) || id.starts
 function allowedDependency(from: string, to: string): boolean {
   if (isUtility(to)) return true;
   if (isUtility(from)) return false;
+  if (from.startsWith('session/') && to === 'dispatch.ts') return false;
   if (!from.startsWith('adapters/')) return !to.startsWith('adapters/') || to === registry;
   if (from === registry) return to.startsWith('adapters/');
   // Both adapters/foo.ts and adapters/foo/index.ts can use private helpers in adapters/foo/.

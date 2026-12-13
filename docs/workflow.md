@@ -2,7 +2,7 @@
 
 [DeltaSquad](../README.md) · [First session](getting-started.md) · [CLI reference](cli.md)
 
-This walkthrough uses [v0.4.0](getting-started.md#choose-one-installation-path).
+This walkthrough uses [v0.5.0](getting-started.md#choose-one-installation-path).
 You want to add keyword and category filters to a product list while keeping
 its price sort. Start the task from the project directory.
 
