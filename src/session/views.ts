@@ -40,8 +40,11 @@ export async function claimSessionWriter(session: Session, hc: RuntimeHc = new H
   }
   return updateRuntime(session, hc, async runtime => ({ id, observe: !claimWriter(runtime, id) }));
 }
-export function isSessionWriter(sessionDir: string, id: string): boolean {
+export function isSessionWriter(sessionDir: string, id: string, expected?: Runtime): boolean {
   const runtime = JSON.parse(readFileSync(path.join(sessionDir, 'runtime.json'), 'utf8')) as Runtime;
+  const prior = expected?.providers['advisor/1'];
+  if (expected && (runtime.stopping || !prior || !sameProvider(runtime, 'advisor/1', prior, expected.core)
+    || prior.proof !== runtime.providers['advisor/1'].proof)) return false;
   return runtime.writer?.id === id && runtime.writer.pid === process.pid
     && runtime.writer.generation === performance.timeOrigin && !runtime.writer.revoked;
 }
@@ -157,7 +160,8 @@ export async function refreshFrontendNames(session: Session, hc: RuntimeHc, fron
       const stored = currentView(state, id, view);
       if (!stored || stored.closed || !keepRunning()) return;
       if (!failure) stored.target.label = label;
-      stored.error = failure || warning;
+      stored.error = failure;
+      stored.warning = warning;
     });
   }
 }
@@ -237,14 +241,14 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
       }
       stored.view = view;
       stored.closed = false;
-      stored.error = warning;
+      stored.warning = warning;
       return true;
     });
   } finally {
     if (!published && view) await closeView(view, options.env);
   }
-  const message = failure || warning;
-  if (message) appendEvent(session, 'view_failed', { role, slot, frontend: frontend.kind, message });
+  if (failure) appendEvent(session, 'view_failed', { role, slot, frontend: frontend.kind, message: failure });
+  else if (published && warning) appendEvent(session, 'view_warning', { role, slot, frontend: frontend.kind, message: warning });
 }
 
 export async function syncSessionViews(session: Session, options: AttachOptions, hc: RuntimeHc = new HcClient(options.env), reopen = false): Promise<void> {

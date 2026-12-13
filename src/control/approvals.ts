@@ -9,11 +9,20 @@ import { escapeTerminalText, isAdapterId, isSingleLineText as text, isUuid } fro
 export type Context = { dir: string; workspace: string; sessionId: string; roles: Record<RoleId, RoleConfig> };
 export type Gate = 1 | 2 | 3 | 'lightweight';
 export type Delivery = { ready: boolean; digest: string; summary: string };
+const testArgs = ['--test', '--test-reporter=tap'] as const;
+export const nodeTest = {
+  action: 'node-test', args: testArgs, command: ['node', ...testArgs].join(' '),
+  scope: 'Isolated read-only copy · temporary writes only · no network, sockets or installed dependencies',
+} as const;
+export interface CheckSpec {
+  id: string; command: string; optional?: boolean; counts?: boolean;
+  action?: typeof nodeTest.action | 'local'; argv?: string[];
+}
 export interface Plan {
   workspace: string;
   files: string[];
   roles: Record<WorkerRole, RoleConfig & { provider?: string }>;
-  checks: { id: string; command: string; optional?: boolean }[];
+  checks: CheckSpec[];
   review: { required: boolean; differentProvider?: boolean };
 }
 
@@ -72,11 +81,29 @@ function validatedPlan(raw: string) {
 
   if (!Array.isArray(plan.checks)) throw new Error('Expected plan.json checks array');
   const ids = new Set<string>();
+  let managed: CheckSpec['action'];
   for (const check of plan.checks) {
-    fields(check, ['id', 'command', 'optional'], 'check');
+    fields(check, ['id', 'command', 'optional', 'counts', 'action', 'argv'], 'check');
     if (!text(check.id) || ids.has(check.id) || !text(check.command)
+      || (check.counts !== undefined && typeof check.counts !== 'boolean')
       || (check.optional !== undefined && typeof check.optional !== 'boolean')) {
-      throw new Error('Invalid plan.json check: provide unique IDs, commands and optional boolean flags');
+      throw new Error('Invalid plan.json check: provide unique IDs, commands and boolean flags');
+    }
+    if (check.action === 'local') {
+      const args = check.argv;
+      if (managed === nodeTest.action || check.optional || typeof check.counts !== 'boolean'
+        || !Array.isArray(args) || !args.length || !args.every(arg => text(arg))
+        || !/^[a-zA-Z0-9][a-zA-Z0-9_.+-]*$/.test(args[0]) || args.join(' ') !== check.command) {
+        throw new Error('Local checks need a tool name, literal argv matching command and explicit counts. Use one execution mode per plan.');
+      }
+      managed = 'local';
+    } else if (check.argv !== undefined) {
+      throw new Error('Only trusted local checks may specify argv');
+    } else if (check.action !== undefined) {
+      if (managed || check.action !== nodeTest.action || check.command !== nodeTest.command || check.optional || check.counts === false) {
+        throw new Error(`Use at most one required ${nodeTest.action} action with command "${nodeTest.command}" and test counts`);
+      }
+      managed = nodeTest.action;
     }
     ids.add(check.id);
   }
@@ -89,12 +116,14 @@ export function parsePlan(raw: string): Plan {
 }
 
 type Reference = { id: string; gate: Gate; digest: string };
+type Pending = Reference & { until?: number };
 type Decision = Reference & { approvedAt: string };
 interface Ledger {
   version: 1;
   workspace: string;
   sessionId: string;
-  pending?: Reference;
+  pending?: Pending;
+  returned?: Reference;
   history: Decision[];
   gate1?: string;
   gate2?: string;
@@ -127,6 +156,10 @@ function read(file: string): string {
   if (!bytes.equals(Buffer.from(value)) || !value.trim()) throw new Error(`Missing UTF-8 content: ${file}`);
   return value;
 }
+export function draftPlan(ctx: Context) {
+  return parsePlan(read(path.join(realpathSync(ctx.dir), manifest)));
+}
+
 function ledger(ctx: Context): Ledger {
   const file = indexPath(ctx);
   const parent = lstatSync(path.dirname(file), { throwIfNoEntry: false });
@@ -286,7 +319,7 @@ function preview(ref: Reference, saved: Snapshot): View {
 
 // Mutations run under the caller's session lock. No user interaction is performed while locked.
 // Only the atomic index makes a separately persisted request eligible for confirmation.
-export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery): View {
+export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, until?: number): View {
   if (![1, 2, 3, 'lightweight'].includes(gate)) throw new Error('Choose Gate 1, 2, 3 or lightweight');
   const state = ledger(ctx);
   const { parent, inputs } = capture(ctx, state, gate, delivery);
@@ -297,7 +330,7 @@ export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery): 
   const file = control(ctx, `request-${id}.json`);
   const bytes = JSON.stringify(saved, null, 2) + '\n';
   atomicWriteText(file, bytes);
-  state.pending = { id, gate, digest: hash(bytes) };
+  state.pending = { id, gate, digest: hash(bytes), ...(until && { until }) };
   atomicWriteJson(indexPath(ctx), state);
   return preview(state.pending, saved);
 }
@@ -315,6 +348,75 @@ function currentRequest(ctx: Context, state: Ledger, id: string, delivery?: Deli
 }
 export function previewApproval(ctx: Context, id: string, delivery?: Delivery): View {
   return currentRequest(ctx, ledger(ctx), id, delivery);
+}
+export function pendingApproval(ctx: Context) {
+  return ledger(ctx).pending;
+}
+
+// Build the short view from exactly what was shown for approval. Keep display
+// text out of the frozen inputs so changing this layout cannot stale a plan.
+export function planSummary(ctx: Context, ref: Reference): string {
+  const { inputs, changes } = snapshot(ctx, ref);
+  const excerpt = (value: string) => {
+    const prose = value.split('\n').filter(line => !/^\s*#/.test(line)).join(' ').trim();
+    const text = (prose || value).replace(/\s+/g, ' ');
+    return text.length > 180 ? text.slice(0, 179) + '…' : text;
+  };
+  const lines = [`Gate ${ref.gate} · ${ctx.sessionId} · ${ctx.workspace}`];
+  if (ref.gate === 'lightweight') lines.push('One small, reversible Builder assignment only.');
+  if (ref.gate !== 2) lines.push(excerpt(inputs[req]));
+  if (inputs[manifest]) {
+    const plan: Plan = JSON.parse(inputs[manifest]);
+    const automatic = plan.checks.filter(item => item.action);
+    lines.push(excerpt(inputs[design]), `${plan.files.length} files in ${plan.workspace} · ${excerpt(plan.files.join(', '))}`,
+      `Checks · ${excerpt(plan.checks.map(c => c.id + (c.optional ? ' (optional)' : '')).join(', '))}`,
+      automatic[0]?.action === 'local'
+        ? 'Local · separate trust decision for this candidate (user account and network access)\n' +
+          automatic.map(c => JSON.stringify(c.argv)).join('\n')
+        : automatic.length ? `Automatic · ${nodeTest.command}\n${nodeTest.scope}` : 'Checks require reported evidence.',
+      'Independent review · ' + (plan.review.required ? 'required' : 'NOT required'));
+  }
+  if (changes[0] !== 'First request for this gate') lines.push(excerpt(changes.join(' ')));
+  return escapeTerminalText(lines.join('\n'));
+}
+
+// Only a live wait opts into the writable view. A separate terminal can still
+// review a timed-out request, or the caller can resume it by its original ID.
+export function setApprovalWait(ctx: Context, id: string, until?: number) {
+  const state = ledger(ctx);
+  if (state.pending?.id === id) {
+    if (until) state.pending.until = until;
+    else delete state.pending.until;
+    atomicWriteJson(indexPath(ctx), state);
+    return state.pending;
+  }
+  return state.returned?.id === id ? state.returned : state.history.find(item => item.id === id);
+}
+
+export function returnForDiscussion(ctx: Context, id: string, digest: string, delivery?: Delivery) {
+  const state = ledger(ctx);
+  const request = currentRequest(ctx, state, id, delivery);
+  if (request.approved || request.digest !== digest) throw new Error('Approval request changed after preview');
+  state.returned = { id, gate: request.gate, digest };
+  delete state.pending;
+  atomicWriteJson(indexPath(ctx), state);
+}
+
+// A recorded decision can cease to authorize work after a later draft,
+// parent, candidate or evidence change. Never resume from history alone.
+export function approvalOutcome(ctx: Context, ref: Reference, evaluate: () => Delivery) {
+  const state = ledger(ctx);
+  const matches = (item?: Reference) => item?.id === ref.id && item.digest === ref.digest && item.gate === ref.gate;
+  if (matches(state.pending)) {
+    try { currentRequest(ctx, state, ref.id, ref.gate === 3 ? evaluate() : undefined); }
+    catch { return 'stale'; }
+    return state.pending?.until ? 'timeout' : 'fallback';
+  }
+  if (matches(state.returned)) return 'revise';
+  const key = ref.gate === 1 ? 'gate1' : ref.gate === 3 ? 'gate3' : 'gate2';
+  if (state[key] !== ref.id || !state.history.some(matches)) return 'stale';
+  const status = inspectApprovals(ctx, () => ref.gate === 3 ? evaluate() : undefined).approvals;
+  return status[key] && status.decisions?.[key] === ref.id ? 'approved' : 'stale';
 }
 export function confirmApproval(ctx: Context, id: string, delivery?: Delivery, shownDigest?: string): View {
   const state = ledger(ctx);
@@ -348,7 +450,7 @@ interface ApprovalStatus {
   gate3: boolean;
   lightweight?: boolean;
   assignmentId?: string;
-  pending?: Reference;
+  pending?: Pending;
   reason?: string;
 }
 // Evaluate evidence against the plan we just verified, without another ledger read.

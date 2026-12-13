@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, symlinkSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,8 +10,9 @@ import { canonicalWorkspace, configDir, stateRoot, ws6, writeGlobalConfig, readG
 import { reserveWorkspace } from '../src/scope.js';
 import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, watchSessionViews, claimSessionWriter, releaseSessionWriter, type RuntimeHc } from '../src/session.js';
 import { approvalStatus, approvedPlan, requestApproval, confirmApproval, planTemplate, type Gate } from '../src/control/approvals.js';
+import { captureCandidate, ensureBaseline, recordChecks } from '../src/control/evidence.js';
 import { localStatus } from '../src/control/commands.js';
-import { HcClient, modelFingerprint, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
+import { HcClient, HcError, modelFingerprint, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
 
 const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
 function fixture() {
@@ -240,10 +241,10 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
       assert.ok(prompt.includes(handoff), 'handoff must be delivered in the runtime prompt, not only environment');
       assert.ok(prompt.includes(`Slot: ${slot}`));
       assert.ok(prompt.includes(path.join(s.dir, 'reports')));
-      assert.match(prompt, /await Advisor dispatch/);
+      assert.equal(prompt.match(/await Advisor dispatch/g)?.length, 1);
       assert.match(prompt, /DSQ_RESULT/);
       assert.doesNotMatch(prompt, /write a structured JSON object to/i);
-      assert.match(prompt, /hc send --wait/);
+      assert.doesNotMatch(prompt, /hc send --wait/);
       assert.match(prompt, /Do not edit source or write reports on startup/);
       assert.match(prompt, /Remain in this interactive session/);
       if (role === 'reviewer') {
@@ -254,13 +255,21 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
     assert.equal(new Set(external.commands().filter(command => command.labels.ds_role !== 'advisor').map(command => command.env.DELTASQUAD_HANDOFF)).size, 4);
     const advisor = buildRoleCommand(s, 'advisor', 'node /cli.js', undefined, f.env);
     const advisorPrompt = advisor.argv[advisor.argv.indexOf('--prompt') + 1];
-    assert.match(advisorPrompt, /Begin Stage 0 immediately/);
+    assert.equal(advisorPrompt.split(roleContract('advisor', f.env).text).length, 2);
+    assert.match(advisorPrompt, /DeltaSquad command: node \/cli\.js/);
     assert.match(advisorPrompt, /handoffs\/b<slot>\.md/);
     assert.match(advisorPrompt, /handoffs\/r<slot>\.md/);
     assert.match(advisorPrompt, /reports\/round-<N>-r<slot>\.md/);
-    assert.match(advisorPrompt, /hc send --wait <worker>/);
+    assert.doesNotMatch(advisorPrompt, /hc send --wait <worker>|ask the user to approve the request in an independent terminal/);
     assert.match(advisorPrompt, /round, slot, review lens, and exact report path/);
     assert.equal(advisor.env.DELTASQUAD_HANDOFF, undefined);
+    mkdirSync(path.join(configDir(f.env), 'roles'), { recursive: true });
+    writeFileSync(path.join(configDir(f.env), 'roles', 'advisor.md'), 'Custom procedure');
+    const custom = buildRoleCommand(s, 'advisor', 'dsq', undefined, f.env);
+    const prompt = custom.argv[custom.argv.indexOf('--prompt') + 1];
+    assert.match(prompt, /^Custom procedure\nWorkspace:/);
+    assert.ok(prompt.includes(s.dir));
+    assert.doesNotMatch(prompt, /request-approval|Begin Stage/);
   } finally { f.cleanup(); }
 });
 
@@ -369,7 +378,8 @@ function writeSlotDrafts(dir: string) {
 function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'))) {
   const workspace = path.join(root, 'project');
   mkdirSync(workspace);
-  const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, 'config'), XDG_STATE_HOME: path.join(root, 'state'), APPDATA: path.join(root, 'config'), LOCALAPPDATA: path.join(root, 'state') };
+  const env = { ...process.env, HOME: root, DELTASQUAD_DISPATCH_TIMEOUT_MS: '1',
+    XDG_CONFIG_HOME: path.join(root, 'config'), XDG_STATE_HOME: path.join(root, 'state'), APPDATA: path.join(root, 'config'), LOCALAPPDATA: path.join(root, 'state') };
   const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
   writeGlobalConfig({ version: 1, roles }, env);
   const session = initSession(workspace, 'login', {}, env);
@@ -420,13 +430,23 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
     decide(1);
     decide(2);
   }
+  function verifyCandidate() {
+    const approval = approvedPlan(session);
+    ensureBaseline(session, approval);
+    const candidateId = captureCandidate(session, approval).id;
+    mkdirSync(path.join(session.dir, 'logs'), { recursive: true });
+    writeFileSync(path.join(session.dir, 'logs/unit.log'), '1 passed');
+    recordChecks(session, approval, { candidateId, checks: [{ ...plan.checks[0], cwd: plan.workspace,
+      source: 'independent', exitCode: 0, passed: 1, failed: 0, skipped: 0, output: 'logs/unit.log' }] });
+    return candidateId;
+  }
   function handoff(slot = 1, role = 'builder', fields: Record<string, string> = {}) {
     const id = fields.assignment_id || randomUUID();
     const data = { assignment_id: id, role, slot: String(slot), files: `["src/slot${slot}.ts"]`, ...fields };
     writeFileSync(path.join(session.dir, 'handoffs', `${role === 'builder' ? 'b' : 'r'}${slot}.md`), Object.entries(data).map(([key, value]) => `${key}: ${value}`).join('\n') + '\n\nExecute only this scoped assignment.\n');
     return id;
   }
-  return { session, options, hc, rows, output, sends, starts, approve, handoff, decide, plan, savePlan,
+  return { session, options, hc, rows, output, sends, starts, approve, verifyCandidate, handoff, decide, plan, savePlan,
     setCore(value: string) { const parsed = /^(.*)\/pid-(\d+)$/.exec(value); core = { id: parsed?.[1] ?? value, pid: Number(parsed?.[2] ?? 1) }; }, setBehavior(value: string) { behavior = value; },
     cleanup() { rmSync(root, { recursive: true, force: true }); } };
 }
@@ -495,11 +515,96 @@ test('idle readiness is unknown and rejects a competing task or overlapping file
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = f.handoff();
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).state, 'dispatch_unknown');
+    const saved = () => ['runtime.json', 'events.jsonl'].map(file => statSync(path.join(f.session.dir, file), { bigint: true }).mtimeNs);
+    const before = saved();
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).id, id);
+    await recoverAssignment(f.session, id, f.hc);
+    assert.deepEqual(saved(), before, 'unchanged polls must not replace runtime state or append duplicate events');
     f.handoff();
     await assert.rejects(dispatchAssignment(f.session, 'builder', 1, f.options, f.hc), /busy/);
     f.handoff(2, 'builder', { files: '["src/slot1.ts"]' });
     await assert.rejects(dispatchAssignment(f.session, 'builder', 2, f.options, f.hc), /busy/);
+    assert.equal(f.sends.length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('only an attested launch records the Worker approval policy', async () => {
+  const f = runtimeFixture();
+  try {
+    const options = { ...f.options, cli: 'codex', model: '' };
+    await reconcileRole(f.session, 'advisor', 1, options, f.hc);
+    const worker = await reconcileRole(f.session, 'builder', 1, options, f.hc);
+    const runtime = (await listRuntime(f.session, f.hc))!;
+    assert.equal(runtime.providers['advisor/1'].approvalPolicy, 'on-request');
+    assert.equal(runtime.providers['builder/1'].approvalPolicy, 'never');
+    delete runtime.providers['builder/1'].approvalPolicy;
+    writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
+    assert.equal((await reconcileRole(f.session, 'builder', 1, options, f.hc)).address, worker.address);
+    assert.equal((await listRuntime(f.session, f.hc))!.providers['builder/1'].approvalPolicy, undefined);
+    assert.equal(f.starts.length, 2);
+  } finally { f.cleanup(); }
+});
+
+test('dispatch reads before waiting and recovers the original receipt after a lost acknowledgement', async () => {
+  const f = runtimeFixture();
+  try {
+    f.approve();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    f.setBehavior('throw');
+    const id = f.handoff();
+    let reads = 0;
+    const read = f.hc.readOutput;
+    f.hc.readOutput = async address => { reads++; return read(address); };
+    f.hc.waitForOutput = async (address, timeout) => {
+      assert.equal(reads, 1);
+      assert.equal(address, f.sends[0].address);
+      assert.ok(timeout > 0 && timeout <= 5000);
+      assert.ok(!existsSync(path.join(f.session.dir, '.state.lock')));
+      assert.ok(!existsSync(path.join(f.session.dir, '.receipt-' + id + '.lock')));
+      f.output.set(address, 'DSQ_RESULT ' + JSON.stringify({ assignment_id: id, role: 'builder', slot: 1, status: 'completed' }));
+    };
+    const done = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, timeoutMs: 5000 }, f.hc);
+    assert.equal(done.state, 'completed');
+    assert.equal(done.error, undefined);
+    assert.equal(reads, 2);
+    assert.equal(f.sends.length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('a short Core outage still permits the final bounded read without another send', async () => {
+  const f = runtimeFixture();
+  try {
+    f.approve();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const id = f.handoff();
+    const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
+    assert.equal(task.state, 'intent');
+    const read = f.hc.readOutput;
+    let reads = 0;
+    f.hc.readOutput = async address => {
+      if (++reads === 1) throw new HcError('read', { ok: false, code: 1, stdout: '', stderr: 'socket disconnected' });
+      return read(address);
+    };
+    assert.equal((await recoverAssignment(f.session, id, f.hc, 100)).state, 'completed');
+    assert.ok(reads >= 2);
+    assert.equal(f.sends.length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('a replaced terminal cannot publish a receipt under the original identity', async () => {
+  const f = runtimeFixture();
+  try {
+    f.approve();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const id = f.handoff();
+    await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
+    const read = f.hc.readOutput;
+    f.hc.readOutput = async address => {
+      f.rows.get(address)!.labels.ds_instance = randomUUID();
+      return read(address);
+    };
+    await assert.rejects(recoverAssignment(f.session, id, f.hc, 5000), /ownership/);
+    assert.equal(existsSync(path.join(f.session.dir, 'handoffs', `result-${id}.json`)), false);
     assert.equal(f.sends.length, 1);
   } finally { f.cleanup(); }
 });
@@ -907,6 +1012,9 @@ test('Reviewer completion requires its exact report and matching assignment iden
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
     const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report: 'reports/round-1-r1.md' });
+    await assert.rejects(dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc), /check|evidence/i);
+    assert.equal(f.sends.length, 0);
+    f.verifyCandidate();
     const waiting = await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc);
     assert.equal(waiting.state, 'dispatch_unknown');
     assert.match(waiting.error!, /exact report/);
@@ -923,25 +1031,32 @@ test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t
   const f = runtimeFixture(mkdtempSync(path.join(tmpdir(), 'long-session-directory-' + 'x'.repeat(48))));
   try {
     f.approve();
+    const candidateId = f.verifyCandidate();
     const report = 'reports/round-1-r1.md';
     const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report });
-    writeFileSync(path.join(f.session.dir, report), `assignment_id: ${id}\n`);
+    writeFileSync(path.join(f.session.dir, report), 'DSQ_REVIEW ' + JSON.stringify({
+      assignment_id: id, candidateId, slot: 1, round: 1, lens: 'behavior', findings: [],
+    }));
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const sendAssignment = f.hc.sendAssignment;
     let payload = '';
-    f.hc.sendAssignment = async (address, message, timeoutMs) => {
+    f.hc.sendAssignment = async (address, message) => {
       payload = message;
-      return sendAssignment(address, message, timeoutMs);
+      return sendAssignment(address, message);
     };
     const assignment = await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc);
     assert.equal(assignment.state, 'completed');
     const message = JSON.parse(payload);
-    assert.deepEqual(Object.keys(message).sort(), ['assignment_id', 'candidateId', 'design', 'digest', 'handoff', 'instruction', 'lens', 'report', 'requirements', 'role', 'round', 'slot', 'source']);
+    assert.deepEqual(Object.keys(message).sort(), ['assignment_id', 'candidateId', 'design', 'digest', 'evidence', 'handoff', 'instruction', 'lens', 'report', 'requirements', 'role', 'round', 'slot', 'source']);
     assert.equal(message.assignment_id, id); assert.equal(message.role, 'reviewer'); assert.equal(message.slot, 1);
     assert.equal(message.candidateId, assignment.candidateId);
     assert.match(message.candidateId, /^[a-f0-9]{64}$/);
+    const evidence = readFileSync(path.join(f.session.dir, 'handoffs', `evidence-${message.evidence}.json`), 'utf8');
+    assert.equal(createHash('sha256').update(evidence).digest('hex'), message.evidence);
+    assert.equal(JSON.parse(evidence).candidateId, candidateId);
+    assert.equal(JSON.parse(evidence).checks[0].status, 'passed');
     assert.equal(message.round, 1); assert.equal(message.lens, 'behavior');
-    assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design });
+    assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design, evidence: message.evidence });
     assert.equal(message.handoff, `handoffs/dispatch-${id}.md`);
     assert.equal(message.source, 'handoffs/r1.md');
     assert.equal(message.digest, createHash('sha256').update(readFileSync(path.join(f.session.dir, message.handoff))).digest('hex'));
@@ -1035,7 +1150,11 @@ test('full GUI attach write replaces an exited viewer while preserving its physi
     const after = await listRuntime(f.session, f.hc);
     const current = Object.values(after!.views)[0];
     assert.notEqual(current.view!.terminal, old.view.terminal);
-    assert.equal(current.error, 'GUI cannot list providers whose status is unknown');
+    assert.equal(current.warning, 'GUI cannot list providers whose status is unknown');
+    assert.equal(current.error, undefined);
+    const events = readFileSync(path.join(f.session.dir, 'events.jsonl'), 'utf8');
+    assert.match(events, /"type":"view_warning"/);
+    assert.doesNotMatch(events, /"type":"view_failed"/);
     assert.ok(after!.writer);
     assert.deepEqual(gui.snapshot().closed, []);
     assert.ok(gui.snapshot().spaces[0].tabs.some((tab: any) => tab.id === old.view.tab), 'exited or repurposed physical pane remains untouched');
@@ -1491,10 +1610,37 @@ test('oversized UTF-8 review lenses fail before startup or send', async () => {
   const f = runtimeFixture();
   try {
     f.approve();
+    f.verifyCandidate();
     f.handoff(1, 'reviewer', { round: '1', lens: '审'.repeat(305), report: 'reports/round-1-r1.md' });
     await assert.rejects(dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc), /bytes/i);
     assert.equal(f.starts.length, 0);
     assert.equal(f.sends.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('indented terminal wraps inside a receipt UUID recover only the assigned identity', async () => {
+  const f = runtimeFixture();
+  try {
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    f.approve();
+    const id = f.handoff();
+    const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
+    const reply = { assignment_id: id, role: 'builder', slot: 1, status: 'completed', summary: 'tests  +4 -0' };
+    const read = async (json: string) => {
+      f.output.set(task.provider!.address, '• DSQ_RESULT ' + json);
+      return (await recoverAssignment(f.session, id, f.hc)).state;
+    };
+    const wrap = (value: typeof reply) => JSON.stringify(value).replace(/-(?=[0-9a-f]{12}")/, '-\n  ');
+    assert.equal(await read(JSON.stringify(reply).replace('-', '-  ')), 'dispatch_unknown');
+    assert.equal(await read(wrap(reply).replace('-\n  ', '-\n ')), 'dispatch_unknown');
+    assert.equal(await read(wrap(reply).slice(0, -1)), 'dispatch_unknown');
+    const otherId = id.slice(0, -1) + (id.endsWith('0') ? '1' : '0');
+    assert.equal(await read(wrap({ ...reply, assignment_id: otherId })), 'dispatch_unknown');
+    assert.equal(await read(wrap({ ...reply, role: 'reviewer' })), 'dispatch_unknown');
+    assert.equal(await read(wrap({ ...reply, slot: 2 })), 'dispatch_unknown');
+    assert.equal(await read(wrap(reply)), 'completed');
+    const receipt = path.join(f.session.dir, 'handoffs', 'result-' + id + '.json');
+    assert.deepEqual(JSON.parse(readFileSync(receipt, 'utf8')), reply);
   } finally { f.cleanup(); }
 });
 
@@ -1518,6 +1664,7 @@ test('a Reviewer can correct a provisional completion that lacks the assigned re
   try {
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     f.approve();
+    f.verifyCandidate();
     const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report: 'reports/round-1-r1.md' });
     const task = await dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc);
     assert.equal(task.state, 'dispatch_unknown');
@@ -1525,7 +1672,7 @@ test('a Reviewer can correct a provisional completion that lacks the assigned re
     f.output.set(task.provider!.address, f.output.get(task.provider!.address) + 'DSQ_RESULT ' + JSON.stringify(reply));
     const corrected = await recoverAssignment(f.session, id, f.hc);
     assert.equal(corrected.state, 'failed');
-    assert.equal(corrected.error, undefined);
+    assert.equal(corrected.error, reply.summary);
     assert.deepEqual(JSON.parse(readFileSync(path.join(f.session.dir, 'handoffs', `result-${id}.json`), 'utf8')), reply);
   } finally { f.cleanup(); }
 });

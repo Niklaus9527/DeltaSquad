@@ -53,11 +53,13 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
     }
     assert.match(optionSection(help.stdout, '-s'), /\bworkspace-write\b/);
     assert.match(optionSection(help.stdout, '-a'), /\bon-request\b/);
+    assert.match(optionSection(help.stdout, '-a'), /\bnever\b/);
     const built = getAdapter('codex').build({ role: 'reviewer', mode: 'worker', writeScope: 'report_dir', model: '', prompt: 'Report only.',
       cwd: workspace, workspaceDir: workspace, sessionId: 'sandbox', sessionDir: root, reportDir: report, contractPath: '', dsqCommand: 'dsq' });
     assert.equal(built.cwd, report); assert.ok(built.argv.includes('workspace-write'));
     const argv = built.argv.slice(1);
     assert.equal(argv[argv.indexOf('-s') + 1], 'workspace-write');
+    assert.equal(argv[argv.indexOf('-a') + 1], 'never');
     assert.equal(argv[argv.indexOf('-C') + 1], report);
     assert.ok(argv.includes('sandbox_workspace_write.network_access=false'));
     const sandboxHelp = await execSafe(binary, ['sandbox', '--help'], { cwd: built.cwd, env });

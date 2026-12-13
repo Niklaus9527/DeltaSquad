@@ -2,8 +2,9 @@
 
 [DeltaSquad](../README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-This guide uses **v0.6.0+** role names and flags. Check `dsq --version` and
-`dsq start --help` if you have more than one installation.
+This guide uses **v0.6.0+** role names. In-view approvals and `dsq verify`
+require **v0.8.0** or later. Check `dsq --version` if you have more than
+one installation.
 
 If you're running v0.5.0, follow the
 [v0.5.0 guide](https://github.com/Niklaus9527/DeltaSquad/blob/v0.5.0/docs/getting-started.md)
@@ -16,13 +17,18 @@ and approvals stay on disk and require their original version.
 
 ## Choose one installation path
 
+DeltaSquad v0.8.0 requires Node.js 24 or newer to run. If your project
+uses an older version, the platform installers can download a separate
+runtime for DeltaSquad. Check `node --version` in the terminal where you
+start `dsq` if you use a version manager.
+
 Open the [latest stable release](https://github.com/Niklaus9527/DeltaSquad/releases/latest).
 Download `SHA256SUMS` and **one** of the assets below from the same release.
 Replace `X.Y.Z` in the commands with its version, without the leading `v`.
 
 | Your environment | Download | Run after verifying |
 | --- | --- | --- |
-| Node.js 20+ and npm with a writable global prefix | `deltasquad-X.Y.Z.tgz` | `npm install -g --ignore-scripts ./deltasquad-X.Y.Z.tgz` |
+| Node.js 24+ and npm with a writable global prefix | `deltasquad-X.Y.Z.tgz` | `npm install -g --ignore-scripts ./deltasquad-X.Y.Z.tgz` |
 | macOS or Linux with curl and tar | `install.sh` | `sh ./install.sh` |
 | Windows with PowerShell | `install.ps1` | `.\install.ps1` |
 
@@ -60,7 +66,7 @@ After installation, [choose the agents](#choose-the-agents).
 
 ## Try the source build
 
-Use Node.js 20+ and npm from the root of this checkout. Building leaves
+Use Node.js 24+ and npm from the root of this checkout. Building leaves
 the global launcher alone. **Setup overwrites the same user defaults as
 a release installation.** Save any existing [configuration](configuration.md#locate-settings-and-state)
 you want to keep before running it.
@@ -69,12 +75,12 @@ you want to keep before running it.
 npm ci
 npm run build
 node dist/cli.js --version
-node dist/cli.js start --help
+node dist/cli.js request-approval --help
 node dist/cli.js setup --ui plain
 node dist/cli.js doctor
 ```
 
-This checkout builds v0.7.0. Check for `--advisor-model` and `--reviewer-model`.
+This checkout builds v0.8.0. Check for `--wait` in the help output.
 The role keys are `advisor`, `builder` and `reviewer`. Start a fresh session.
 See [approval recovery](troubleshooting.md#an-approval-is-missing-or-stale)
 for v0.6.0 sessions with default drafts.
@@ -123,18 +129,12 @@ In a project with a product list, ask the Advisor to
 on demand. Review the requirements first, then the design and test plan.
 Finally check the proposed change against the test outputs and review report.
 
-At each step, check the request ID, project and executable in the command
-the Advisor provides. Run it in a **separate interactive terminal**.
-From the project directory the equivalent commands are shown below.
-Replace `<id>` with the current request ID.
-
-```text
-dsq status feature-search --local
-dsq approve --session feature-search --request <id>
-```
-
-Read the exact decision and type `APPROVE` to accept. Otherwise, cancel
-and discuss changes with the Advisor. Each revised request has its own ID.
+With v0.8.0, stay in the writable Advisor view on macOS or Linux. When
+a decision appears, use ↑ or ↓ to choose **Approve and continue**,
+**View details** or **Return to discussion**, then press Enter. Nothing
+is selected by default. Approval returns the decision to the waiting
+Advisor. On Windows or if the prompt cannot open, use the
+[separate terminal option](cli.md#record-decisions-and-dispatch-work).
 Approval never authorizes commits, pushes or releases.
 
 | When you return | What to run |

@@ -10,27 +10,66 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  verify-matrix:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: ['20', '24']
-    runs-on: ${{ matrix.os }}
+  package:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout triggering commit
+      - &checkout
+        name: Checkout triggering commit
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - name: Verify checkout identity
+        with:
+          persist-credentials: false
+      - &identity
+        name: Verify checkout identity
         shell: bash
         env:
           EXPECTED_SHA: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Set up Node.js
+      - &node
+        name: Set up Node.js
         uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '24'
           cache: npm
+      - name: Build and pack the candidate once
+        run: |
+          npm ci
+          npm run build
+          node tests/package-smoke.mjs --pack "${{ runner.temp }}/dsq-package"
+      - name: Upload candidate and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-package
+          path: ${{ runner.temp }}/dsq-package/
+          if-no-files-found: error
+
+  platform:
+    needs: [package]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - *identity
+      - *node
+      # Exercise the shared package before installing development dependencies.
+      - name: Download the shared candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-package
+          path: ${{ runner.temp }}/dsq-package
+      - name: Verify both installers, install and exercise the platform bootstrap
+        env:
+          DSQ_QA_ARTIFACT_DIR: ${{ runner.temp }}/dsq-package
+        run: npm run qa -- release
       - name: Install locked dependencies
         run: npm ci
       - name: Typecheck
@@ -42,107 +81,20 @@ jobs:
       - name: Test package smoke harness
         run: node --test tests/ci-smoke.test.mjs
 
-  verify:
-    if: ${{ always() }}
-    needs: [verify-matrix]
+  herdr:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
-      - name: Require every verification matrix result
-        env:
-          MATRIX_RESULT: ${{ needs.verify-matrix.result }}
-        run: test "$MATRIX_RESULT" = success
-
-  package:
-    needs: [verify]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout triggering commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - name: Verify checkout identity
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
-        with:
-          node-version: '24'
-          cache: npm
-      - name: Build and pack the candidate once
-        run: |
-          npm ci
-          npm run build
-          node tests/package-smoke.mjs --pack "${{ runner.temp }}/dsq-package"
-      - name: Upload candidate and checksum
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: candidate-package
-          path: ${{ runner.temp }}/dsq-package/
-          if-no-files-found: error
-
-  install-matrix:
-    needs: [package]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout smoke harness
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - name: Verify checkout identity
-        shell: bash
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
-        with:
-          node-version: '20'
-      - name: Download the shared candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: candidate-package
-          path: ${{ runner.temp }}/dsq-package
-      - name: Install and execute outside the source tree
-        run: node tests/package-smoke.mjs "${{ runner.temp }}/dsq-package"
-      - name: Execute the generated platform bootstrap
-        env:
-          DSQ_QA_ARTIFACT_DIR: ${{ runner.temp }}/dsq-package
-        run: npm run qa -- bootstrap
-
-  install-smoke:
-    if: ${{ always() }}
-    needs: [package, install-matrix]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require the package and every install matrix result
-        env:
-          PACKAGE_RESULT: ${{ needs.package.result }}
-          MATRIX_RESULT: ${{ needs.install-matrix.result }}
-        run: test "$PACKAGE_RESULT" = success && test "$MATRIX_RESULT" = success
-
-  herdr-runtime:
-    needs: [verify]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout runtime tests
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - name: Verify checkout identity
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-      - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
-        with:
-          node-version: '24'
-          cache: npm
+      - *checkout
+      - *identity
+      - *node
       - name: Prepare compiled tests and locked runtime tools
         run: |
           npm ci
           npm run build
           node node_modules/typescript/lib/tsc.js -p tsconfig.test.json
           node tests/prepare-core.mjs
-      - name: Require real core regression tests
+      - name: Require real Core regression tests
         env:
           DELTASQUAD_REQUIRE_REAL_HC: '1'
         run: npm test
@@ -151,19 +103,22 @@ jobs:
           DSQ_QA_EVIDENCE: ${{ runner.temp }}/dsq-herdr-evidence
         run: npm run qa -- tui
       - name: Upload runtime evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: herdr-e2e-evidence
           path: ${{ runner.temp }}/dsq-herdr-evidence/
           if-no-files-found: warn
 
-  herdr-e2e:
+  verify:
     if: ${{ always() }}
-    needs: [herdr-runtime]
+    needs: [package, platform, herdr]
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
-      - name: Require the real runtime result
+      - name: Require packaging, every platform and real Herdr
         env:
-          RUNTIME_RESULT: ${{ needs.herdr-runtime.result }}
-        run: test "$RUNTIME_RESULT" = success
+          PACKAGE: ${{ needs.package.result }}
+          PLATFORM: ${{ needs.platform.result }}
+          HERDR: ${{ needs.herdr.result }}
+        run: test "$PACKAGE" = success && test "$PLATFORM" = success && test "$HERDR" = success

@@ -6,64 +6,87 @@ import { isWorkerRole, roleIds, squadRoles, withStateLock, type RoleConfig, type
 import { HcClient, runViewer, type Frontend, type ViewerTarget } from './hc.js';
 import {
   resolveRole, initSession, loadSession, loadExistingSession, listStoredSessions,
-  type RoleOverrides, type Session,
+  appendEvent, type RoleOverrides, type Runtime, type Session,
   reconcileRole, dispatchAssignment, recoverAssignment, listSessions, attachSession, listRuntime, matchesProvider, readViewerTarget, stopManagedRoles,
   roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
-import { localStatus, quoteCliArgument, registerControl, renderStatus } from './control/commands.js';
+import { approvalListener, localStatus, quoteCliArgument, registerControl, renderStatus, timeoutMs } from './control/commands.js';
+import { interactiveAttachment } from './control/interaction.js';
+import { registerVerification, serviceChecks } from './control/verification.js';
 import { escapeTerminalText, isSlotNumber, isSlotText } from './shared/validation.js';
 import { update } from './update.js';
 import { doctor, modelWarnings, roleModelWarning } from './doctor.js';
 
 type Options = Record<string, string | boolean | undefined>;
 type WorkerCommandOptions = Options & { role?: WorkerRole };
+if (Number(process.versions.node.split('.')[0]) < 24) {
+  console.error('DeltaSquad requires Node.js 24 or newer. Use the release installer for a managed runtime.');
+  process.exit(1);
+}
 const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.`)
-  .version('0.7.0');
+  .version('0.8.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
 const workspace = (options: Options) => path.resolve(String(options.dir || process.cwd()));
-async function attachment(sessionDir: string, id: string, observe: boolean, run: (signal: AbortSignal) => Promise<number>): Promise<number> {
+async function attachment(sessionDir: string, id: string, address: string, observe: boolean, run: (signal: AbortSignal) => Promise<number>): Promise<number> {
   const controller = new AbortController();
-  const checkWriter = () => {
-    try { if (!isSessionWriter(sessionDir, id)) controller.abort(); }
-    catch { controller.abort(); }
+  if (observe) return run(controller.signal);
+  const expected: Runtime = JSON.parse(readFileSync(path.join(sessionDir, 'runtime.json'), 'utf8'));
+  const metadata: Session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8'));
+  const session = loadSession(metadata.workspace, metadata.sessionId);
+  if (session.dir !== sessionDir || expected.providers['advisor/1']?.address !== address) throw new Error('Approval view session mismatch');
+  const ownsInput = () => {
+    try { return !controller.signal.aborted && isSessionWriter(sessionDir, id, expected); }
+    catch { return false; }
   };
-  let watcher: FSWatcher | undefined;
-  let interval: ReturnType<typeof setInterval> | undefined;
-  try {
-    if (!observe) {
-      interval = setInterval(checkWriter, 1000);
-      try {
-        watcher = watch(sessionDir, (_event, filename) => {
-          if (filename === null || filename === 'runtime.json') checkWriter();
-        });
-        watcher.on('error', checkWriter);
-      } catch { /* The interval also covers filesystems without watch support. */ }
-      checkWriter();
+  const checkWriter = () => { if (!ownsInput()) controller.abort(); };
+  const verify = async () => await verifiedAdvisorAddress(session, hc) === address && ownsInput();
+  const serviceGate = approvalListener(session, ownsInput);
+  const warnings = new Set<string>();
+  async function poll(source: string, action: () => Promise<void>) {
+    if (!ownsInput()) return;
+    try { await action(); warnings.delete(source); }
+    catch (error) {
+      if (!warnings.has(source)) appendEvent(session, 'view_warning', { source, error: String(error) });
+      warnings.add(source);
     }
-    return await run(controller.signal);
+  }
+  let watcher: FSWatcher | undefined;
+  const interval = setInterval(checkWriter, 1000);
+  try {
+    try {
+      watcher = watch(sessionDir, (_event, filename) => {
+        if (filename === null || filename === 'runtime.json') checkWriter();
+      });
+      watcher.on('error', checkWriter);
+    } catch { /* The interval also covers filesystems without watch support. */ }
+    checkWriter();
+    return await interactiveAttachment(controller, run, verify, async ask => {
+      await poll('approval', () => serviceGate(ask));
+      await poll('verification', () => serviceChecks(session, ask, controller.signal, ownsInput));
+    });
   } finally {
     watcher?.close();
-    if (interval) clearInterval(interval);
+    clearInterval(interval);
   }
 }
 async function plainAttachment(session: Session, takeover = false): Promise<number> {
   const lease = await claimSessionWriter(session, hc, undefined, takeover);
   try {
     const address = await verifiedAdvisorAddress(session, hc);
-    return await attachment(session.dir, lease.id, lease.observe, signal => hc.attach(address, lease.observe, signal));
+    return await attachment(session.dir, lease.id, address, lease.observe, signal => hc.attach(address, lease.observe, signal));
   } finally {
     await releaseViewerTarget(session.dir, lease.id);
   }
 }
 async function viewAttachment(sessionDir: string, id: string, target: ViewerTarget, frontend?: Frontend): Promise<number> {
   try {
-    return await attachment(sessionDir, id, target.observe ?? true, signal => runViewer(target, frontend, target.observe, signal));
+    return await attachment(sessionDir, id, target.address, target.observe ?? true, signal => runViewer(target, frontend, target.observe, signal));
   } finally {
     await releaseViewerTarget(sessionDir, id);
   }
@@ -237,6 +260,7 @@ program.command('attach [session]')
     await attachAdvisor(session, runtime.providers['advisor/1']?.address, Boolean(options.write));
   });
 registerControl(program, invocation());
+registerVerification(program);
 program.command('dispatch')
   .description('Dispatch the assignment in the selected slot handoff')
   .requiredOption('--session <name>')
@@ -251,23 +275,16 @@ program.command('dispatch')
   .option('--status <uuid>', 'Recover an existing assignment result')
   .action(async (options: WorkerCommandOptions) => {
     const session = existing(workspace(options), String(options.session));
+    const timeout = timeoutMs(options.timeout);
     if (options.status !== undefined) {
-      console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc), null, 2));
+      console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc, timeout), null, 2));
       return;
     }
     if (!options.role) throw new Error('Dispatch requires --role builder or --role reviewer');
-    let timeoutMs: number | undefined;
-    if (options.timeout !== undefined) {
-      const seconds = Number(options.timeout);
-      if (!Number.isSafeInteger(seconds) || seconds <= 0 || !Number.isSafeInteger(seconds * 1000)) {
-        throw new Error('--timeout must be a positive integer in seconds');
-      }
-      timeoutMs = seconds * 1000;
-    }
     const assignment = await dispatchAssignment(session, options.role, slotNumber(options.slot), {
       dsqCommand: invocation(), viewerArgv, cwd: options.cwd as string | undefined,
       cli: options.cli as string | undefined, model: options.model as string | undefined,
-      timeoutMs, noWait: options.wait === false, preflight: warnWorkerModel,
+      timeoutMs: timeout, noWait: options.wait === false, preflight: warnWorkerModel,
     }, hc);
     console.log(JSON.stringify(assignment, null, 2));
   });

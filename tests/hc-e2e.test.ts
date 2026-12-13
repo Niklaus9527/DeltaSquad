@@ -7,7 +7,7 @@ import { planTemplate, requestApproval, confirmApproval } from '../src/control/a
 import { join, delimiter } from 'node:path';
 import { HcClient, execSafe, modelFingerprint, resolveExecutable, workerName } from '../src/hc.js';
 import { canonicalWorkspace, writeGlobalConfig } from '../src/config.js';
-import { dispatchAssignment, initSession, listRuntime, reconcileRole, stopManagedRoles } from '../src/session.js';
+import { dispatchAssignment, initSession, listRuntime, reconcileRole, recoverAssignment, stopManagedRoles } from '../src/session.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsq-real-hc-'));
 const env: NodeJS.ProcessEnv = { ...process.env, HOME: scratch, USERPROFILE: scratch,
@@ -111,7 +111,13 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   const listed = await client.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }, true);
   assert.equal(listed.length, 2); assert.ok(listed.some(terminal => terminal.address === first.address));
   assert.equal((await reconcileRole(session, 'builder', 1, options, client)).address, first.address);
-  const changedModel = JSON.stringify(process.execPath) + ' -e "setInterval(()=>{},999)"';
+  const worker = join(scratch, 'respond.cjs');
+  writeFileSync(worker, `require('node:readline').createInterface({ input: process.stdin, terminal: false }).on('line', text => {
+    const { assignment_id, role, slot } = JSON.parse(text);
+    const receipt = JSON.stringify({ assignment_id, role, slot, status: 'completed' });
+    setTimeout(() => console.log('• DSQ_RESULT ' + receipt.replace('-', '-\\n  ')), 1200);
+  });`);
+  const changedModel = JSON.stringify(process.execPath) + ' ' + JSON.stringify(worker);
   const cwd = join(scratch, 'alternate');
   mkdirSync(cwd);
   const drifted = await reconcileRole(session, 'builder', 1, { ...options, model: changedModel, cwd }, client);
@@ -132,6 +138,8 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   assert.equal(assignment.provider!.address, drifted.address);
   assert.deepEqual(assignment.scope, [join(plan.workspace, 'change.ts')]);
   assert.equal(assignment.state, 'intent');
+  const recovered = await recoverAssignment(session, assignment.id, client, 10000);
+  assert.equal(recovered.state, 'completed', await client.readOutput(drifted.address));
   const other = initSession(scratch, 'other', {}, env);
   const otherAdvisor = await reconcileRole(other, 'advisor', 1, options, client); addresses.add(otherAdvisor.address);
   const unrelated = await reconcileRole(other, 'builder', 1, options, client); addresses.add(unrelated.address);

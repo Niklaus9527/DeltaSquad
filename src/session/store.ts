@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
+import { atomicWriteJson, canonicalWorkspace, withStateLock, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
 import { getAdapter, validateRoleConfig } from '../adapters/index.js';
 import { planTemplate, sessionDocumentTemplates } from '../control/approvals.js';
 import { sha256 } from '../shared/hash.js';
@@ -87,6 +87,11 @@ export function loadSession(workspace: string, id: string, env = process.env): S
   const session = loadExistingSession(workspace, id, env);
   if (!session) throw new Error(`No session named ${id} for this workspace`);
   return session;
+}
+// Re-open the session on every transition. Do not hold the lock over a
+// terminal interaction, provider call or verification process.
+export function withCurrentSession<T>(session: Session, action: (current: Session) => T) {
+  return withStateLock(path.join(session.dir, '.state.lock'), async () => action(loadSession(session.workspace, session.sessionId)));
 }
 export interface SessionSummary extends Session {
   live: boolean;

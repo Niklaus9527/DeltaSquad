@@ -33,8 +33,13 @@ function terminalReceipt(output: string, task: Identity): Receipt | undefined {
     if (!header.startsWith('DSQ_RESULT ')) continue;
     let json = header.slice('DSQ_RESULT '.length);
     for (let next = i; next < Math.min(lines.length, i + 20); next++) {
-      // A soft wrap can fall just before a hyphen in the UUID. Only strip a pane border.
-      if (next > i) json += lines[next].replace(/^\s*[│┃║┆┊┋] ?/u, '');
+      if (next > i) {
+        const line = lines[next].replace(/^\s*[│┃║┆┊┋] ?/u, '');
+        // A bulleted terminal reply may indent a wrapped UUID after a hyphen.
+        // Preserve spaces elsewhere, including inside a summary.
+        const prefix = /"assignment_id"\s*:\s*"([^"]+-)$/.exec(json)?.[1];
+        json += prefix && task.id.startsWith(prefix) ? line.replace(/^  /, '') : line;
+      }
       const reply = parseReceipt(json, task);
       if (reply) return reply;
     }

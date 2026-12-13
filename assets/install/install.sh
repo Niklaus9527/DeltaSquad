@@ -35,7 +35,7 @@ fetch() { curl --fail --location --proto '=https' --proto-redir '=https' "$1" --
 
 use_existing=false
 if [ "${DSQ_BOOTSTRAP_MANAGED_NODE:-0}" != 1 ] && command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-  if node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then use_existing=true; fi
+  if node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)'; then use_existing=true; fi
 fi
 node_bin=''
 if [ "$use_existing" = false ]; then

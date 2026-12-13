@@ -40,7 +40,7 @@ try {
         $probeExitCode = $LASTEXITCODE
         $probeVersion = ([string]::Join("`n", @($probeOutput))).Trim()
         if ($probeExitCode -eq 0 -and $probeVersion -match '^v([0-9]+)\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
-            $usable = [int]$Matches[1] -ge 20
+            $usable = [int]$Matches[1] -ge 24
         }
     }
     if (-not $usable) {

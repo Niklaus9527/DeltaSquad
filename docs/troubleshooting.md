@@ -50,6 +50,15 @@ provider's CLI. Update the plan and renew approval after a role change.
 
 ## An approval is missing or stale
 
+Check `approvals.pending.id` in `dsq status feature-search --json`. If
+the waiting call timed out or the view disconnected, the Advisor can
+[resume by ID](cli.md#record-decisions-and-dispatch-work). Only the view
+with Advisor input can show a decision. On Windows or when a safe
+terminal handoff is unavailable, inspect the matching `approve` command
+in a separate interactive terminal and type `APPROVE` only if you agree.
+Returning to discussion withdraws the request. Ask for a fresh proposal
+after resolving the open questions.
+
 If the CLI reports a default draft, ask the Advisor to replace the named
 placeholder with the agreed requirements or design and request approval
 again. A request left pending with a default draft before v0.7.0 cannot
@@ -64,11 +73,6 @@ changed requirements need fresh Gates 1 and 2. A revised design,
 `plan.json` or saved role choice needs a new Gate 2. After a lightweight
 approval, request another lightweight decision or restart at Gate 1.
 
-Check `approvals.pending.id` in `dsq status feature-search --json`. A failed
-draft check leaves that ID in place. Run the matching approval command in
-your own interactive terminal, inspect the summary and type `APPROVE` only
-if you agree. Leave snapshots and prior decisions intact.
-
 ## An assignment timed out
 
 **Check the existing UUID before sending anything else.** Find it in the
@@ -79,7 +83,8 @@ original dispatch output, the handoff or the assignments shown by
 dsq dispatch --session feature-search --status <uuid>
 ```
 
-This collects a result even if the approval or handoff changed after dispatch.
+This checks immediately, even if the approval or handoff changed after
+dispatch. Add `--timeout 60` to wait up to a minute for the same reply.
 After `--no-wait`, check promptly. Recovery reads up to 1,000 lines of worker
 output when it needs a reply. A receipt saved by DeltaSquad survives scrollback
 loss. An uncaptured reply can scroll out of reach.
@@ -104,6 +109,10 @@ Use `dsq worker list --session feature-search` to locate the role and slot.
 Prewarming loads a role contract and waits for the Advisor to dispatch work. Check
 the [handoff requirements](workflow.md) before starting more workers.
 
+- **Read-only pane.** Worker views are for observation. A GUI `view_warning`
+  can mean that Core did not report the provider's status. Inspect the
+  assignment and terminal independently. New [Codex workers](adapters.md#what-protects-the-review-workspace)
+  cannot request sandbox escalation. An older live worker keeps its launch policy.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
   still apply.
@@ -118,6 +127,27 @@ the [handoff requirements](workflow.md) before starting more workers.
   approval. Verify any `--cwd` against the approved worktree.
 - **Message too long.** Keep the serialized dispatch below 900 UTF-8 bytes.
   Shorten the review `lens` and put details in the handoff body.
+
+## An automatic check cannot run
+
+Keep the writable Advisor view attached. Before Gate 2, have the Advisor run
+`dsq verify --session feature-search --preflight`. If a tool is missing,
+check the `PATH` of the process that started DeltaSquad. Local tools must
+resolve outside the target worktree.
+
+- **Dependencies or sockets missing.** [Isolated Node tests](workflow.md#automatic-node-tests)
+  cannot use them. For trusted projects, consider a [local batch](workflow.md#trusted-local-checks)
+  with explicit dependency preparation. A new execution method needs a new
+  plan decision. Reported results cannot replace a managed check.
+- **Declined.** Respect the decision. Do not route the same command through
+  a worker. Agree on another verification method if the check is required.
+- **Timeout or disconnect.** Repeat `dsq verify --session feature-search --candidate <id>`
+  to inspect the original request. If its outcome is unknown, establish
+  whether the process is still active before requesting another run.
+- **Failed.** Inspect the first failing log and counts. Once the cause is
+  resolved, `--retry` requests confirmation to run again. A local batch
+  restarts from the first step in a fresh copy. A changed candidate needs
+  fresh verification.
 
 ## The Reviewer finished but the result is unresolved
 
@@ -142,15 +172,13 @@ including any Git HEAD or index changes. Preserve the user's existing work.
 
 1. Once Builders finish, the Advisor runs `dsq candidate --session feature-search`
    **before** the checks. If the candidate changed, repeat verification.
-2. Run the approved checks separately. Save raw logs and a manifest with the
-   current candidate ID under the session directory, then run
-   `dsq record-checks --session feature-search --file checks.json`. The file
-   and log paths are session-relative. The command records results and
-   hashes logs without running tests. Only optional checks may be skipped
-   with a reason.
-3. Obtain the required review of the same candidate and resolve outstanding
-   Blocker or Major findings. The Advisor can then request Gate 3. Inspect
-   the diff and original outputs before approving.
+2. Complete the [approved checks](workflow.md#record-checks-for-the-current-candidate)
+   using `verify` for managed checks and `record-checks` for reported results.
+   Only optional checks may be skipped with a reason.
+3. When mandatory checks pass, obtain the required review and resolve
+   outstanding Blocker or Major findings. If a report shows `evidence changed`,
+   ask for a follow-up on the current results. Inspect the diff and original
+   outputs before accepting Gate 3.
 
 If a defect class recurs a second time, pause for an invariant audit. After
 three repair rounds with serious findings still open, conduct a Design &

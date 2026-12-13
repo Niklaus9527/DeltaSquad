@@ -46,7 +46,7 @@ Choose a [supported CLI](docs/adapters.md#built-in-choices) you already use.
 DeltaSquad works with Codex CLI, Claude Code, Antigravity (`agy`) and GitHub Copilot CLI.
 
 [Install a release](docs/getting-started.md) on macOS, Linux or Windows.
-The npm package requires Node.js 20+. The commands below use v0.6.0+ role names and flags.
+The npm package requires Node.js 24+. The commands below use v0.6.0+ role names and flags.
 For a [source build](docs/getting-started.md#try-the-source-build), replace
 `dsq` with `node /absolute/path/to/dist/cli.js`.
 
@@ -62,13 +62,14 @@ dsq doctor
 dsq start feature-search
 ```
 
-Try the request above. In v0.7.0 the Advisor checks project conventions,
+Try the request above. The Advisor checks project conventions,
 code and tests first, cites what they establish and brings open behavior
 choices to you before coding. The other roles start on demand.
 
-The Advisor gives you an approval command for each decision. Check the project,
-request ID and proposed changes in a **separate interactive terminal**.
-Type `APPROVE` only if you agree. For a [small, reversible change](docs/workflow.md#lightweight-alternative)
+With v0.8.0, a writable Advisor view on a supported POSIX terminal can
+show the decision in place. Choose **Approve and continue**, **View details**
+or **Return to discussion**. If the window cannot take a decision, use the
+[separate terminal fallback](docs/cli.md). For a [small, reversible change](docs/workflow.md#lightweight-alternative)
 you can approve requirements and design together. Checks, review and final
 acceptance still apply.
 

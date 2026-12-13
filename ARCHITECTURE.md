@@ -29,7 +29,8 @@ flowchart LR
     Core --> Builder["β Builder"]
     Core --> Reviewer["γ Reviewer"]
     Advisor -->|request approval and dispatch| CLI
-    User -->|approve from a separate terminal| CLI
+    User -->|review and decide| CLI
+    CLI -->|verify approved checks| Copy["Temporary candidate copy"]
     Builder -->|implement| Tree["Project working tree"]
     Reviewer -->|inspect| Tree
     Reviewer -->|write report| State
@@ -43,29 +44,21 @@ flowchart LR
   without ending the agent process. A plain terminal is sufficient.
 - **Agent CLIs** own their model connections, authentication and tool
   execution. A local coordinator can still involve remote model calls.
-- **People** confirm decisions in a separate terminal. DeltaSquad verifies
-  the inputs again and records each confirmation.
+- **People** decide in the writable Advisor view where supported, or a
+  separate interactive terminal. DeltaSquad rechecks the inputs before
+  recording each decision.
 
 ### Future browser client and local service
 
-In v0.7.0, the CLI runs the workflow and approvals require a separate
-interactive terminal. A future browser client would let you work with the
-Advisor, inspect changes and confirm decisions through a service running
-on your machine.
+A future browser client could use a local service sharing the CLI's session,
+approval and delivery rules. It would need to authenticate human decisions
+and revalidate the exact request displayed. Today the CLI owns this workflow.
 
-The service and CLI would share the rules for sessions, approvals, dispatch
-and acceptance. Reconnecting would retrieve the existing assignment without
-resending it. Browser approvals would need a way to distinguish a person
-from an agent and revalidate the exact request the person saw.
-
-The service would initially use Herdr Core to run agents and exchange
-messages. [RuntimeHc](src/session/types.ts) still uses Core and terminal
-identities. The [role contracts](assets/roles/) and [startup prompts](src/session/providers.ts)
-also name `hc send --wait`. A replacement would need to update those
-instructions, verify worker ownership, match receipts to assignments and
-recover from uncertain sends. These duties are separate from [agent CLI
-adapters](docs/adapters.md), which translate role and model choices into
-launch arguments.
+[RuntimeHc](src/session/types.ts) relies on Herdr Core and terminal
+identities. A replacement would need to verify worker ownership, match
+receipts to assignments and recover uncertain sends. [Agent CLI adapters](docs/adapters.md)
+translate role and model choices into launch arguments independently of
+that transport.
 
 ## Design decisions
 
@@ -100,10 +93,13 @@ the first assignment.
 | `01-requirements.md`, `02-design.md`, `03-review.md` | Advisor's requirements, design and test matrix, and consolidated review |
 | `plan.json` | Exact worktree and files, allowed Builder and Reviewer configurations, required checks and review policy |
 | `control/request-<id>.json`, `control/approvals.json` | Frozen requests and decisions, including the UUID bound to a lightweight approval |
+| `control/preflight.json`, `control/verification.json` | Execution requests and their current status |
 | `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
 | `handoffs/b1.md`, `handoffs/r1.md` | Advisor's editable instructions for slot 1 of each worker role |
 | `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
+| `handoffs/evidence-<sha256>.json` | Candidate and mandatory check results supplied to the Reviewer |
+| `logs/<uuid>.log` | Output streamed by the coordinator for one check |
 | `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
 | `reports/round-1-r1.md` | Working copy of the report for review round 1, Reviewer slot 1 |
@@ -126,8 +122,9 @@ sequenceDiagram
     loop Gate 1 requirements, then Gate 2 design and plan
         Advisor->>CLI: Request approval
         CLI->>State: Freeze inputs and parent decision
-        User->>CLI: Review a request in an independent terminal
+        User->>CLI: Review the frozen request and choose an action
         CLI->>State: Recheck inputs and record confirmation
+        CLI-->>Advisor: Return the current decision
     end
     loop Implementation, then independent review
         Advisor->>State: Prepare slot handoff with fresh UUID
@@ -146,8 +143,12 @@ sequenceDiagram
         CLI-->>Advisor: Return result or unresolved state
         opt After Builders finish
             Advisor->>CLI: Capture candidate before checks
-            Note over Advisor,CLI: An authorized executor runs the checks
-            Advisor->>CLI: Record results and log paths for this candidate
+            Advisor->>CLI: Request approved checks or import reported results
+            opt Trusted local batch
+                CLI->>User: Show the exact candidate, commands and host access
+                User->>CLI: Authorize this run
+            end
+            CLI->>State: Record results and log digests for this candidate
         end
     end
     Advisor->>CLI: Request Gate 3 with current verification and review
@@ -160,6 +161,14 @@ For Gates 1 and 2 and lightweight approval, the [approval module](src/control/ap
 checks drafts against the session templates when creating, previewing or
 confirming a pending request. Only this comparison normalizes CRLF and trims
 outer whitespace. Historical decisions retain their original snapshots.
+
+With `request-approval --wait`, the [writable view](src/control/interaction.ts)
+on an interactive POSIX terminal pauses its local attach client and waits for
+it to close. The Advisor stays alive. The user can inspect details, approve or
+return the proposal for discussion. The view reconnects and checks that it
+still owns input before recording a decision. The waiting call rechecks that
+the exact ID remains current. A timeout grants no authority. The caller can
+resume by ID or use [independent approval](docs/cli.md#record-decisions-and-dispatch-work).
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
 document contents. Gate 1 resets prior design and lightweight approval.
@@ -202,12 +211,15 @@ intent, uncertainty and a block.
 
 - **Before intent**, a preparation with no provider and an exited owner can
   be marked failed. A replacement assignment needs a fresh UUID.
-- **After intent**, a timeout leaves open the possibility of delivery.
-  Querying by UUID skips new dispatch preparation. A repeat dispatch with
+- **After intent**, the coordinator sends once and checks for a receipt.
+  It waits for output in bounded intervals and checks again before timing
+  out. A Core notification or idle terminal cannot establish completion.
+  Recovery by UUID skips new dispatch preparation. A repeat dispatch with
   a changed role, slot or handoff digest conflicts with the existing record.
 - **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
   numeric slot and status. It prefers a definitive saved reply and otherwise
-  inspects recent terminal output. A reply can scroll away before collection.
+  inspects recent terminal output. It can remove a two-space continuation
+  indent after a hyphen in the expected UUID. A reply can still scroll away.
   A Reviewer completion also needs the expected report containing the UUID.
 - **After completion**, recovery returns the recorded outcome. Editing the
   code or replacing the report later does not invalidate that history.
@@ -255,6 +267,26 @@ input to a terminal. Separately, dispatch checks the file paths declared
 in each Builder handoff.
 Closing a viewer and stopping an agent are separate operations.
 
+## Who runs verification?
+
+The Advisor requests verification by candidate ID. The [writable view](src/control/verification.ts)
+resolves the checks from the approved plan and launches short-lived child
+processes independently of the Builder. No push or CI service is required.
+The coordinator retains any restrictions imposed by its own launch environment.
+
+| Execution mode | Authority and limits |
+| --- | --- |
+| `node-test` | One fixed Node test command in a read-only macOS sandbox. The isolation probe must succeed. |
+| `local` | One ordered batch in a temporary copy, with a separate human decision for that candidate. Commands run with the user's OS permissions. |
+| Reported | An authorized executor supplies results. The Advisor imports the logs for inspection. |
+
+The plan can combine reported checks with either managed mode. For a
+[local batch](src/control/local-checks.ts), DeltaSquad resolves each tool
+outside the worktree, rechecks its digest and passes the approved argument
+list directly. The `command` string describes the check. A tool such as npm
+can itself execute project scripts. A temporary copy and filtered environment
+do not isolate code from files or networks accessible to the user.
+
 ## What makes evidence current?
 
 1. Before the first managed write, the coordinator captures a baseline.
@@ -265,15 +297,18 @@ Closing a viewer and stopping an agent are separate operations.
    declared files. Ignored files outside the plan, submodule contents and
    external inputs need separate inspection.
 2. After writing, `candidate` identifies a revision with its approval and
-   baseline. A Reviewer dispatch binds this ID to the UUID, slot, round,
-   lens and report path. [Evidence collection](src/control/evidence.ts)
-   checks the structured `DSQ_REVIEW` record and retains the original bytes.
-   A historical completion containing just the UUID cannot satisfy review.
-3. An authorized person or worker runs the checks. `record-checks` imports
-   a session-local manifest, validates commands, locations, counts and log
-   digests and preserves the reported source. The CLI never executes the
-   commands from the plan. A before/after comparison detects net changes.
-   It cannot attest what ran between snapshots or who edited a file.
+   baseline. For managed checks, the [executor](src/control/executor.ts)
+   verifies the copy against the candidate, streams each check's output to a
+   session log and binds the result to the revision and log digest.
+   `record-checks` validates reported commands, paths, counts
+   and log digests. An import cannot claim a managed run.
+3. Once mandatory checks pass, Reviewer dispatch binds the candidate and a
+   digest of those results to the UUID, slot, round, lens and report path.
+   [Evidence collection](src/control/evidence.ts) rechecks that snapshot,
+   verifies the structured `DSQ_REVIEW` record and retains the original bytes.
+   Replacing required evidence requires a new review. The digest excludes
+   report text and editable summaries. A second review of unchanged code
+   does not add a repair round.
 4. [Review policy](src/control/decisions.ts) tracks findings by stable ID
    and defect category. A repair followed by review counts once. A second
    confirmed recurrence requires an invariant audit. Three unsuccessful
@@ -293,7 +328,7 @@ Closing a viewer and stopping an agent are separate operations.
 | Human decisions | [Approval commands](src/control/commands.ts) require an interactive terminal and reject known managed roles. [Requests](src/control/approvals.ts) bind the displayed inputs to a decision. | Same-user processes can edit state or imitate a terminal. Git, PR and release actions require separate permission. |
 | Write scope | Check the declared paths, reserve the worktree, verify the launch directory and compare observable changes. | Review isolation and CLI permission settings. Other editors, state roots and machines do not participate in the registry. |
 | Role independence | Separate processes and contexts. An optional provider constraint compares declared model providers. | Verify provider declarations and model routing. The same CLI can serve several providers. |
-| Evidence | Recheck snapshots, report originals and log digests. | Check external CI revisions, the origin of output and any coverage gaps. Local files are mutable by their owner. |
+| Evidence | Recheck snapshots, report originals and log digests. | Check [runner limits](docs/workflow.md#record-checks-for-the-current-candidate), external CI revisions, output sources and coverage gaps. The OS user can edit local files. Snapshots detect net changes but cannot identify who edited a file. |
 | CLI updates | Verify the release archive and both launchers, then use the confirmed npm prefix. | Stop active roles first. The archive and checksum share a release source. Recovery is manual. |
 
 ## Code map

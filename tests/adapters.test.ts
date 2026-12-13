@@ -146,18 +146,23 @@ for (const role of ['advisor', 'builder', 'reviewer'] as const) test(`codex ${ro
   const built = adapters.codex.build(req({ role, mode: role === 'advisor' ? 'advisor' : 'worker', writeScope: role === 'reviewer' ? 'report_dir' : 'workspace' }));
   assert.deepEqual(built.argv.slice(0, 3), ['codex', '--no-daemon', '--no-alt-screen']);
   assert.equal(valueAfter(built.argv, '-s'), 'workspace-write');
-  assert.equal(valueAfter(built.argv, '-a'), 'on-request');
+  assert.equal(valueAfter(built.argv, '-a'), role === 'advisor' ? 'on-request' : 'never');
+  assert.equal(built.approvalPolicy, valueAfter(built.argv, '-a'));
   assert.ok(built.argv.includes('sandbox_workspace_write.network_access=false'));
   assert.ok(built.argv.includes('check_for_update_on_startup=false'));
   assert.ok(built.argv.includes(`developer_instructions=${tomlQuote(req().prompt)}`));
   assert.equal(valueAfter(built.argv, '-m'), 'selected model');
   assert.equal(built.cwd, role === 'reviewer' ? req().reportDir : req().cwd);
   if (role === 'reviewer') assert.equal(valueAfter(built.argv, '-C'), req().reportDir);
-  if (role === 'advisor') assert.equal(built.argv.at(-1), req().prompt);
+  if (role === 'advisor') {
+    assert.match(built.argv.at(-1)!, /Advisor/);
+    assert.equal(built.argv.filter(arg => arg.includes(req().prompt)).length, 1);
+  }
 });
 test('codex readonly and empty model remain explicit without empty model argv', () => {
   const built = adapters.codex.build(req({ writeScope: 'readonly', model: '' }));
   assert.equal(valueAfter(built.argv, '-s'), 'read-only');
+  assert.equal(valueAfter(built.argv, '-a'), 'never');
   assert.ok(!built.argv.includes('-m'));
   assert.equal(built.cwd, req().cwd);
 });

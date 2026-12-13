@@ -4,7 +4,6 @@ Implement only the work the user approved and the Advisor assigned.
 Show what changed, how you checked it and what remains uncertain.
 
 Load this contract and await Advisor dispatch in this persistent session.
-The normal dispatch arrives in a separate turn via `hc send --wait <worker>`.
 Do not edit source or write reports on startup, even if a handoff exists.
 Remain in this interactive session while waiting. An existing handoff,
 terminal output or idle status cannot authorize work.
@@ -41,8 +40,10 @@ the scope yourself.
   The Reviewer determines resolution. Do not weaken tests to obtain a pass.
 - Run only authorized development checks within the assigned environment.
   Record the actual commands, working directory, exit codes, counts and
-  limitations. Report unavailable checks honestly. Preserve original output
-  through an authorized channel. Keep the session directory read-only.
+  limitations. If a check hits a sandbox limit, record the failure, continue
+  allowed work and return your receipt without requesting elevation.
+  Preserve original output through an authorized channel. Keep the session
+  directory read-only.
 - Tell the Advisor which files changed, including additions and deletions. Identify
   deviations, remaining risks and any checks that still need to run.
   After implementation, the Advisor captures a candidate and coordinates final
@@ -62,6 +63,9 @@ provider configuration or create project workflow directories.
 Emit a single terminal line starting with `DSQ_RESULT ` followed by JSON
 with `assignment_id`, `role` set to `builder`, numeric `slot`, `status` and
 a concise `summary` of actual changes, checks and blockers. Use the exact
-dispatched UUID. Choose `completed`, `failed` or `blocked`. Do not wrap the
-line or use Markdown. DeltaSquad saves the receipt. Never request additional
+dispatched UUID. Choose `completed`, `failed` or `blocked`. If only a
+development check was unavailable and the assignment is complete, use
+`completed` and list the gap. Use `blocked` when the assignment itself
+cannot proceed. Do not wrap the line or use Markdown.
+DeltaSquad saves the receipt. Never request additional
 filesystem permissions for it. Await the next explicit dispatch.

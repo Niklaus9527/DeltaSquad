@@ -143,25 +143,35 @@ process may start in the session's report directory.
 
 ## Record decisions and dispatch work
 
-The Advisor prepares the [documents and handoffs](workflow.md) and requests
-each decision when its inputs are ready. Only the person reviewing the
-request runs `approve`. Replace angle brackets and their contents with
-the indicated value.
+The Advisor prepares the [documents and handoffs](workflow.md), requests
+decisions and collects replies. Replace angle brackets and their contents
+with the indicated value.
 
 | Operation | Syntax |
 | --- | --- |
-| Request approval of requirements | `dsq request-approval --session feature-search --gate 1` |
-| Request approval of the design and plan after Gate 1 | `dsq request-approval --session feature-search --gate 2` |
-| Combine the first two decisions for one small, reversible Builder task | `dsq request-approval --session feature-search --lightweight` |
-| Inspect and confirm one request | `dsq approve --session feature-search --request <request-id>` |
+| Request approval of requirements | `dsq request-approval --session feature-search --gate 1 --wait` |
+| Request approval of the design and plan after Gate 1 | `dsq request-approval --session feature-search --gate 2 --wait` |
+| Combine the first two decisions for one small, reversible Builder task | `dsq request-approval --session feature-search --lightweight --wait` |
+| Resume waiting for the same request | `dsq request-approval --session feature-search --request <request-id> --wait` |
+| Confirm in a separate terminal | `dsq approve --session feature-search --request <request-id>` |
 | Send a prepared Builder handoff | `dsq dispatch --session feature-search --role builder --slot 1` |
 | Collect an existing result | `dsq dispatch --session feature-search --status <assignment-uuid>` |
 
-Choose either `--gate` or `--lightweight` for each request. By default
-`request-approval` prints the complete approval command, including the
-current executable and project path. Add `--json` to
-`request-approval` for its `id`, `gate`, `digest`, `summary` and `approved`
-flag. Only a successfully created request supersedes a pending one.
+Choose either `--gate` or `--lightweight` for a new request. With `--wait`,
+the writable Advisor view on an interactive POSIX terminal can display
+the decision. The wait lasts 300 seconds by default. Use `--timeout <seconds>`
+to change it. With `--wait --json`, inspect `status`.
+
+| Status | Meaning |
+| --- | --- |
+| `approved` | The exact decision is still valid. The waiting call succeeds. |
+| `revise` | The user returned to discussion. This ID can no longer be approved. |
+| `timeout` or `fallback` | No approval. Resume by ID or use the supplied approval command. |
+| `stale` | Check the current inputs and decisions before requesting another approval. |
+
+Without `--wait`, the command prints the executable and project path for
+independent approval. Add `--json` for the request snapshot summary and ID.
+Only a successfully created request supersedes a pending one.
 
 Replace the default `01-requirements.md` before Gate 1 and `02-design.md`
 before Gate 2. Use `--lightweight` only after editing both. Rejection for
@@ -169,8 +179,9 @@ a default draft writes no request snapshot and leaves any pending request
 intact. [Edit the named drafts and request again](troubleshooting.md#an-approval-is-missing-or-stale).
 Lightweight still requires a plan, checks, independent review and Gate 3.
 
-In a **separate interactive terminal** in the same project, inspect the
-request ID and summary. Type `APPROVE` only to accept. DeltaSquad rejects
+On Windows or when the view cannot take input safely, use **a separate
+interactive terminal**. Run the matching `approve` command, inspect the
+request ID and summary and type `APPROVE` only to accept. DeltaSquad rejects
 managed role contexts and non-interactive confirmation. It checks the
 request and inputs again before recording the decision. Repeating an
 approved ID shows the prior decision without granting new authority.
@@ -179,9 +190,9 @@ These checks cannot authenticate processes sharing your OS account.
 Dispatch requires `builder` or `reviewer` and defaults to slot 1. The default
 wait is 600 seconds. Set `DELTASQUAD_DISPATCH_TIMEOUT_MS` in milliseconds or
 use `--timeout <seconds>` with a positive integer for a single call.
-The timeout passed to `hc` has a minimum of 10 seconds.
-`--no-wait` skips waiting for a reply. Poll `--status` promptly using the
-original assignment UUID. It needs no role and never sends another assignment.
+`--no-wait` sends once and returns. Use `--status` with the original UUID
+to collect immediately, or add `--timeout <seconds>` to wait for the reply.
+Recovery needs no role and never sends another assignment.
 Inspect the returned JSON `state` before acting on the result.
 An earlier UUID remains recoverable when documents or approvals change.
 See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
@@ -190,19 +201,28 @@ See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 
 | Operation | Command |
 | --- | --- |
+| Check execution conditions before Gate 2 | `dsq verify --session feature-search --preflight` |
 | Capture a candidate after all Builders finish, before checks | `dsq candidate --session feature-search` |
-| Record [check results and logs](workflow.md#record-checks-for-the-current-candidate) | `dsq record-checks --session feature-search --file checks.json` |
+| Run the [local batch](workflow.md#trusted-local-checks) or [isolated Node tests](workflow.md#automatic-node-tests) | `dsq verify --session feature-search --candidate <id>` |
+| Import [reported results and logs](workflow.md#reported-checks) | `dsq record-checks --session feature-search --file checks.json` |
 | Send a prepared review handoff | `dsq dispatch --session feature-search --role reviewer --slot 1` |
 | Inspect current evidence and outstanding findings | `dsq status feature-search --json` |
-| Request final acceptance when `delivery.ready` is true | `dsq request-approval --session feature-search --gate 3` |
+| Request final acceptance when `delivery.ready` is true | `dsq request-approval --session feature-search --gate 3 --wait` |
 
-Use the `id` from `candidate` as `candidateId` in the check manifest.
-Supply the manifest and output paths relative to the **session directory**.
-Run checks separately. `record-checks` validates the results and hashes the
-logs without executing any commands from the plan. Reviewer dispatch binds
-the review to the current candidate. For Gate 3, run `approve` with the
-new request ID in your own terminal. Git and release operations require
-separate permission.
+Use the `id` from `candidate` with `verify`. Keep the writable Advisor view
+open. A `local` batch needs one explicit decision for this candidate. It runs
+with your account's permissions outside the Builder sandbox. Reissue the
+same command to check the original run. Add `--retry` only to request
+confirmation for a new attempt, including all local preparation steps.
+
+For checks without an action, use that same ID as `candidateId` in the
+manifest. Supply manifest and log paths relative to the **session directory**.
+`record-checks` validates reported results and hashes the logs. It cannot
+run commands or replace a managed result.
+
+All mandatory checks must pass before Reviewer dispatch. Replacing required
+evidence requires a new review, even on unchanged code. Git and release
+operations require separate permission.
 
 If a [repair pause](workflow.md#resolve-findings) requires a human decision,
 read the Advisor's `retrospective.md` and run

@@ -51,13 +51,14 @@ export const codex: Adapter = {
   build(req) {
     const argv = ['codex', '--no-daemon', '--no-alt-screen'];
     const report = req.writeScope === 'report_dir';
+    const approvalPolicy = req.mode === 'worker' ? 'never' : 'on-request';
     if (report) argv.push('-C', req.reportDir);
     argv.push('-s', req.writeScope === 'readonly' ? 'read-only' : 'workspace-write',
-      '-a', 'on-request', '-c', 'check_for_update_on_startup=false');
+      '-a', approvalPolicy, '-c', 'check_for_update_on_startup=false');
     if (req.writeScope !== 'readonly') argv.push('-c', 'sandbox_workspace_write.network_access=false');
     argv.push('-c', `developer_instructions=${tomlQuote(req.prompt)}`);
     if (req.model) argv.push('-m', req.model);
-    if (req.mode === 'advisor') argv.push(req.prompt);
-    return { argv, cwd: report ? req.reportDir : req.cwd, env: baseDeltaSquadEnv(req) };
+    if (req.mode === 'advisor') argv.push('Start the DeltaSquad Advisor session.');
+    return { argv, approvalPolicy, cwd: report ? req.reportDir : req.cwd, env: baseDeltaSquadEnv(req) };
   },
 };

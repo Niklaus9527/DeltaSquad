@@ -1,6 +1,6 @@
 # DeltaSquad repository conventions
 
-Use TypeScript 5, Node.js 20+, and ESM. Keep production code under `src/`.
+Use TypeScript 5, Node.js 24+, and ESM. Keep production code under `src/`.
 Organize modules by responsibility, with no file or line quotas. Keep related
 logic together and extract shared behavior behind small, testable interfaces.
 Introduce a strategy or factory when it simplifies a real choice of behavior

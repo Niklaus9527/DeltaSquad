@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { DecisionMenu } from '../src/control/interaction.js';
 import { confirmApproval, planTemplate, type Context, type Gate, type Plan } from '../src/control/approvals.js';
 
 function fixture(project = 'project') {
@@ -360,12 +361,53 @@ function approvalFixture(f: ReturnType<typeof fixture>, dir: string) {
   return { ctx, plan, writePlan, request, approve, status };
 }
 
-test('the built CLI reports the v0.7.0 package version', t => {
+test('the built CLI reports the package version', t => {
   const f = fixture();
   t.after(f.clean);
   const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
-  assert.equal(version, '0.7.0');
   assert.equal(f.ok('--version').stdout.trim(), version);
+});
+
+test('wait timeout preserves the ID, resumes without superseding it and refuses stale history', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const control = approvalFixture(f, dir);
+  const args = ['request-approval', '--session', 'task', '--json', '--wait', '--timeout'];
+  assert.notEqual(f.run(...args, '0', '--gate', '1').status, 0);
+  assert.equal(control.status().approvals.pending, undefined);
+  const timeout = f.run(...args, '1', '--gate', '1');
+  const { id, status, fallback } = JSON.parse(timeout.stdout);
+  assert.equal(status, process.platform === 'win32' ? 'fallback' : 'timeout');
+  assert.notEqual(timeout.status, 0);
+  assert.ok(fallback.includes('--request ' + id));
+  assert.equal(control.status().approvals.pending.id, id);
+  confirmApproval(control.ctx, id);
+  const resume = [...args, '1', '--request', id];
+  assert.equal(JSON.parse(f.ok(...resume).stdout).status, 'approved');
+  writeFileSync(path.join(dir, '01-requirements.md'), 'Changed.');
+  const stale = f.run(...resume);
+  assert.equal(JSON.parse(stale.stdout).status, 'stale');
+  assert.notEqual(stale.status, 0);
+});
+
+test('decision menu rejects residual Return, combined input, chat text and split bracketed paste', () => {
+  const menu = new DecisionMenu();
+  const now = Date.now() + 300;
+  const down = '\x1b[B', up = '\x1b[A', enter = '\r';
+  assert.equal(menu.key(down, now - 300), undefined);
+  for (const key of [enter, down + enter, 'APPROVE', enter, '\x1b[20', '0~', down, enter, '\x1b[20', '1~']) {
+    assert.equal(menu.key(key, now), undefined);
+  }
+  for (const key of [down, down, enter]) assert.equal(menu.key(key, now + 300), 'render');
+  assert.equal(menu.details, true);
+  assert.equal(menu.key(enter, now + 400), undefined);
+  menu.key(up, now + 500);
+  assert.equal(menu.key(enter, now + 600), 'revise');
+  const second = new DecisionMenu();
+  second.key(down, now + 700);
+  assert.equal(second.key(enter, now + 800), 'accept');
 });
 
 test('CLI placeholder rejection leaves snapshots and the pending request in local status intact', t => {
@@ -567,7 +609,9 @@ test('M11 dispatch forwards cwd, CLI, model, timeout and no-wait; status recover
     assert.notEqual(renewed.id, light.id);
     const completed = JSON.parse(f.ok('dispatch', '--session', 'task', '--role', 'builder', '--slot', '2', '--timeout', '12').stdout);
     assert.equal(completed.id, second); assert.equal(completed.state, 'completed');
-    const timed = f.calls().filter(row => row[0] === 'send').at(-1)!; assert.ok(timed.includes('--wait')); assert.equal(timed[timed.indexOf('--timeout') + 1], '12');
+    const sends = f.calls().filter(row => row[0] === 'send');
+    assert.equal(sends.length, 2);
+    assert.ok(sends.every(args => !args.includes('--wait') && !args.includes('--timeout')));
     for (const timeout of ['0', '-1', '1.5', 'abc', '9007199254740992']) assert.notEqual(f.run('dispatch', '--session', 'task', '--role', 'builder', '--timeout', timeout).status, 0);
     assert.notEqual(f.run('dispatch', '--session', 'task').status, 0);
     assert.notEqual(f.run('dispatch', '--session', 'task', '--status', randomUUID()).status, 0);

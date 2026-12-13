@@ -3,6 +3,7 @@ import path from 'node:path';
 import { atomicWriteText, type WorkerRole } from './config.js';
 import { handoffPath, isReviewReport } from './shared/assignment-paths.js';
 import { approvedPlan, bindLightweight, type Context } from './control/approvals.js';
+import { reviewBasis, type captureCandidate } from './control/evidence.js';
 import { scopedFiles } from './scope.js';
 import { sha256 } from './shared/hash.js';
 import { isUuid } from './shared/validation.js';
@@ -50,16 +51,19 @@ export function dispatchScope(approval: Approval, handoff: ReturnType<typeof rea
   return scope;
 }
 
-export function prepareDispatch(session: Context, handoff: ReturnType<typeof readHandoff>, approval: Approval, candidateId?: string) {
+export function prepareDispatch(session: Context, handoff: ReturnType<typeof readHandoff>, approval: Approval,
+  candidate?: ReturnType<typeof captureCandidate>) {
   const { id, dir, file, text, source, hash, role, slot, round, lens, report } = handoff;
   const { requirements, design } = approval;
+  const evidence = candidate && reviewBasis(session, candidate);
   const documents = {
     requirements: 'handoffs/requirements-' + sha256(requirements) + '.md',
     design: 'handoffs/design-' + sha256(design) + '.md',
+    evidence: evidence?.digest,
   };
   const message = JSON.stringify({
     assignment_id: id, role, slot, handoff: 'handoffs/dispatch-' + id + '.md', source, digest: hash,
-    ...documents, candidateId, round, lens, report,
+    ...documents, candidateId: candidate?.id, round, lens, report,
     instruction: 'Paths from DELTASQUAD_SESSION_DIR. Verify SHA-256. Emit DSQ_RESULT JSON.',
   });
   if (Buffer.byteLength(message, 'utf8') >= 900) throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
@@ -71,6 +75,10 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
       throw new Error('Approval or handoff changed during startup');
     }
     dispatchScope(current, handoff);
+    if (candidate && evidence) {
+      if (reviewBasis(session, candidate).digest !== evidence.digest) throw new Error('Evidence changed before review dispatch');
+      snapshot(dir, `handoffs/evidence-${evidence.digest}.json`, evidence.contents);
+    }
     snapshot(dir, 'handoffs/dispatch-' + id + '.md', text);
     snapshot(dir, documents.requirements, requirements);
     snapshot(dir, documents.design, design);

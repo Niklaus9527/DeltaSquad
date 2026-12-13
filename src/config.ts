@@ -63,6 +63,7 @@ export interface BuiltCommand {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
+  approvalPolicy?: 'never' | 'on-request';
 }
 export type AuthStatus = 'verified' | 'required' | 'unknown';
 export interface AdapterInstallSpec {

@@ -1,11 +1,11 @@
 {
   "name": "deltasquad",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Multi-agent orchestration for software development. Clarify what you need with your Advisor and approve the plan. Your squad turns that plan into working code for your final sign-off.",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "bin": {
     "dsq": "dist/cli.js",
@@ -28,6 +28,6 @@
   "devDependencies": {
     "typescript": "^5.9.3",
     "tsup": "^8.5.0",
-    "@types/node": "^20.19.0"
+    "@types/node": "^24.19.5"
   }
 }
