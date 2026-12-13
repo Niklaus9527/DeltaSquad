@@ -117,7 +117,7 @@ async function startTui(directory) {
   await runInPane(pane);
   launched.push({ directory, workspace: result.workspace.workspace_id, pane });
   coreTouched = true;
-  await waitUntil(() => agentRows(result.workspace.workspace_id).some(row => row.display_agent?.startsWith('α Lead · login @')), 'Lead role row');
+  await waitUntil(() => agentRows(result.workspace.workspace_id).some(row => row.display_agent?.startsWith('α Advisor · login @')), 'Advisor role row');
   return launched.at(-1);
 }
 async function attachGui(target) {
@@ -127,7 +127,7 @@ async function attachGui(target) {
   target.space = created.space;
   target.launcher = created.terminal;
   dsq(target.directory, ['attach', 'login'], { HC_TERMINAL_ID: created.terminal });
-  await waitUntil(() => guiRows(created.space).length === 1, 'GUI Lead role row');
+  await waitUntil(() => guiRows(created.space).length === 1, 'GUI Advisor role row');
 }
 function approve(directory) {
   const docs = { '01-requirements.md': '# Isolated requirements fixture\n', '02-design.md': '# Isolated design fixture\n' };
@@ -149,8 +149,8 @@ function approve(directory) {
 }
 function handoff(directory, role, slot) {
   const id = randomUUID();
-  const fields = role === 'builder' ? `files: ["slot-${slot}.txt"]\n` : `round: 1\nlens: behavior\nreport: reports/r1-a${slot}.md\n`;
-  writeFileSync(path.join(sessionDir(directory), 'handoffs', `${role === 'builder' ? 'b' : 'a'}${slot}.md`),
+  const fields = role === 'builder' ? `files: ["slot-${slot}.txt"]\n` : `round: 1\nlens: behavior\nreport: reports/round-1-r${slot}.md\n`;
+  writeFileSync(path.join(sessionDir(directory), 'handoffs', `${role === 'builder' ? 'b' : 'r'}${slot}.md`),
     `assignment_id: ${id}\nrole: ${role}\nslot: ${slot}\n${fields}\nReturn this task's unique assignment marker.\n`);
   return id;
 }
@@ -207,8 +207,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       const digest = hash(snapshot(task[key]));
       if (task[key] !== 'handoffs/' + key + '-' + digest + '.md') throw Error('document mismatch');
     }
-    if (role === 'auditor') {
-      if (task.round !== 1 || task.lens !== 'behavior' || task.report !== 'reports/r1-a' + slot + '.md') throw Error('review mismatch');
+    if (role === 'reviewer') {
+      if (task.round !== 1 || task.lens !== 'behavior' || task.report !== 'reports/round-1-r' + slot + '.md') throw Error('review mismatch');
       if (!task.candidateId) throw Error('missing review candidate');
       const {assignment_id, candidateId, round, lens} = task;
       writeFileSync(path.join(dir, task.report), 'DSQ_REVIEW ' + JSON.stringify({
@@ -224,7 +224,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   mkdirSync(config, { recursive: true });
   const model = JSON.stringify(process.execPath) + ' ' + JSON.stringify(dummy);
   writeFileSync(path.join(config, 'config.json'), JSON.stringify({ version: 1, roles: Object.fromEntries(
-    ['lead', 'builder', 'auditor'].map(role => [role, { cli: 'custom', model }])) }));
+    ['advisor', 'builder', 'reviewer'].map(role => [role, { cli: 'custom', model }])) }));
   const log = path.join(evidence, 'server.log');
   const { openSync } = await import('node:fs');
   const server = spawn(commands.herdr.bin, [...commands.herdr.args, '--session', name, 'server'], { env, shell: false, stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')] });
@@ -249,11 +249,11 @@ createInterface({ input: process.stdin }).on('line', line => {
   approve(project);
   const b1 = await dispatch(target, 'builder', 1, 2);
   await dispatch(target, 'builder', 2, 3);
-  const review = await dispatch(target, 'auditor', 1, 4);
+  const review = await dispatch(target, 'reviewer', 1, 4);
   const local = JSON.parse(dsq(project, ['status', 'login', '--json']));
   assert.equal(local.delivery.reports.find(row => row.assignmentId === review.id)?.status, 'verified');
   assert.equal(local.delivery.ready, false, 'Unrecorded test evidence must prevent delivery');
-  const expected = ['α Lead · login @ api', 'β Builder 1 · login @ api', 'β Builder 2 · login @ api', 'γ Auditor 1 · login @ api'];
+  const expected = ['α Advisor · login @ api', 'β Builder 1 · login @ api', 'β Builder 2 · login @ api', 'γ Reviewer 1 · login @ api'];
   assert.deepEqual(agentRows(target.workspace).map(row => row.display_agent).sort(), [...expected].sort());
   if (gui) assert.deepEqual(guiRows(target.space).map(row => row.label).sort(), [...expected].sort());
   passed('exact-role-labels', expected);
@@ -307,7 +307,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   await waitUntil(() => agentRows(target.workspace).every(row => row.display_agent.endsWith('@ api')), 'Lifecycle TUI short-name restoration');
   if (gui) await waitUntil(() => guiRows(target.space).every(row => row.label.endsWith('@ api')), 'Lifecycle GUI short-name restoration');
   save('lifecycle-name-restoration.json', { tui: agentRows(target.workspace), gui: gui ? guiRows(target.space) : [] });
-  passed('lifecycle-short-name-restoration', 'Closing native views then stopping workers refreshes names without stopping either Lead');
+  passed('lifecycle-short-name-restoration', 'Closing native views then stopping workers refreshes names without stopping either Advisor');
   if (gui) {
     const output = execute('herdr-app', ['shot', path.join(evidence, 'gui.png')]);
     save('gui-shot.json', { path: output.trim() });
@@ -322,8 +322,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   const oldWriter = runtime(project).writer;
   assert.ok(oldWriter && !oldWriter.revoked, 'The initial TUI writer is active');
-  const lead = runtime(project).providers['lead/1'];
-  const leadBefore = JSON.parse(execute('hc', ['get', '--json', lead.address]));
+  const advisor = runtime(project).providers['advisor/1'];
+  const advisorBefore = JSON.parse(execute('hc', ['get', '--json', advisor.address]));
   let writePane;
   if (gui) {
     dsq(project, ['attach', 'login', '--write'], { HC_TERMINAL_ID: target.launcher });
@@ -343,8 +343,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   const newState = runtime(project);
   const writerView = newState.views[newState.writer.id];
   assert.equal(writerView.frontend.kind, gui ? 'gui' : 'tui');
-  assert.equal(newState.providers['lead/1'].address, lead.address);
-  assert.equal(JSON.parse(execute('hc', ['get', '--json', lead.address])).pid, leadBefore.pid);
+  assert.equal(newState.providers['advisor/1'].address, advisor.address);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', advisor.address])).pid, advisorBefore.pid);
   const former = tui(['pane', 'get', target.pane]).result.pane;
   assert.equal(former.pane_id, target.pane, 'The original borrowed pane survives takeover');
   const probe = randomUUID();
@@ -354,19 +354,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     tui(['pane', 'send-text', writePane, input]);
     tui(['pane', 'send-keys', writePane, 'enter']);
   }
-  await waitUntil(() => execute('hc', ['read', '--lines', '100', lead.address]).includes(`WRITER_MARK ${probe}`), 'Input reaches the original Lead through the new writer');
+  await waitUntil(() => execute('hc', ['read', '--lines', '100', advisor.address]).includes(`WRITER_MARK ${probe}`), 'Input reaches the original Advisor through the new writer');
   save('writer-transfer.json', { oldWriter, writer: newState.writer, viewer: writerView.view,
-    provider: newState.providers['lead/1'], originalPane: former, probe });
-  passed('real-write-transfer', { from: 'tui', to: gui ? 'gui' : 'tui', provider: lead.address, probe });
-  const otherLead = runtime(secondProject).providers['lead/1'];
-  const otherBefore = JSON.parse(execute('hc', ['get', '--json', otherLead.address]));
+    provider: newState.providers['advisor/1'], originalPane: former, probe });
+  passed('real-write-transfer', { from: 'tui', to: gui ? 'gui' : 'tui', provider: advisor.address, probe });
+  const otherAdvisor = runtime(secondProject).providers['advisor/1'];
+  const otherBefore = JSON.parse(execute('hc', ['get', '--json', otherAdvisor.address]));
   const b2Before = JSON.parse(execute('hc', ['get', '--json', runtime(project).providers['builder/2'].address]));
   dsq(project, ['worker', 'stop', '--session', 'login', '--role', 'builder', '--slot', '1']);
   assert.equal(runtime(project).providers['builder/1'], undefined);
   assert.equal(JSON.parse(execute('hc', ['get', '--json', b2Before.address])).pid, b2Before.pid);
-  assert.equal(JSON.parse(execute('hc', ['get', '--json', otherLead.address])).pid, otherBefore.pid);
-  assert.equal(JSON.parse(execute('hc', ['get', '--json', lead.address])).pid, leadBefore.pid);
-  passed('scoped-stop-preserves-other-roles-and-project', { removed: b1.provider.address, preserved: [b2Before.address, lead.address, otherLead.address] });
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', otherAdvisor.address])).pid, otherBefore.pid);
+  assert.equal(JSON.parse(execute('hc', ['get', '--json', advisor.address])).pid, advisorBefore.pid);
+  passed('scoped-stop-preserves-other-roles-and-project', { removed: b1.provider.address, preserved: [b2Before.address, advisor.address, otherAdvisor.address] });
 } catch (error) {
   for (const target of launched) {
     try {
@@ -379,7 +379,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 } finally {
   const cleanup = [];
   for (const target of launched) {
-    try { dsq(target.directory, ['stop', 'login', '--include-lead']); cleanup.push({ directory: target.directory, stopped: true }); }
+    try { dsq(target.directory, ['stop', 'login', '--include-advisor']); cleanup.push({ directory: target.directory, stopped: true }); }
     catch (error) { cleanup.push({ directory: target.directory, error: String(error) }); process.exitCode = 1; }
   }
   if (guiProcess) { try { appDo('app.quit', {}); } catch { guiProcess.kill('SIGTERM'); } }

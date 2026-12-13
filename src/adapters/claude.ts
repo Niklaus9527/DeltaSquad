@@ -29,7 +29,7 @@ export const claude: Adapter = {
       const dir = policyPath(req.reportDir);
       argv.push('--disallowedTools', 'NotebookEdit', '--allowedTools', `${readTools},Write(${dir}/**),Edit(${dir}/**)`);
     } else if (req.writeScope === 'readonly') argv.push('--disallowedTools', 'Edit,Write,NotebookEdit', '--allowedTools', readTools);
-    else if (req.mode === 'lead') {
+    else if (req.mode === 'advisor') {
       const dir = policyPath(req.sessionDir);
       argv.push('--allowedTools', `${readTools},Bash(hc *),Bash(herdr *),Bash(dsq *),Bash(deltasquad *),Write(${dir}/**),Edit(${dir}/**)`);
     }

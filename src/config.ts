@@ -10,8 +10,12 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type RoleId = 'lead' | 'builder' | 'auditor';
-export type RoleMode = 'lead' | 'worker';
+export const workerRoleIds = ['builder', 'reviewer'] as const;
+export const roleIds = ['advisor', ...workerRoleIds] as const;
+export type RoleId = typeof roleIds[number];
+export type WorkerRole = typeof workerRoleIds[number];
+export const isWorkerRole = (value: unknown): value is WorkerRole => workerRoleIds.some(role => role === value);
+export type RoleMode = 'advisor' | 'worker';
 export type WriteScope = 'session_dir' | 'workspace' | 'report_dir' | 'readonly';
 export type IsolationLevel = 'os-sandbox' | 'tool-policy' | 'soft-policy' | 'prompt-only';
 export interface RoleConfig {
@@ -82,9 +86,9 @@ export interface DeclarativeAdapterManifest {
   argv: {
     base: string[];
     modelFlag?: string;
-    lead?: string[];
+    advisor?: string[];
     builder?: string[];
-    auditor?: string[];
+    reviewer?: string[];
     readonly?: string[];
   };
 }
@@ -94,9 +98,9 @@ export interface Adapter {
   readonly familyHint: string;
   readonly isolation: IsolationLevel;
   readonly install: AdapterInstallSpec;
-  readonly leadHint?: string;
+  readonly advisorHint?: string;
   readonly builtin?: boolean;
-  readonly auditorCwd?: 'report_dir';
+  readonly reviewerCwd?: 'report_dir';
   readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
@@ -126,12 +130,12 @@ export function modelOptions(suggestions: string[], catalog?: ModelCatalog): Mod
       : catalog?.source === 'cli' ? 'Listed by CLI' : 'Cached · unverified',
   }));
 }
-export const roleIds: RoleId[] = ['lead', 'builder', 'auditor'];
 export const ROLE_DEFS: Record<RoleId, { label: string; mode: RoleMode; writeScope: WriteScope }> = {
-  lead: { label: 'α Lead', mode: 'lead', writeScope: 'session_dir' },
+  advisor: { label: 'α Advisor', mode: 'advisor', writeScope: 'session_dir' },
   builder: { label: 'β Builder', mode: 'worker', writeScope: 'workspace' },
-  auditor: { label: 'γ Auditor', mode: 'worker', writeScope: 'report_dir' },
+  reviewer: { label: 'γ Reviewer', mode: 'worker', writeScope: 'report_dir' },
 };
+export const squadRoles = roleIds.map(role => ROLE_DEFS[role].label).join(' · ');
 export function configDir(env = process.env, platform: NodeJS.Platform = process.platform): string {
   const home = env.HOME || env.USERPROFILE || homedir();
   return platform === 'win32' ? path.win32.join(env.APPDATA || path.win32.join(home, 'AppData', 'Roaming'), 'deltasquad')
@@ -150,15 +154,23 @@ export function canonicalWorkspace(workspace: string, platform: NodeJS.Platform 
 export function ws6(workspace: string, platform: NodeJS.Platform = process.platform): string {
   return sha256(canonicalWorkspace(workspace, platform)).slice(0, 6);
 }
+function validRoleConfig(item: RoleConfig | undefined): boolean {
+  return !!item && isAdapterId(item.cli) && typeof item.model === 'string';
+}
+// Only identify complete old records. Translating their keys would invalidate approved plans.
+export function hasPreviousRoles(roles: unknown): boolean {
+  return !!roles && typeof roles === 'object' && Object.keys(roles).length === 3
+    && ['lead', 'builder', 'auditor'].every(key => validRoleConfig((roles as Record<string, RoleConfig>)[key]));
+}
 export function validateConfig(value: unknown): GlobalConfig {
   const config = value as GlobalConfig;
   if (!config || config.version !== 1 || !config.roles || Object.keys(config).some(k => !['version', 'roles'].includes(k))) {
     throw new Error('Invalid configuration: expected version 1 and roles');
   }
-  if (Object.keys(config.roles).length !== 3) throw new Error('Configuration requires exactly three roles');
+  if (hasPreviousRoles(config.roles)) throw new Error('Configuration uses the previous role schema. Expected advisor, builder and reviewer.');
+  if (Object.keys(config.roles).length !== roleIds.length) throw new Error('Configuration requires exactly three roles');
   for (const role of roleIds) {
-    const item = config.roles[role];
-    if (!item || !isAdapterId(item.cli) || typeof item.model !== 'string') {
+    if (!validRoleConfig(config.roles[role])) {
       throw new Error(`Invalid configuration for ${role}: cli and model strings required`);
     }
   }
@@ -203,7 +215,7 @@ export function writeGlobalConfig(config: GlobalConfig, env = process.env): void
 }
 export function resolveAssetsDir(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
-  while (!existsSync(path.join(dir, 'assets', 'roles', 'lead.md'))) {
+  while (!existsSync(path.join(dir, 'assets', 'roles', 'advisor.md'))) {
     const parent = path.dirname(dir);
     if (parent === dir) throw new Error('Cannot locate DeltaSquad assets');
     dir = parent;

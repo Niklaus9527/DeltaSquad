@@ -27,7 +27,7 @@ export const agy: Adapter = {
     login: 'Launch agy and complete Google sign-in',
     docs: 'https://antigravity.google/docs/getting-started/?tab=cli',
   },
-  leadHint: 'Allow hc in the CLI policy, or pre-launch workers: dsq start --with builder=1,auditor=1',
+  advisorHint: 'Allow hc in the CLI policy, or pre-launch workers: dsq start --with builder=1,reviewer=1',
   checkBinary: (_model, env) => binaryCheck('agy', env),
   async checkAuth() { return 'unknown'; },
   modelCatalog,

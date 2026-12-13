@@ -16,7 +16,7 @@ function fixture(t: TestContext) {
   const hash = ws6(workspace);
   const root = path.join(stateRoot(env), hash);
   const role = { cli: 'codex', model: '' };
-  const roles = { lead: role, builder: role, auditor: role };
+  const roles = { advisor: role, builder: role, reviewer: role };
   writeGlobalConfig({ version: 1, roles }, env);
   const createdAt = '2026-01-01T00:00:00.000Z';
   function save(id: string, fields: object = {}) {

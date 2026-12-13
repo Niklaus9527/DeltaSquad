@@ -65,10 +65,10 @@ export async function diagnostics(config: GlobalConfig, env = process.env, read 
     const issue = warning(role, model, catalog);
     if (issue) lines.push(issue);
   }
-  const lead = getAdapter(config.roles.lead.cli, env);
-  if (lead.leadHint) lines.push(`Lead: ${lead.leadHint}`);
+  const advisor = getAdapter(config.roles.advisor.cli, env);
+  if (advisor.advisorHint) lines.push(`Advisor: ${advisor.advisorHint}`);
   lines.push('Sign-in and catalog visibility do not verify model access. No inference request was made.');
-  lines.push('For independent review, consider models from different providers for Lead, Builder, and Auditor. All three roles can share one CLI.');
+  lines.push('For independent review, consider models from different providers for Advisor, Builder, and Reviewer. All three roles can share one CLI.');
   for (const bin of ['herdr', 'herdr-app']) {
     lines.push(`${bin}: ${resolveExecutable(bin, env) ? 'available' : 'optional, absent'}`);
   }

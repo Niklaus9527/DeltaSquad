@@ -28,7 +28,7 @@ export function tomlQuote(value: string): string {
 export const codex: Adapter = {
   id: 'codex', displayName: 'Codex',
   familyHint: 'openai', isolation: 'os-sandbox',
-  builtin: true, auditorCwd: 'report_dir',
+  builtin: true, reviewerCwd: 'report_dir',
   install: {
     kind: 'npm', package: '@openai/codex', minimumNode: 20,
     hint: 'npm install -g @openai/codex',
@@ -44,7 +44,7 @@ export const codex: Adapter = {
   },
   modelCatalog,
   async listModels(role, env = process.env, catalog) {
-    const recommended = role === 'auditor'
+    const recommended = role === 'reviewer'
       ? ['gpt-6.1-terra', 'gpt-6.1-sol'] : ['gpt-6.1-sol', 'gpt-6.1-terra'];
     return modelOptions(recommended, catalog ?? await modelCatalog(env));
   },
@@ -57,7 +57,7 @@ export const codex: Adapter = {
     if (req.writeScope !== 'readonly') argv.push('-c', 'sandbox_workspace_write.network_access=false');
     argv.push('-c', `developer_instructions=${tomlQuote(req.prompt)}`);
     if (req.model) argv.push('-m', req.model);
-    if (req.mode === 'lead') argv.push(req.prompt);
+    if (req.mode === 'advisor') argv.push(req.prompt);
     return { argv, cwd: report ? req.reportDir : req.cwd, env: baseDeltaSquadEnv(req) };
   },
 };

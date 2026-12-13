@@ -86,7 +86,7 @@ test('version checks are opt-in, stable-only and never download packages or down
 
 test('updates require a human, a global package and explicit confirmation', t => {
   const { run } = fixture(t);
-  for (const input of [{ PIPE: '1' }, { DELTASQUAD_ROLE: 'lead' }]) {
+  for (const input of [{ PIPE: '1' }, { DELTASQUAD_ROLE: 'advisor' }]) {
     const blocked = run(['update'], input);
     assert.notEqual(blocked.status, 0);
     assert.doesNotMatch(blocked.stdout, /GET/);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, atomicWriteText, canonicalWorkspace, roleIds, type RoleConfig, type RoleId } from '../config.js';
+import { atomicWriteJson, atomicWriteText, canonicalWorkspace, roleIds, workerRoleIds, type RoleConfig, type RoleId, type WorkerRole } from '../config.js';
 import { scopedFiles, worktreeRoot } from '../scope.js';
 import { sha256 as hash } from '../shared/hash.js';
 import { escapeTerminalText, isAdapterId, isSingleLineText as text, isUuid } from '../shared/validation.js';
@@ -12,18 +12,18 @@ export type Delivery = { ready: boolean; digest: string; summary: string };
 export interface Plan {
   workspace: string;
   files: string[];
-  roles: Record<'builder' | 'auditor', RoleConfig & { provider?: string }>;
+  roles: Record<WorkerRole, RoleConfig & { provider?: string }>;
   checks: { id: string; command: string; optional?: boolean }[];
   review: { required: boolean; differentProvider?: boolean };
 }
 
 export function planTemplate(ctx: Context): Plan {
   const role = ({ cli, model }: RoleConfig) => ({ cli, model });
-  return { workspace: ctx.workspace, files: [], roles: { builder: role(ctx.roles.builder), auditor: role(ctx.roles.auditor) },
+  return { workspace: ctx.workspace, files: [], roles: { builder: role(ctx.roles.builder), reviewer: role(ctx.roles.reviewer) },
     checks: [], review: { required: true } };
 }
 
-function fields(value: unknown, allowed: string[], name: string): asserts value is Record<string, unknown> {
+function fields(value: unknown, allowed: readonly string[], name: string): asserts value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k))) {
     throw new Error(`Invalid plan.json ${name}. Expected fields: ${allowed.join(', ')}`);
   }
@@ -44,8 +44,8 @@ function validatedPlan(raw: string) {
     throw new Error('plan.json files must list exact workspace-relative files');
   }
   const scope = scopedFiles(workspace, plan.files);
-  fields(plan.roles, ['builder', 'auditor'], 'roles');
-  for (const name of ['builder', 'auditor']) {
+  fields(plan.roles, workerRoleIds, 'roles');
+  for (const name of workerRoleIds) {
     const role = plan.roles[name];
     fields(role, ['cli', 'model', 'provider'], name);
     if (!isAdapterId(role.cli) || !text(role.model, true)
@@ -55,8 +55,8 @@ function validatedPlan(raw: string) {
   if (typeof plan.review.required !== 'boolean' || (plan.review.differentProvider !== undefined &&
     typeof plan.review.differentProvider !== 'boolean')) throw new Error('Invalid plan.json review requirements');
   if (plan.review.differentProvider) {
-    const { builder, auditor } = plan.roles as Plan['roles'];
-    const providers = [builder, auditor].map(role => role.provider?.trim().toLowerCase());
+    const { builder, reviewer } = plan.roles as Plan['roles'];
+    const providers = [builder, reviewer].map(role => role.provider?.trim().toLowerCase());
     if (!plan.review.required || providers.some(p => !p || p === 'unknown') || providers[0] === providers[1]) {
       throw new Error('Independent review requires distinct declared model providers');
     }

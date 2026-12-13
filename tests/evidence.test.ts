@@ -12,6 +12,7 @@ import { resolveCommand } from '../src/hc.js';
 import { approvedPlan, confirmApproval, requestApproval, type Context, type Plan } from '../src/control/approvals.js';
 import { localStatus, renderStatus } from '../src/control/commands.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
+import { reportMatches } from '../src/receipts.js';
 import { reviewDecision, type Finding } from '../src/control/decisions.js';
 import {
   assertCanBuild, ensureBaseline, captureCandidate, recordChecks, sealReport, deliveryStatus,
@@ -27,8 +28,8 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
   const role = { cli: 'custom', model: 'unused' };
   // Session and approved worktree deliberately differ.
   const ctx: Context = { dir, workspace: canonicalWorkspace(path.join(root, 'other')), sessionId: 'local',
-    roles: { builder: role, auditor: role, lead: role } };
-  const plan: Plan = { workspace, files: ['x.ts'], roles: { builder: role, auditor: role },
+    roles: { builder: role, reviewer: role, advisor: role } };
+  const plan: Plan = { workspace, files: ['x.ts'], roles: { builder: role, reviewer: role },
     checks: [{ id: 'unit', command: 'npm test' }], review: { required: true } };
   const approval: { id: string; plan: Plan } = { id: randomUUID(), plan };
   const file = (name: string) => path.join(workspace, name);
@@ -54,7 +55,7 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
   let round = 0;
   const review = (candidateId: string, findings: Finding[] = []) => {
     const id = randomUUID();
-    const task = { id, approvalId: approval.id, slot: 1, round: ++round, lens: 'logic', candidateId, report: 'reports/r' + round + '-a1.md' };
+    const task = { id, approvalId: approval.id, slot: 1, round: ++round, lens: 'logic', candidateId, report: 'reports/round-' + round + '-r1.md' };
     const line = { assignment_id: id, candidateId, slot: task.slot, round, lens: task.lens, findings };
     const body = 'Review\nDSQ_REVIEW ' + JSON.stringify(line) + '\n';
     const report = session(task.report);
@@ -89,16 +90,16 @@ function approve(f: ReturnType<typeof fixture>) {
   }
 }
 
-test('Builder and Auditor seals recheck drafts after the pre-intent workspace scan', t => {
-  for (const role of ['builder', 'auditor'] as const) {
+test('Builder and Reviewer seals recheck drafts after the pre-intent workspace scan', t => {
+  for (const role of ['builder', 'reviewer'] as const) {
     const f = fixture(t);
     approve(f);
     f.before();
     const id = randomUUID();
     const builder = role === 'builder';
-    const fields = builder ? 'files: ["x.ts"]' : 'round: 1\nlens: logic\nreport: reports/r1-a1.md';
+    const fields = builder ? 'files: ["x.ts"]' : 'round: 1\nlens: logic\nreport: reports/round-1-r1.md';
     mkdirSync(f.session('handoffs'));
-    writeFileSync(f.session(builder ? 'handoffs/b1.md' : 'handoffs/a1.md'),
+    writeFileSync(f.session(builder ? 'handoffs/b1.md' : 'handoffs/r1.md'),
       ['assignment_id: ' + id, 'role: ' + role, 'slot: 1', fields].join('\n'));
     const handoff = readHandoff(f.ctx, role, 1);
     const approval = approvedPlan(f.ctx, builder ? id : undefined);
@@ -112,8 +113,8 @@ test('Builder and Auditor seals recheck drafts after the pre-intent workspace sc
 test('local status preserves accepted evidence and only shows detailed records on request', t => {
   const f = fixture(t);
   approve(f);
-  const role = { ...f.ctx.roles.lead, isolation: 'prompt-only' as const };
-  const session = { ...f.ctx, roles: { lead: role, builder: role, auditor: role },
+  const role = { ...f.ctx.roles.advisor, isolation: 'prompt-only' as const };
+  const session = { ...f.ctx, roles: { advisor: role, builder: role, reviewer: role },
     version: 1 as const, ws6: 'abcdef', createdAt: '', updatedAt: '' };
   f.before();
   const { id } = f.candidate();
@@ -185,8 +186,8 @@ test('non-Git candidate is explicit, approval-bound and stale after a change aft
   assert.throws(() => f.record('missing'), /candidate/i);
   f.record(a.id);
   assert.equal(f.status().ready, false);
-  const audit = f.review(a.id);
-  audit.seal(); audit.seal();
+  const review = f.review(a.id);
+  review.seal(); review.seal();
   const done = f.status();
   assert.equal(done.ready, true);
   assert.equal(done.reports.length, 1);
@@ -254,7 +255,32 @@ test('returning to earlier bytes creates a fresh candidate and reopens that revi
   assert.equal(f.status().ready, true);
 });
 
-test('an Auditor must bind every identity field. A UUID in prose cannot satisfy review', t => {
+test('dispatch, receipt collection and sealing bind the report path to its review round and slot', t => {
+  const f = fixture(t);
+  f.before();
+  const { task, body } = f.review(f.candidate().id);
+  mkdirSync(f.session('handoffs'));
+  for (const [round, slot, report] of [
+    [1, 1, 'reports/round-2-r1.md'],
+    [1, 1, 'reports/round-1-r2.md'],
+    [1, 1, 'reports/round-1-r01.md'],
+    [0, 1, 'reports/round-0-r1.md'],
+    [1, 100, 'reports/round-1-r100.md'],
+  ] as const) {
+    const wrong = { ...task, role: 'reviewer' as const, round, slot, report };
+    writeFileSync(f.session(report), body);
+    writeFileSync(f.session(`handoffs/r${slot}.md`), [
+      'assignment_id: ' + task.id, 'role: reviewer', 'slot: ' + slot, 'round: ' + round, 'lens: logic', 'report: ' + report,
+    ].join('\n'));
+    assert.throws(() => readHandoff(f.ctx, 'reviewer', slot), /review fields|slot/i);
+    assert.equal(reportMatches(f.ctx.dir, wrong), false, report);
+    assert.throws(() => sealReport(f.ctx, wrong), /report path/);
+  }
+  assert.equal(reportMatches(f.ctx.dir, { ...task, role: 'reviewer' }), true);
+  assert.equal(f.status().reports.length, 0);
+});
+
+test('a Reviewer must bind every identity field. A UUID in prose cannot satisfy review', t => {
   const f = fixture(t);
   f.before();
   const { id } = f.candidate();
@@ -507,7 +533,7 @@ test('in-flight assignments exclude Gate 3 and active writes exclude capture, wi
     assert.throws(f.candidate, /active/);
     assert.equal(f.status().ready, false);
     assert.equal(f.status().blocked, undefined);
-    f.runtime([{ id: 'a1', role: 'auditor', state }]);
+    f.runtime([{ id: 'r1', role: 'reviewer', state }]);
     assert.equal(f.candidate().id, id);
     assert.equal(f.status().ready, false);
   }
@@ -515,9 +541,9 @@ test('in-flight assignments exclude Gate 3 and active writes exclude capture, wi
   assert.equal(f.status().ready, true);
 });
 
-test('strict review compares the Auditor with every contributing Builder including unavailable provenance', t => {
+test('strict review compares the Reviewer with every contributing Builder including unavailable provenance', t => {
   const f = fixture(t);
-  f.plan.roles.auditor = { ...f.plan.roles.auditor, provider: 'review' };
+  f.plan.roles.reviewer = { ...f.plan.roles.reviewer, provider: 'review' };
   f.plan.review.differentProvider = true;
   f.before();
   const { id } = f.candidate();
@@ -534,7 +560,7 @@ test('strict review compares the Auditor with every contributing Builder includi
 
 test('strict review excludes a failed preparation but retains earlier send attempts', t => {
   const f = fixture(t);
-  f.plan.roles.auditor = { ...f.plan.roles.auditor, provider: 'review' };
+  f.plan.roles.reviewer = { ...f.plan.roles.reviewer, provider: 'review' };
   f.plan.review.differentProvider = true;
   f.before();
   const prior = { id: 'old', role: 'builder', approvalId: randomUUID(), state: 'failed', scope: [f.file('x.ts')] };

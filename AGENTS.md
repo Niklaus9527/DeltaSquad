@@ -22,7 +22,7 @@ the OS user state directory. Never create project `.workflow/` directories,
 symlinks, or repository guidance during setup/start. Never modify provider
 configuration directories. Preserve the active `.workflow/` and `LICENSE`.
 
-Canonical roles are **α Lead · β Builder · γ Auditor → Δ DeltaSquad**.
+Canonical roles are **α Advisor · β Builder · γ Reviewer → Δ DeltaSquad**.
 Follow approved requirements, design, human Gates 1/2/3, and disjoint worker
 scopes. Halt for an invariant audit at the second recurrence of a defect class.
 After three automatic fix rounds with unresolved Blocker/Major findings, require

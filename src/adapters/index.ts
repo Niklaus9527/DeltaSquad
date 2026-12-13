@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
-  baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions,
+  baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions, roleIds,
   type Adapter, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId,
 } from '../config.js';
 import { isAdapterId, isInstallableNpmName } from '../shared/validation.js';
@@ -18,7 +18,7 @@ export { binaryCheck };
 export const adapters: Record<string, Adapter> = { agy, codex, claude, copilot, custom };
 
 export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string, reportDir: string): string {
-  return canonicalWorkspace(role === 'auditor' && adapter.auditorCwd === 'report_dir' ? reportDir : worktree);
+  return canonicalWorkspace(role === 'reviewer' && adapter.reviewerCwd === 'report_dir' ? reportDir : worktree);
 }
 
 /** An adapter may only select the approved worktree or its declared report directory. */
@@ -101,7 +101,12 @@ function validateManifest(value: unknown): DeclarativeAdapterManifest {
   tokens(argv.base, 'argv.base', true);
   if (argv.base[0] !== item.binary) throw new Error('argv.base[0] must equal binary');
   if (argv.modelFlag !== undefined) text(argv.modelFlag, 'argv.modelFlag');
-  for (const role of ['lead', 'builder', 'auditor', 'readonly']) {
+  // Dropping an unrecognized role could silently drop its isolation flags too.
+  const variants = [...roleIds, 'readonly'];
+  for (const key of Object.keys(argv)) {
+    if (key !== 'base' && key !== 'modelFlag' && !variants.includes(key)) throw new Error(`Unsupported argv field: ${key}`);
+  }
+  for (const role of variants) {
     if (argv[role] !== undefined) tokens(argv[role], `argv.${role}`);
   }
   return item as unknown as DeclarativeAdapterManifest;

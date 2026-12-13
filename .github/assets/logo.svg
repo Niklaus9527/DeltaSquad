@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-100 -124 200 200" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">DeltaSquad — α Advisor · β Builder · γ Reviewer</title>
+  <defs>
+    <linearGradient id="advisor" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#2563EB"/><stop offset="1" stop-color="#62C9FF"/>
+    </linearGradient>
+    <linearGradient id="builder" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#059779"/><stop offset="1" stop-color="#38ECBA"/>
+    </linearGradient>
+    <linearGradient id="reviewer" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#7041E7"/><stop offset="1" stop-color="#BA90FF"/>
+    </linearGradient>
+    <!-- Three copies of the same folded ribbon form the delta. -->
+    <g id="fold">
+      <path d="M-55.43-16 -10.39-94Q0-112 10.39-94L38.1-46 18.48-12 0-44-16.17-16Z"/>
+      <path fill="#102859" opacity=".23" d="M0-44 10.39-94 38.1-46 18.48-12Z"/>
+    </g>
+  </defs>
+  <use xlink:href="#fold" fill="url(#advisor)"/>
+  <use xlink:href="#fold" fill="url(#builder)" transform="rotate(-120)"/>
+  <use xlink:href="#fold" fill="url(#reviewer)" transform="rotate(120)"/>
+</svg>

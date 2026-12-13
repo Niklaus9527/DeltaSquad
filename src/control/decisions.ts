@@ -52,7 +52,7 @@ export function reviewDecision(reviews: Review[], resumedAfter?: string) {
           unclassified.delete(item.id);
         } else if (prior?.status !== 'recurred') unclassified.add(item.id);
       } else if (prior?.status === 'resolved') {
-        // The Auditor must explicitly classify a recurrence. Never guess from titles.
+        // The Reviewer must explicitly classify a recurrence. Never guess from titles.
         unclassified.add(item.id);
       }
       findings.set(item.id, item);

@@ -70,8 +70,8 @@ if (name === 'package') {
       if (existsSync(installed)) cpSync(installed, path.join(output, 'node_modules', dependency), { recursive: true });
     }
     const patterns = {
-      'lazy-start': 'managed Lead|persistent|startup|prewarm|session discovery',
-      dispatch: 'dispatch|handoff|Auditor|assignment',
+      'lazy-start': 'managed Advisor|persistent|startup|prewarm|session discovery',
+      dispatch: 'dispatch|handoff|Reviewer|assignment',
       retries: 'concurrent|retry|unknown|late|partial|startup intent|response|restart|recreated|recovery',
       ownership: 'ownership|scoped stop|mismatch|legacy|collisions|writer|transfer',
     };

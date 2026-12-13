@@ -24,19 +24,21 @@ with a managed installer for it.
 
 ## Pick a preset or configure each role
 
-| Preset | α Lead | β Builder | γ Auditor |
+| Preset | α Advisor | β Builder | γ Reviewer |
 | --- | --- | --- | --- |
 | [agy-codex](../assets/presets/agy-codex.json) (default) | Antigravity | Codex | Codex |
 | [claude-codex](../assets/presets/claude-codex.json) | Claude Code | Codex | Codex |
 | [triple-vendor](../assets/presets/triple-vendor.json) | Antigravity | Codex | Claude Code |
 | [copilot-codex](../assets/presets/copilot-codex.json) | GitHub Copilot | Codex | Codex |
 
-Each link shows the preset's model IDs. Check them against your account
-before using a preset. For other combinations, choose
-**Custom per-role**. Pick a CLI and a suggested model, enter an ID, or
-leave the model empty to use the CLI default. Check that your account can
-use each selection. All three roles can share one CLI. For a more
-independent review, prefer models from different providers when available.
+Each link shows the model IDs. Check that your account can run them.
+The `triple-vendor` preset combines Gemini, GPT and Claude. For other
+combinations, choose **Custom per-role**. Pick a CLI, then a suggested
+model, an explicit ID or the CLI default where available.
+
+All three roles can share one CLI. To bring another perspective to review,
+prefer different model families for the Builder and Reviewer when available.
+You can also [require distinct model providers](#override-one-session).
 
 For the `custom` adapter, the model field must contain a complete command.
 For example, enter `my-agent --prompt "{PROMPT}"` if your executable accepts
@@ -48,8 +50,8 @@ but settings and approval snapshots can contain it. See
 
 ## Review the installation plan
 
-Setup groups repeated CLI choices, checks their executables and asks before
-installing missing tools it can manage. It checks the minimum versions in
+Setup groups repeated CLI choices, checks their executables and asks once
+about installing all missing tools it can manage. It checks the minimum versions in
 [core.json](../assets/install/core.json) and verifies downloads of `hc` and
 `herdr`. Managed npm installs for individual agents can require a newer Node
 version than DeltaSquad itself. See the [adapter table](adapters.md).
@@ -103,14 +105,20 @@ For each role, `start` uses explicit flags first, then saved session choices,
 then global defaults. It saves the result for that session. When changing
 CLIs, specify the corresponding model flag even if you want the new default.
 Existing sessions keep their choices when you rerun setup. `resume` also
-keeps them. If you change a role after approval, have the Lead update
-`plan.json` and request a fresh Gate 2 decision before dispatch.
+keeps them. If you change a role after approval, have the Advisor check
+`plan.json` and renew approval before dispatch. A standard plan needs a
+fresh Gate 2. A lightweight plan needs another lightweight approval or
+both standard gates.
 
-The plan names the approved Builder and Auditor CLI and model. To require
+The plan names the approved Builder and Reviewer CLI and model. To require
 different model providers, set `review.required` and `review.differentProvider`
 to `true` and supply distinct `provider` names in `roles.builder` and
-`roles.auditor`. These are declarations. Verify the actual model routing
+`roles.reviewer`. These are declarations. Verify the actual model routing
 with the provider. Both roles can use the same CLI.
+
+Decide this **before the first Builder dispatch**. Each assignment records
+the declared provider at dispatch. Editing the plan later cannot fill in
+missing declarations for earlier Builders on the same worktree.
 
 A live, verified prewarmed slot can be reused without overrides. Supplying
 a dispatch override resolves any omitted fields from the session defaults.
@@ -126,9 +134,11 @@ See the [CLI reference](cli.md) for details.
 
 Windows falls back to the user's roaming and local AppData directories.
 
-- `<configDir>/config.json` holds the three CLI and model choices.
-  `roles/<role>.md` overrides a bundled role contract and `adapters/*.json`
-  adds [CLI adapters](adapters.md) under the same root.
+- `<configDir>/config.json` holds the CLI and model for `roles.advisor`,
+  `roles.builder` and `roles.reviewer`. Under the same root, a file named
+  `roles/advisor.md`, `roles/builder.md` or `roles/reviewer.md` replaces the
+  corresponding [role contract](../assets/roles/). Use `adapters/*.json`
+  to add [CLI adapters](adapters.md).
 - `<stateRoot>/<workspace-hash>/<session>` holds [session records](workflow.md),
   including `plan.json`, approval snapshots, handoffs, reports and evidence.
   Find the exact directory with `dsq status feature-search --local`.

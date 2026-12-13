@@ -30,8 +30,14 @@ after(async () => {
 test('model labels and worker names are bounded safe hashes', () => {
   for (const model of ['', 'a = "b"', 'x\n y']) assert.match(modelFingerprint(model), /^[0-9a-f]{12}$/);
   assert.notEqual(modelFingerprint(''), modelFingerprint('a'));
-  const name = workerName('abcdef', 'UPPER.case', 'auditor', 1);
-  assert.match(name, /^[a-z0-9-]+$/); assert.ok(name.length <= 24);
+  for (const role of ['advisor', 'builder', 'reviewer']) {
+    for (const slot of [1, 99]) {
+      const name = workerName('abcdef', 'UPPER.case', role, slot);
+      assert.match(name, /^[a-z0-9-]+$/);
+      assert.ok(name.startsWith(role + '-') && name.endsWith('-' + slot), name);
+      assert.ok(name.length <= 24, name);
+    }
+  }
 });
 
 test('safe Windows npm shims run Node directly and reject arbitrary batch commands', async () => {
@@ -93,11 +99,11 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   assert.ok(coldIdentity.id.length > 0);
   assert.ok(Number.isSafeInteger(coldIdentity.pid) && coldIdentity.pid > 0);
   const model = JSON.stringify(process.execPath) + ' -e "setInterval(()=>{},1000)"';
-  const roles = { lead: { cli: 'custom', model }, builder: { cli: 'custom', model }, auditor: { cli: 'custom', model } };
+  const roles = { advisor: { cli: 'custom', model }, builder: { cli: 'custom', model }, reviewer: { cli: 'custom', model } };
   writeGlobalConfig({ version: 1, roles }, env);
   const session = initSession(scratch, 'isolated', {}, env);
   const options = { dsqCommand: 'dsq', env };
-  const lead = await reconcileRole(session, 'lead', 1, options, client); addresses.add(lead.address);
+  const advisor = await reconcileRole(session, 'advisor', 1, options, client); addresses.add(advisor.address);
   const first = await reconcileRole(session, 'builder', 1, options, client); addresses.add(first.address);
   assert.deepEqual(await client.coreIdentity(), coldIdentity, 'creating the first holder preserves core identity');
   assert.equal(first.state, 'live'); assert.equal(Object.keys(first.labels).length, 8);
@@ -125,28 +131,28 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   assert.deepEqual(assignment.scope, [join(plan.workspace, 'change.ts')]);
   assert.equal(assignment.state, 'intent');
   const other = initSession(scratch, 'other', {}, env);
-  const otherLead = await reconcileRole(other, 'lead', 1, options, client); addresses.add(otherLead.address);
+  const otherAdvisor = await reconcileRole(other, 'advisor', 1, options, client); addresses.add(otherAdvisor.address);
   const unrelated = await reconcileRole(other, 'builder', 1, options, client); addresses.add(unrelated.address);
   assert.equal(await stopManagedRoles(session, client), 1); addresses.delete(drifted.address);
   assert.equal((await client.getTerminal(unrelated.address)).state, 'live');
-  assert.equal((await client.getTerminal(lead.address)).state, 'live');
-  assert.equal(await stopManagedRoles(session, client, true), 1); addresses.delete(lead.address);
+  assert.equal((await client.getTerminal(advisor.address)).state, 'live');
+  assert.equal(await stopManagedRoles(session, client, true), 1); addresses.delete(advisor.address);
   assert.deepEqual(await client.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }, true), []);
-  assert.equal(await stopManagedRoles(other, client, true), 2); addresses.delete(unrelated.address); addresses.delete(otherLead.address);
+  assert.equal(await stopManagedRoles(other, client, true), 2); addresses.delete(unrelated.address); addresses.delete(otherAdvisor.address);
 });
 
-test('M13 real hc: same-core restart repairs stale providers and preserves a live Lead', { timeout: 90000 }, async t => {
+test('M13 real hc: same-core restart repairs stale providers and preserves a live Advisor', { timeout: 90000 }, async t => {
   if (!resolveExecutable('hc')) {
     assert.notEqual(process.env.DELTASQUAD_REQUIRE_REAL_HC, '1', 'required real hc binary is absent');
     t.skip('hc binary absent'); return;
   }
   attempted = true;
   const model = JSON.stringify(process.execPath) + ' -e "setInterval(()=>{},1000)"';
-  const roles = { lead: { cli: 'custom', model }, builder: { cli: 'custom', model }, auditor: { cli: 'custom', model } };
+  const roles = { advisor: { cli: 'custom', model }, builder: { cli: 'custom', model }, reviewer: { cli: 'custom', model } };
   writeGlobalConfig({ version: 1, roles }, env);
   const session = initSession(scratch, 'restart-recovery', {}, env);
   const options = { dsqCommand: 'dsq', env };
-  const lead = await reconcileRole(session, 'lead', 1, options, client); addresses.add(lead.address);
+  const advisor = await reconcileRole(session, 'advisor', 1, options, client); addresses.add(advisor.address);
   const first = await reconcileRole(session, 'builder', 1, options, client); addresses.add(first.address);
   const before = await client.coreIdentity();
   await client.killAndRemove(first.address); addresses.delete(first.address);
@@ -154,7 +160,7 @@ test('M13 real hc: same-core restart repairs stale providers and preserves a liv
   assert.equal(restarted.ok, true, restarted.stderr);
   const live = await client.coreIdentity();
   assert.equal(live.id, before.id); assert.notEqual(live.pid, before.pid);
-  assert.equal((await reconcileRole(session, 'lead', 1, options, client)).address, lead.address);
+  assert.equal((await reconcileRole(session, 'advisor', 1, options, client)).address, advisor.address);
   const recovered = await reconcileRole(session, 'builder', 1, options, client); addresses.add(recovered.address);
   assert.notEqual(recovered.address, first.address);
   const runtime = await listRuntime(session, client);
@@ -162,7 +168,7 @@ test('M13 real hc: same-core restart repairs stale providers and preserves a liv
   assert.equal(runtime?.providers['builder/1'].address, recovered.address);
   assert.match(readFileSync(join(session.dir, 'events.jsonl'), 'utf8'), /"type":"core_restarted"/);
   assert.equal(await stopManagedRoles(session, client, true), 2);
-  addresses.delete(lead.address); addresses.delete(recovered.address);
+  addresses.delete(advisor.address); addresses.delete(recovered.address);
 });
 
 function externalHcFixture(code: string) {
@@ -234,11 +240,11 @@ fs.writeFileSync(file,JSON.stringify(state));`);
   const workspace = join(fixture.root, 'project'), moved = join(fixture.root, 'moved'), foreign = join(fixture.root, 'foreign');
   for (const dir of [workspace, moved, foreign]) mkdirSync(dir);
   const model = JSON.stringify(process.execPath) + ' -e "0"';
-  const roles = { lead: { cli: 'custom', model }, builder: { cli: 'custom', model }, auditor: { cli: 'custom', model } };
+  const roles = { advisor: { cli: 'custom', model }, builder: { cli: 'custom', model }, reviewer: { cli: 'custom', model } };
   writeGlobalConfig({ version: 1, roles }, fixture.env);
   const session = initSession(workspace, 'integration', {}, fixture.env), client = new HcClient(fixture.env);
   const options = { dsqCommand: 'dsq', env: fixture.env };
-  const lead = await reconcileRole(session, 'lead', 1, options, client);
+  const advisor = await reconcileRole(session, 'advisor', 1, options, client);
   const first = await reconcileRole(session, 'builder', 1, options, client);
   assert.equal(Object.keys(first.labels).length, 8); assert.equal(first.labels.ds_model, modelFingerprint(model));
   assert.equal((await reconcileRole(session, 'builder', 1, options, client)).address, first.address);
@@ -247,11 +253,11 @@ fs.writeFileSync(file,JSON.stringify(state));`);
   const third = await reconcileRole(session, 'builder', 1, { ...options, cwd: moved }, client);
   assert.notEqual(third.address, second.address); assert.equal(canonicalWorkspace(third.cwd), canonicalWorkspace(moved));
   const otherSession = initSession(workspace, 'unrelated', {}, fixture.env), otherWorkspace = initSession(foreign, 'integration', {}, fixture.env);
-  await reconcileRole(otherSession, 'lead', 1, options, client);
-  await reconcileRole(otherWorkspace, 'lead', 1, options, client);
+  await reconcileRole(otherSession, 'advisor', 1, options, client);
+  await reconcileRole(otherWorkspace, 'advisor', 1, options, client);
   const a = await reconcileRole(otherSession, 'builder', 1, options, client), b = await reconcileRole(otherWorkspace, 'builder', 1, options, client);
   assert.equal(await stopManagedRoles(session, client), 1);
-  assert.equal((await client.getTerminal(lead.address)).state, 'live');
+  assert.equal((await client.getTerminal(advisor.address)).state, 'live');
   assert.equal((await client.getTerminal(a.address)).state, 'live'); assert.equal((await client.getTerminal(b.address)).state, 'live');
   const state = JSON.parse(readFileSync(join(fixture.root, 'bin', 'state.json'), 'utf8'));
   assert.equal(state.calls.filter((args: string[]) => args[0] === 'run').length, 8);

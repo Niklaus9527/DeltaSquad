@@ -60,15 +60,15 @@ test('runtime core methods use literal argv and explicit role parent ownership',
   const f = fixture();
   const hc = new HcClient(f.env);
   assert.deepEqual(await hc.coreIdentity(), { id: 'core-own', pid: 42 });
-  const input = { name: 'lead-own', cwd: root, argv: [process.execPath, '-e', '0'], labels: { ds_instance: 'own' }, env: {} };
+  const input = { name: 'advisor-own', cwd: root, argv: [process.execPath, '-e', '0'], labels: { ds_instance: 'own' }, env: {} };
   await hc.runRole(input);
-  await hc.runRole(input, 't-lead');
+  await hc.runRole(input, 't-advisor');
   const message = 'literal $(touch bad) ; "quoted"';
   assert.equal((await hc.sendAssignment('t-view', message)).ok, true);
   assert.match(await hc.readOutput('t-view'), /exact-output/);
   const calls: string[][] = f.read().calls;
   assert.ok(calls.find(args => args[1] === 'run' && args.includes('--no-parent')));
-  assert.ok(calls.find(args => args[1] === 'run' && args.includes('--parent') && args.includes('t-lead')));
+  assert.ok(calls.find(args => args[1] === 'run' && args.includes('--parent') && args.includes('t-advisor')));
   assert.deepEqual(calls.find(args => args[1] === 'send'), ['hc', 'send', '--json', '--wait', '--timeout', '600', 't-view', message]);
 });
 

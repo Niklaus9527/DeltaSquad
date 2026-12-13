@@ -2,11 +2,21 @@
 
 [User guide](README.md) · [Task walkthrough](docs/workflow.md) · [Contributing](CONTRIBUTING.md)
 
-This describes the **v0.5.0 source tree**. A task can outlive the terminal
-that started it. Its result can also outlive the code that was reviewed.
-DeltaSquad tracks the user's decision, the worker's reply and the evidence
-for the current code separately. For example, changing a file after review
-leaves the assignment completed and makes acceptance wait for fresh evidence.
+You decide what to build, approve the plan and accept the result.
+The [Advisor](assets/roles/advisor.md) clarifies the request and coordinates
+the work, the [Builder](assets/roles/builder.md) implements the approved
+change, and the [Reviewer](assets/roles/reviewer.md) independently checks
+the code and evidence. DeltaSquad keeps three facts separate.
+
+| Signal in `dsq status <session> --json` | What it establishes |
+| --- | --- |
+| An assignment is `completed` | The worker returned a matching completion receipt. A review also needs its assigned report. |
+| `delivery.ready` is true | The current candidate meets the approved delivery criteria, including the required checks and review policy. |
+| `approvals.gate3` is true | A person accepted this candidate and its evidence, and that decision is still current. |
+
+If a tracked file changes after review, the receipt survives. The Advisor
+must arrange fresh verification before you can accept the new revision.
+Acceptance gives no permission to commit, push or publish.
 
 ## System boundary
 
@@ -15,14 +25,14 @@ flowchart LR
     User["User"] -->|start, resume, attach| CLI["dsq"]
     CLI -->|read and persist| State["Local session files"]
     CLI -->|launch, inspect, send| Core["Herdr Core"]
-    Core --> Lead["α Lead"]
+    Core --> Advisor["α Advisor"]
     Core --> Builder["β Builder"]
-    Core --> Auditor["γ Auditor"]
-    Lead -->|request approval and dispatch| CLI
+    Core --> Reviewer["γ Reviewer"]
+    Advisor -->|request approval and dispatch| CLI
     User -->|approve from a separate terminal| CLI
     Builder -->|implement| Tree["Project working tree"]
-    Auditor -->|inspect| Tree
-    Auditor -->|write report| State
+    Reviewer -->|inspect| Tree
+    Reviewer -->|write report| State
     Views["Terminal, TUI or GUI"] -->|attach| Core
 ```
 
@@ -33,15 +43,36 @@ flowchart LR
   without ending the agent process. A plain terminal is sufficient.
 - **Agent CLIs** own their model connections, authentication and tool
   execution. A local coordinator can still involve remote model calls.
-- **People** decide scope, design and acceptance. The Lead coordinates
-  those decisions and records evidence of them.
+- **People** confirm decisions in a separate terminal. DeltaSquad verifies
+  the inputs again and records each confirmation.
+
+### Future browser client and local service
+
+In v0.6.0, the CLI runs the workflow and approvals require a separate
+interactive terminal. A future browser client would let you work with the
+Advisor, inspect changes and confirm decisions through a service running
+on your machine.
+
+The service and CLI would share the rules for sessions, approvals, dispatch
+and acceptance. Reconnecting would retrieve the existing assignment without
+resending it. Browser approvals would need a way to distinguish a person
+from an agent and revalidate the exact request the person saw.
+
+The service would initially use Herdr Core to run agents and exchange
+messages. [RuntimeHc](src/session/types.ts) still uses Core and terminal
+identities. The [role contracts](assets/roles/) and [startup prompts](src/session/providers.ts)
+also name `hc send --wait`. A replacement would need to update those
+instructions, verify worker ownership, match receipts to assignments and
+recover from uncertain sends. These duties are separate from [agent CLI
+adapters](docs/adapters.md), which translate role and model choices into
+launch arguments.
 
 ## Design decisions
 
 | Choice | Why | Consequence |
 | --- | --- | --- |
-| Three role contracts | Planning, implementation and independent review need different instructions and access. | One Lead can assign multiple Builder or Auditor slots as needed. |
-| Separate role, adapter and model | A single CLI can offer models from several providers. | Presets are combinations of choices. A CLI label or model fingerprint cannot prove review independence. |
+| Three role contracts | Planning, implementation and independent review need different instructions and access. | One Advisor can assign multiple Builder or Reviewer slots as needed. |
+| Separate role, adapter and model | One CLI can serve several model families. | Roles can share a CLI. A CLI label or model fingerprint cannot prove model provenance. |
 | Local files outside the project | A task can survive terminal restarts without adding configuration or workflow files to the checkout. | Moving the workspace changes its identity. Concurrent state changes need locks. |
 | Persistent workers and explicit dispatch | Reusing a process saves startup work, but a previous handoff can still be present. | Startup loads a contract. Only a separate dispatch authorizes a task turn. |
 | Record intent before sending | A caller may exit between an external send and its acknowledgement. | Recovery checks the original assignment. An uncertain outcome can require human inspection. |
@@ -66,16 +97,16 @@ the first assignment.
 | Session artifact | Owner and purpose |
 | --- | --- |
 | `session.json` | Workspace, session ID, timestamps and saved role choices |
-| `01-requirements.md`, `02-design.md`, `03-review.md` | Lead's requirements, design and test matrix, and consolidated review |
-| `plan.json` | Exact worktree and files, allowed Builder and Auditor configurations, required checks and review policy |
+| `01-requirements.md`, `02-design.md`, `03-review.md` | Advisor's requirements, design and test matrix, and consolidated review |
+| `plan.json` | Exact worktree and files, allowed Builder and Reviewer configurations, required checks and review policy |
 | `control/request-<id>.json`, `control/approvals.json` | Frozen requests and decisions, including the UUID bound to a lightweight approval |
 | `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
-| `handoffs/b1.md`, `handoffs/a1.md` | Lead's editable instructions for slot 1 of each worker role |
+| `handoffs/b1.md`, `handoffs/r1.md` | Advisor's editable instructions for slot 1 of each worker role |
 | `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
 | `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
-| `reports/r1-a1.md` | Working copy of the report for review round 1, Auditor slot 1 |
+| `reports/round-1-r1.md` | Working copy of the report for review round 1, Reviewer slot 1 |
 | `events.jsonl` | Append-only event stream used for diagnostics, including `provider_start`, `approval`, `dispatch_result` and `provider_stop` |
 
 Some artifacts appear only after the corresponding operation. The event
@@ -87,34 +118,39 @@ saved results and live Core identity.
 ```mermaid
 sequenceDiagram
     actor User
-    participant Lead
+    participant Advisor
     participant CLI as dsq
     participant State as Session files
     participant Core as hc
     participant Worker
     loop Gate 1 requirements, then Gate 2 design and plan
-        Lead->>CLI: Request approval
+        Advisor->>CLI: Request approval
         CLI->>State: Freeze inputs and parent decision
         User->>CLI: Review a request in an independent terminal
         CLI->>State: Recheck inputs and record confirmation
     end
     loop Implementation, then independent review
-        Lead->>State: Prepare slot handoff with fresh UUID
-        Lead->>CLI: Dispatch role and slot
+        Advisor->>State: Prepare slot handoff with fresh UUID
+        Advisor->>CLI: Dispatch role and slot
         CLI->>State: Check approval and reserve slot and scope
         CLI->>Core: Verify or launch the worker
         CLI->>State: Recheck, seal snapshots and persist intent
         CLI->>Core: Send assignment
         Core->>Worker: Deliver snapshot references
-        opt Auditor task
+        opt Reviewer task
             Worker->>State: Write assigned report
         end
         Worker-->>Core: DSQ_RESULT
         CLI->>Core: Read terminal output
         CLI->>State: Save receipt and assignment state
-        CLI-->>Lead: Return result or unresolved state
+        CLI-->>Advisor: Return result or unresolved state
+        opt After Builders finish
+            Advisor->>CLI: Capture candidate before checks
+            Note over Advisor,CLI: An authorized executor runs the checks
+            Advisor->>CLI: Record results and log paths for this candidate
+        end
     end
-    Lead->>CLI: Request Gate 3 with current verification and review
+    Advisor->>CLI: Request Gate 3 with current verification and review
     CLI->>User: Present actual changes, evidence and gaps
     User->>CLI: Confirm the exact candidate
     CLI->>State: Recompute and record acceptance if still valid
@@ -122,8 +158,9 @@ sequenceDiagram
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
 document contents. Gate 1 resets prior design and lightweight approval.
-Gate 2 requires the current Gate 1. Lightweight approval replaces the two
-gates and binds both documents to one new assignment UUID.
+Gate 2 requires the current Gate 1. Lightweight approval replaces both
+decisions for one Builder assignment UUID. It still requires independent
+review. Only a standard plan can explicitly waive review at Gate 2.
 
 The coordinator checks the slot and declared file scope before startup.
 After selecting an instance it verifies identity, rechecks the approval,
@@ -153,7 +190,7 @@ stateDiagram-v2
     dispatch_unknown --> interrupted: Stop confirmed
 ```
 
-The diagram shows common transitions. An Auditor completion with a missing
+The diagram shows common transitions. A Reviewer completion with a missing
 or mismatched report can also move a blocked task to `dispatch_unknown`.
 The slot and declared files remain reserved during preparation, outstanding
 intent, uncertainty and a block.
@@ -166,7 +203,7 @@ intent, uncertainty and a block.
 - **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
   numeric slot and status. It prefers a definitive saved reply and otherwise
   inspects recent terminal output. A reply can scroll away before collection.
-  An Auditor completion also needs the expected report containing the UUID.
+  A Reviewer completion also needs the expected report containing the UUID.
 - **After completion**, recovery returns the recorded outcome. Editing the
   code or replacing the report later does not invalidate that history.
   Human acceptance requires checking that the evidence still applies.
@@ -177,7 +214,7 @@ send. It cannot prove that an external program acted exactly once.
 
 ## Runtime ownership and concurrency
 
-**Process identity.** [Session reconciliation](src/session.ts) locates
+**Process identity.** [Session reconciliation](src/session/providers.ts) locates
 candidates with `hc ls` and verifies labels, working directory and liveness
 with `hc get`. New instances carry `ds_ws`, `ds_session`, `ds_role`,
 `ds_slot`, `ds_cli`, `ds_model`, plus the full project digest `ds_project`
@@ -206,7 +243,7 @@ stale-lock removal with a temporary `.reap` lock and rechecks the inode and
 token before deletion. This relies on local filesystem semantics. Network
 filesystems remain unverified.
 
-**Input ownership.** One attached view at a time can write to the Lead.
+**Input ownership.** One attached view at a time can write to the Advisor.
 A transfer requests revocation, then waits for release. The writer watches
 `runtime.json` and checks ownership every second as a fallback. This controls
 input to a terminal. Separately, dispatch checks the file paths declared
@@ -223,7 +260,7 @@ Closing a viewer and stopping an agent are separate operations.
    declared files. Ignored files outside the plan, submodule contents and
    external inputs need separate inspection.
 2. After writing, `candidate` identifies a revision with its approval and
-   baseline. An Auditor dispatch binds this ID to the UUID, slot, round,
+   baseline. A Reviewer dispatch binds this ID to the UUID, slot, round,
    lens and report path. [Evidence collection](src/control/evidence.ts)
    checks the structured `DSQ_REVIEW` record and retains the original bytes.
    A historical completion containing just the UUID cannot satisfy review.
@@ -254,27 +291,26 @@ Closing a viewer and stopping an agent are separate operations.
 | Evidence | Recheck snapshots, report originals and log digests. | Check external CI revisions, the origin of output and any coverage gaps. Local files are mutable by their owner. |
 | CLI updates | Verify the release archive and both launchers, then use the confirmed npm prefix. | Stop active roles first. The archive and checksum share a release source. Recovery is manual. |
 
-## Dispatch and acceptance
-
-Builder admission checks the authorized files, worktree and repair policy.
-A failing check can lead to an in-scope repair. Final acceptance also needs
-current checks and reports, a clean review outcome and no outstanding work.
-The system rechecks approval after expensive scans and before sealing a
-dispatch. A status query can reuse its verified inputs within that query.
-A later confirmation or send must read them again.
-
 ## Code map
 
 - [CLI](src/cli.ts) handles commands and terminal interaction.
   [Update](src/update.ts) checks stable release metadata on demand, verifies
   the archive and serializes installation with a lock in the npm prefix.
   [Setup](src/setup.ts) and [doctor](src/doctor.ts) share model discovery.
+- [Control](src/control/) separates permission to work from eligibility for
+  acceptance. [Approvals](src/control/approvals.ts) freeze the plan and
+  decisions. [Candidates](src/control/candidate.ts) identify revisions.
+  [Evidence](src/control/evidence.ts) binds checks and reports to them.
+  [Decision rules](src/control/decisions.ts) allow in-scope repairs while
+  unresolved issues can still block delivery.
 - [Session operations](src/session.ts) coordinate [storage](src/session/store.ts),
   [runtime transitions](src/session/runtime.ts), [provider lifecycle](src/session/providers.ts)
   and [views](src/session/views.ts). Preflight, launch and dispatch resolve the
   same effective role selection. Runtime identity is checked against Core.
-  [Dispatch](src/dispatch.ts) seals instructions
-  and [receipts](src/receipts.ts) collect replies.
+  [Dispatch](src/dispatch.ts) seals instructions and
+  [receipts](src/receipts.ts) collect replies. The
+  [assignment paths](src/shared/assignment-paths.ts) identify the handoff
+  by slot and the review report by round and slot.
 - The [adapter registry](src/adapters/index.ts) selects a
   [contract](src/config.ts) that translates a role into arguments, environment
   and launch directory. Vendor-specific behavior stays inside adapters.

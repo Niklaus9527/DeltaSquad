@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { sha256 } from './shared/hash.js';
+import { roleIds } from './config.js';
 import { isSlotNumber, isWorkspaceHash } from './shared/validation.js';
 import path from 'node:path';
 
@@ -21,10 +22,11 @@ export interface WorkerInput {
 }
 export const modelFingerprint = (model: string) => sha256(model).slice(0, 12);
 export function workerName(ws: string, session: string, role: string, slot: number): string {
-  if (!isWorkspaceHash(ws) || !/^(lead|builder|auditor)$/.test(role) || !isSlotNumber(slot)) {
+  if (!isWorkspaceHash(ws) || !roleIds.some(id => id === role) || !isSlotNumber(slot)) {
     throw new Error('Invalid worker identity (slot must be 1–99)');
   }
-  return `${role}-${ws}-${sha256(session).slice(0, 6)}-${slot}`;
+  // Adjacent fixed-width hashes keep even reviewer slot 99 within 24 characters.
+  return `${role}-${ws}${sha256(session).slice(0, 6)}-${slot}`;
 }
 export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
   if (!bin || /[\0\r\n]/.test(bin)) return undefined;
