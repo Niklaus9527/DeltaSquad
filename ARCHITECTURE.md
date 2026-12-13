@@ -2,10 +2,11 @@
 
 [User guide](README.md) · [Task walkthrough](docs/workflow.md) · [Contributing](CONTRIBUTING.md)
 
-This describes **v0.3.0**. The central design question is how to keep a
-task going when a terminal closes, a worker takes time to reply or a user
-switches coding tools. DeltaSquad separates the task record, the running
-agent and the window that displays it.
+This describes the **v0.4.0 source tree**. A task can outlive the terminal
+that started it. Its result can also outlive the code that was reviewed.
+DeltaSquad tracks the user's decision, the worker's reply and the evidence
+for the current code separately. For example, changing a file after review
+leaves the assignment completed and makes acceptance wait for fresh evidence.
 
 ## System boundary
 
@@ -17,7 +18,8 @@ flowchart LR
     Core --> Lead["α Lead"]
     Core --> Builder["β Builder"]
     Core --> Auditor["γ Auditor"]
-    Lead -->|record decisions and dispatch| CLI
+    Lead -->|request approval and dispatch| CLI
+    User -->|approve from a separate terminal| CLI
     Builder -->|implement| Tree["Project working tree"]
     Auditor -->|inspect| Tree
     Auditor -->|write report| State
@@ -61,13 +63,15 @@ the first assignment.
 | --- | --- |
 | `session.json` | Workspace, session ID, timestamps and saved role choices |
 | `01-requirements.md`, `02-design.md`, `03-review.md` | Lead's requirements, design and test matrix, and consolidated review |
-| `approval.json` | Latest decision evidence and applicable document digests |
+| `plan.json` | Exact worktree and files, allowed Builder and Auditor configurations, required checks and review policy |
+| `control/request-<id>.json`, `control/approvals.json` | Frozen requests and decisions, including the UUID bound to a lightweight approval |
+| `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
 | `handoffs/b1.md`, `handoffs/a1.md` | Lead's editable instructions for slot 1 of each worker role |
 | `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
 | `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
-| `reports/r1-a1.md` | Original report for review round 1, Auditor slot 1 |
+| `reports/r1-a1.md` | Working copy of the report for review round 1, Auditor slot 1 |
 | `events.jsonl` | Append-only event stream used for diagnostics, including `provider_start`, `approval`, `dispatch_result` and `provider_stop` |
 
 Some artifacts appear only after the corresponding operation. The event
@@ -84,9 +88,12 @@ sequenceDiagram
     participant State as Session files
     participant Core as hc
     participant Worker
-    User->>Lead: Confirm requirements, then design and tests
-    Lead->>CLI: Record each decision separately
-    CLI->>State: Store evidence and document digests
+    loop Gate 1 requirements, then Gate 2 design and plan
+        Lead->>CLI: Request approval
+        CLI->>State: Freeze inputs and parent decision
+        User->>CLI: Review a request in an independent terminal
+        CLI->>State: Recheck inputs and record confirmation
+    end
     loop Implementation, then independent review
         Lead->>State: Prepare slot handoff with fresh UUID
         Lead->>CLI: Dispatch role and slot
@@ -103,7 +110,10 @@ sequenceDiagram
         CLI->>State: Save receipt and assignment state
         CLI-->>Lead: Return result or unresolved state
     end
-    Lead->>User: Present changes, verification and review for Gate 3
+    Lead->>CLI: Request Gate 3 with current verification and review
+    CLI->>User: Present actual changes, evidence and gaps
+    User->>CLI: Confirm the exact candidate
+    CLI->>State: Recompute and record acceptance if still valid
 ```
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
@@ -134,9 +144,9 @@ stateDiagram-v2
     dispatch_unknown --> failed: Late failure
     blocked --> completed: Follow-up completion
     blocked --> failed: Follow-up failure
-    intent --> interrupted: Provider discarded
-    blocked --> interrupted: Provider discarded
-    dispatch_unknown --> interrupted: Provider discarded
+    intent --> interrupted: Stop confirmed
+    blocked --> interrupted: Stop confirmed
+    dispatch_unknown --> interrupted: Stop confirmed
 ```
 
 The diagram shows common transitions. An Auditor completion with a missing
@@ -171,10 +181,19 @@ and a unique `ds_instance`. Legacy instances require additional evidence.
 A PID change under the same Core ID triggers revalidation. A different Core
 ID blocks automatic reuse.
 
-**State changes.** Runtime updates and CLI approval writes take the session
-lock. Some operations, including startup, call Core while holding that lock.
-The external assignment send happens after persisting intent and releasing
-the lock. [File utilities](src/config.ts) replace JSON atomically and acquire
+**Write ownership.** [Scope checks](src/scope.ts) reject aliases, traversal
+and overlapping files. One session can hold several disjoint Builder scopes.
+A second managed session under the same state root must wait for the worktree.
+The registry in `.worktrees/writers.json` points to the owning session. The
+runtime assignments determine whether it still holds a reservation. The next
+claim rechecks that state. A timeout alone cannot release an uncertain send.
+
+**State changes.** A reservation takes the worktree registry lock before the
+session lock. A per-slot lock serializes launch and stop. Calls to Core,
+terminal reads, view operations and interactive prompts run outside the
+session lock. The coordinator rechecks the selected instance and approval
+before committing send intent. It can recover an interrupted launch from the
+persisted instance labels. [File utilities](src/config.ts) replace JSON atomically and acquire
 locks by exclusive creation. Cleanup checks process identity, serializes
 stale-lock removal with a temporary `.reap` lock and rechecks the inode and
 token before deletion. This relies on local filesystem semantics. Network
@@ -187,51 +206,61 @@ input to a terminal. Separately, dispatch checks the file paths declared
 in each Builder handoff.
 Closing a viewer and stopping an agent are separate operations.
 
+## What makes evidence current?
+
+1. Before the first managed write, the coordinator captures a baseline.
+   [Candidate snapshots](src/control/candidate.ts) hash paths, file type,
+   executable bits and contents. Git supplies tracked and unignored untracked
+   paths, HEAD and index information. Approved paths are included explicitly.
+   Existing local changes stay in place. Outside Git, coverage is limited to
+   declared files. Ignored files outside the plan, submodule contents and
+   external inputs need separate inspection.
+2. After writing, `candidate` identifies a revision with its approval and
+   baseline. An Auditor dispatch binds this ID to the UUID, slot, round,
+   lens and report path. [Evidence collection](src/control/evidence.ts)
+   checks the structured `DSQ_REVIEW` record and retains the original bytes.
+   A historical completion containing just the UUID cannot satisfy review.
+3. An authorized person or worker runs the checks. `record-checks` imports
+   a session-local manifest, validates commands, locations, counts and log
+   digests and preserves the reported source. The CLI never executes the
+   commands from the plan. A before/after comparison detects net changes.
+   It cannot attest what ran between snapshots or who edited a file.
+4. [Review policy](src/control/decisions.ts) tracks findings by stable ID
+   and defect category. A repair followed by review counts once. A second
+   confirmed recurrence requires an invariant audit. Three unsuccessful
+   repair rounds with unresolved Blocker or Major findings require a design
+   and root-cause retrospective. A human must acknowledge the review before
+   automatic repairs resume.
+5. Gate 3 recomputes eligibility at request and confirmation. Missing or
+   altered required evidence, stale code, scope violations, outstanding work
+   and unresolved severe findings block acceptance. When the approved plan
+   remains valid, run checks and review again on the new candidate. Summary
+   edits and window changes leave candidate identity intact.
+
 ## What enforces each boundary?
 
-| Concern | v0.3.0 enforcement | What still needs verification |
+| Concern | Enforcement | Remaining responsibility |
 | --- | --- | --- |
-| Approval | CLI checks evidence fields, order and document digests. | A person actually made the decision. Gate 3 is a human review. |
-| File scope | Checks exact Builder paths for symlinks and active conflicts in one session. | The design prose, actual writes and changes by other sessions may differ. |
-| Working directory | A verified prewarmed worker keeps its settings when all three overrides are absent. | Scope checks use the session root even if execution uses a different `--cwd`. Prefer one session rooted at the actual worktree. |
-| Review | CLI checks the reply and report location and looks for the UUID in the report. | Findings, report integrity, passing tests and coverage of the final revision require inspection. |
-| Isolation | Adapters request host-specific permissions. | Effective privileges depend on the CLI, environment and OS. See [adapter limits](docs/adapters.md). |
-| Repair limits and publication | The [Lead contract](assets/roles/lead.md) specifies escalation and separate authorization. | These are instructions to the agents. The CLI cannot supervise every action they take. |
+| Human decisions | [Approval commands](src/control/commands.ts) require an interactive terminal and reject known managed roles. [Requests](src/control/approvals.ts) bind the displayed inputs to a decision. | Same-user processes can edit state or imitate a terminal. Git, PR and release actions require separate permission. |
+| Write scope | Check the declared paths, reserve the worktree, verify the launch directory and compare observable changes. | Review isolation and CLI permission settings. Other editors, state roots and machines do not participate in the registry. |
+| Role independence | Separate processes and contexts. An optional provider constraint compares declared model providers. | Verify provider declarations and model routing. The same CLI can serve several providers. |
+| Evidence | Recheck snapshots, report originals and log digests. | Check external CI revisions, the origin of output and any coverage gaps. Local files are mutable by their owner. |
+| Upgrade | Preserve legacy sessions and recover existing assignments by UUID. Old `approval.json` and unbound evidence cannot authorize new work. | Use one CLI version per session. Keep a separate backup or state root for rollback. |
 
 ## Code map
 
-Arrows follow the import direction from consumer to dependency. The diagram
-groups related imports and omits Node built-ins.
-
-```mermaid
-flowchart TD
-    CLI["cli.ts"] --> Setup["setup.ts"]
-    CLI --> Doctor["doctor.ts"]
-    CLI --> Session["session.ts"]
-    Setup --> Doctor
-    Session --> Dispatch["dispatch.ts"]
-    Session --> Receipts["receipts.ts"]
-    Setup & Doctor & Session --> Registry["adapters/index.ts"]
-    Registry --> Adapters["Individual adapters"]
-    CLI & Setup & Doctor & Session & Registry & Adapters --> HC["hc.ts"]
-    CLI & Setup & Doctor & Session & Registry & Adapters --> Config["config.ts"]
-    Dispatch & Receipts --> Config
-```
-
-- [CLI](src/cli.ts) handles arguments, attachment and command output.
-  [Setup](src/setup.ts) plans and installs dependencies with permission.
-  [Doctor](src/doctor.ts) reports diagnostics for the selected global roles.
-- [Session](src/session.ts) coordinates providers, assignments and views.
-  [Dispatch](src/dispatch.ts) prepares instructions. [Receipts](src/receipts.ts)
-  handles replies. The two helpers depend only on configuration utilities and Node.
-- [Adapters](src/adapters/index.ts) implement the [contract](src/config.ts)
-  that translates role requests to arguments, environment and a proposed
-  working directory. The coordinator passes its own selected directory to
-  [Herdr Core](src/hc.ts). A CLI option can change the agent's working
-  directory independently of the launch directory.
-- Processes use literal arguments and `shell: false`. Windows command
-  resolution recognizes supported shims and rejects unsupported wrappers.
-  Built-in vendor logic stays in `src/adapters/`. See [extending the CLI](docs/adapters.md)
-  for the JSON format, trust considerations and when to write a built-in adapter.
+- [CLI](src/cli.ts) handles commands and terminal interaction.
+  [Setup](src/setup.ts) and [doctor](src/doctor.ts) share model discovery.
+- [Session operations](src/session.ts) coordinate [storage](src/session/store.ts),
+  [runtime transitions](src/session/runtime.ts), [provider lifecycle](src/session/providers.ts)
+  and [views](src/session/views.ts). [Dispatch](src/dispatch.ts) seals instructions
+  and [receipts](src/receipts.ts) collect replies.
+- The [adapter registry](src/adapters/index.ts) selects a
+  [contract](src/config.ts) that translates a role into arguments, environment
+  and launch directory. Vendor-specific behavior stays inside adapters.
+  See [extending the CLI](docs/adapters.md).
+- [Process utilities](src/hc.ts) use literal arguments and `shell: false`.
+  Windows command resolution recognizes supported shims and rejects
+  unsupported wrappers.
 
 [Contribution guide](CONTRIBUTING.md) · [Repository conventions](AGENTS.md)

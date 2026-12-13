@@ -17,11 +17,17 @@ manual tools, install the executable and make it available on PATH.
 
 | Adapter ID | Installation | Model suggestions | Sign-in probe |
 | --- | --- | --- | --- |
-| [agy](../src/adapters/agy.ts) | Manual | Recommendations plus `agy models` | Unknown |
-| [codex](../src/adapters/codex.ts) | `@openai/codex`, Node 20+ | Role recommendations plus the local model cache | `codex login status` |
+| [agy](../src/adapters/agy.ts) | Manual | `agy models`, then static suggestions if unavailable | Unknown |
+| [codex](../src/adapters/codex.ts) | `@openai/codex`, Node 20+ | `codex debug models`, then cached and static suggestions if unavailable | `codex login status` |
 | [claude](../src/adapters/claude.ts) | `@anthropic-ai/claude-code`, Node 22+ | Built-in list | `claude auth status --json` |
 | [copilot](../src/adapters/copilot.ts) | `@github/copilot`, Node 22+ | Built-in list | Unknown |
 | [custom](../src/adapters/custom.ts) | Manual | Enter a command | Unknown |
+
+Setup filters hidden and duplicate model IDs from structured catalogs.
+If the Codex probe fails, the adapter can read `models_cache.json` under
+`CODEX_HOME` or the user's default `.codex` directory. The cache is optional.
+An [unknown model status](configuration.md#check-sign-in) leaves the choice
+with you. Discovery never sends a prompt or edits provider settings.
 
 ### What protects the review workspace?
 
@@ -42,10 +48,12 @@ installed CLI, its policies and the operating system. A tool allow rule
 alone cannot establish that other paths are unwritable. Test the intended
 boundary in a disposable workspace before relying on it.
 
-In v0.3.0 the Codex adapter returns the report directory as its preferred
-working directory and also passes `-C`. The [launcher](../src/session.ts)
-passes its own selected working directory to `hc`. The process launch
-directory and Codex's requested working directory can therefore differ.
+The [launcher](../src/session/providers.ts) uses the working directory
+validated by the [registry](../src/adapters/index.ts). Builders work in the
+approved worktree. For a Codex Auditor both the process directory and
+`-C` point to the session's `reports/` directory. `DELTASQUAD_PROJECT_DIR`
+still identifies the worktree to read. Other built-ins start the Auditor
+in the worktree.
 
 ## Register a CLI without changing the source
 
@@ -115,8 +123,11 @@ model discovery, authentication handling or argument translation.
 Implement it under `src/adapters/` and add it to the
 [registry](../src/adapters/index.ts). Keep vendor logic there and reusable
 role combinations in [presets](../assets/presets/). The `build` method
-returns arguments, a working directory and environment data. Leave process
-launch and orchestration to the coordinator.
+returns arguments, a working directory and environment data. A built-in that
+launches an Auditor in the report directory declares `auditorCwd: 'report_dir'`.
+Use `modelCatalog` only for bounded discovery and return an unknown result
+when access cannot be determined. Leave process launch and orchestration
+to the coordinator.
 
 Cover each role, literal argument handling, authentication outcomes and
 isolation limits in [adapter tests](../tests/adapters.test.ts). See

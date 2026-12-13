@@ -6,6 +6,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
 function fixture(mode = 'success') {
   const root = mkdtempSync(path.join(tmpdir(), 'dsq-windows-bootstrap-'));
   const packagePath = path.join(root, 'candidate.tgz');
@@ -22,7 +24,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 const event = {tool: args[0] === '--version' ? 'dsq-version' : 'dsq', args};
 fs.appendFileSync(process.env.DSQ_TEST_EVENTS, JSON.stringify(event) + '\\n');
-if (args[0] === '--version') console.log('0.3.0');
+if (args[0] === '--version') console.log('${version}');
 `;
   const suffix = '" "%dp0%\\node_modules\\deltasquad\\dist\\cli.js" %*\r\n';
   writeFileSync(npmCli, `
@@ -40,7 +42,7 @@ for (const alias of ['dsq', 'deltasquad']) {
 }
 `);
   const runtime = JSON.parse(readFileSync(new URL('../assets/install/node.json', import.meta.url), 'utf8'));
-  const values = { DSQ_VERSION: '0.3.0', DSQ_SHA256: digest, NODE_VERSION: runtime.version };
+  const values = { DSQ_VERSION: version, DSQ_SHA256: digest, NODE_VERSION: runtime.version };
   for (const [platform, target] of Object.entries(runtime.targets)) values[`NODE_${platform.replaceAll('-', '_').toUpperCase()}_SHA`] = target.sha256;
   const template = readFileSync(new URL('../assets/install/install.ps1', import.meta.url), 'utf8');
   const installer = process.env.DSQ_QA_INSTALL_PS1 ? readFileSync(process.env.DSQ_QA_INSTALL_PS1, 'utf8') : template.replace(/@([A-Z0-9_]+)@/g, (_, key) => values[key]);
@@ -57,7 +59,7 @@ function global:Invoke-WebRequest {
     if ($env:DSQ_TEST_MODE -eq 'bad-checksum') { [IO.File]::WriteAllText($OutFile, 'tampered'); return }
     Copy-Item -LiteralPath $env:DSQ_TEST_PACKAGE_FILE -Destination $OutFile
 }
-& $env:DSQ_TEST_INSTALLER -Yes -ReleaseBase 'https://candidate.invalid/v0.3.0'
+& $env:DSQ_TEST_INSTALLER -Yes -ReleaseBase 'https://candidate.invalid/v${version}'
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 `);
   const env = { ...process.env, HOME: root, USERPROFILE: root, LOCALAPPDATA: path.join(root, 'local'), APPDATA: path.join(root, 'roaming'),

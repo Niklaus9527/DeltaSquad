@@ -1,0 +1,95 @@
+import type { RoleId, RoleConfig, IsolationLevel } from '../config.js';
+import type { HcClient, CoreIdentity, Terminal, Frontend, ViewRecord, ViewerTarget, WorkerInput } from '../hc.js';
+
+export type RoleOverrides = Partial<Record<RoleId, Partial<RoleConfig>>>;
+export type SessionRoles = Record<RoleId, RoleConfig & { isolation: IsolationLevel }>;
+export interface Session {
+  version: 1;
+  sessionId: string;
+  workspace: string;
+  ws6: string;
+  createdAt: string;
+  updatedAt: string;
+  roles: SessionRoles;
+  dir: string;
+}
+export interface WorkerOptions {
+  dsqCommand: string;
+  slot?: number;
+  parentTerminalId?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  cli?: string;
+  model?: string;
+  timeoutMs?: number;
+  noWait?: boolean;
+}
+type HcApi = Pick<HcClient, 'listTerminals' | 'runWorker' | 'killAndRemove'>;
+export interface RuntimeHc extends HcApi {
+  readonly env?: NodeJS.ProcessEnv;
+  coreIdentity(): Promise<CoreIdentity>;
+  getTerminal(address: string): Promise<Terminal>;
+  runRole(input: WorkerInput, parent?: string): Promise<Terminal>;
+  sendAssignment(address: string, message: string, timeoutMs?: number): Promise<{ ok: boolean; stdout: string; stderr: string }>;
+  readOutput(address: string): Promise<string>;
+}
+export interface ProviderRecord {
+  address: string;
+  instance: string;
+  cli: string;
+  model: string;
+  cwd: string;
+  workspace?: string;
+  selection?: string;
+  phase: 'starting' | 'running' | 'stopping';
+  legacy?: boolean;
+  proof?: string;
+}
+export interface Assignment {
+  id: string;
+  role: RoleId;
+  slot: number;
+  digest: string;
+  scope: string[];
+  owner: number;
+  report?: string;
+  workspace?: string;
+  approvalId?: string;
+  builderProvider?: string;
+  candidateId?: string;
+  lens?: string;
+  round?: number;
+  documents?: { requirements: string; design: string };
+  state: 'preparing' | 'intent' | 'dispatch_unknown' | 'completed' | 'failed' | 'blocked' | 'interrupted';
+  provider?: ProviderRecord;
+  error?: string;
+}
+export interface Runtime {
+  version: 1;
+  project: string;
+  coreId: string;
+  corePid: number;
+  core: string;
+  stopping: boolean;
+  providers: Record<string, ProviderRecord>;
+  assignments: Record<string, Assignment>;
+  views: Record<string, StoredView>;
+  writer?: { id: string; pid: number; createdAt: number; generation: number; pending?: boolean; revoked?: boolean };
+  frontends: Frontend[];
+}
+export interface StoredView {
+  role: RoleId;
+  slot: number;
+  provider: ProviderRecord;
+  target: ViewerTarget;
+  frontend: Frontend;
+  view?: ViewRecord;
+  closed?: boolean;
+  error?: string;
+}
+export interface AttachOptions extends WorkerOptions {
+  viewerArgv: (sessionDir: string, id: string) => string[];
+  write?: boolean;
+  writeFrontend?: string;
+  reopenRole?: string;
+}

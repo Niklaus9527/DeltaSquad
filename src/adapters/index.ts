@@ -1,8 +1,8 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
-  baseDeltaSquadEnv, configDir, modelOptions,
-  type Adapter, type AuthStatus, type DeclarativeAdapterManifest, type RoleConfig,
+  baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions,
+  type Adapter, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId,
 } from '../config.js';
 import { execSafe, resolveExecutable } from '../hc.js';
 import { agy } from './agy.js';
@@ -15,6 +15,24 @@ export type { ModelOption, BuildRequest, BuiltCommand, Adapter, AuthStatus, Adap
 export { baseDeltaSquadEnv, modelOptions } from '../config.js';
 export { binaryCheck } from '../hc.js';
 export const adapters: Record<string, Adapter> = { agy, codex, claude, copilot, custom };
+
+export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string, reportDir: string): string {
+  return canonicalWorkspace(role === 'auditor' && adapter.auditorCwd === 'report_dir' ? reportDir : worktree);
+}
+
+/** An adapter may only select the approved worktree or its declared report directory. */
+export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltCommand {
+  if (req.writeScope === 'report_dir' && canonicalWorkspace(req.reportDir) !== path.join(canonicalWorkspace(req.sessionDir), 'reports')) {
+    throw new Error('Adapter report directory must remain inside the session');
+  }
+  const cwd = req.writeScope === 'readonly' ? canonicalWorkspace(req.cwd)
+    : launchDirectory(adapter, req.role, req.cwd, req.reportDir);
+  const command = adapter.build(req);
+  if (!path.isAbsolute(command.cwd) || canonicalWorkspace(command.cwd) !== cwd) {
+    throw new Error('Adapter launch directory differs from the resolved role directory');
+  }
+  return { ...command, cwd };
+}
 
 function object(value: unknown, field: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${field} must be an object`);

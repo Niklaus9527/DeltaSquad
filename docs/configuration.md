@@ -1,8 +1,7 @@
 # Configure roles and tools
 
-Use `dsq setup` to set defaults for new sessions. Use `dsq start` with role
-flags to try a different combination in one session. For a first task,
-follow [Getting started](getting-started.md).
+Use `dsq setup` to set defaults for new sessions. Use `dsq start` with
+role flags to try a different combination in one session.
 
 ## Choose an interface
 
@@ -32,7 +31,8 @@ with a managed installer for it.
 | [triple-vendor](../assets/presets/triple-vendor.json) | Antigravity | Codex | Claude Code |
 | [copilot-codex](../assets/presets/copilot-codex.json) | GitHub Copilot | Codex | Codex |
 
-Each link shows the exact model IDs. For other combinations, choose
+Each link shows the preset's model IDs. Check them against your account
+before using a preset. For other combinations, choose
 **Custom per-role**. Pick a CLI and a suggested model, enter an ID, or
 leave the model empty to use the CLI default. Check that your account can
 use each selection. All three roles can share one CLI. For a more
@@ -42,8 +42,9 @@ For the `custom` adapter, the model field must contain a complete command.
 For example, enter `my-agent --prompt "{PROMPT}"` if your executable accepts
 that flag. DeltaSquad splits quoted arguments first, then inserts the prompt
 as literal text. There is no variable expansion, command substitution or
-piping. Keep credentials out of this field. It appears in saved settings and
-diagnostics. See [Adapters](adapters.md) to register a reusable CLI instead.
+piping. Keep credentials out of this field. Diagnostics hide the command,
+but settings and approval snapshots can contain it. See
+[Adapters](adapters.md) to register a reusable CLI.
 
 ## Review the installation plan
 
@@ -69,14 +70,25 @@ tools can still appear after a successful exit.
 ## Check sign-in
 
 Run `dsq doctor` to inspect global choices. It checks whether `hc --version`
-runs and shows each role's executable availability and declared isolation.
-It does not test a live assignment or check session overrides.
+runs and shows each role's executable, declared isolation, sign-in status
+and model visibility. Session overrides are checked separately at `start`.
 
 | Authentication | Next action |
 | --- | --- |
 | `verified` | The status command succeeded. Confirm model access with the CLI if needed. |
 | `required` | Complete the provider's sign-in flow and run `dsq doctor` again. |
 | `unknown` | Check the CLI directly. The adapter may lack a probe, or the result was inconclusive. |
+
+Setup uses the [CLI's current model list](adapters.md#built-in-choices)
+when available. Cached entries and static suggestions can be stale.
+You can enter an explicit ID even if discovery fails. An empty model
+asks the CLI to select its default, which can depend on its own settings.
+
+Sign-in checks and model lists cannot prove your account can run a model.
+DeltaSquad makes no inference request during discovery, leaves provider
+settings alone and never automatically replaces the selected model.
+An explicit ID missing from a current CLI list produces a warning.
+[Recover from a rejected model](troubleshooting.md#a-cli-rejects-the-selected-model).
 
 ## Override one session
 
@@ -90,8 +102,20 @@ dsq start feature-search --builder-cli claude --builder-model ""
 For each role, `start` uses explicit flags first, then saved session choices,
 then global defaults. It saves the result for that session. When changing
 CLIs, specify the corresponding model flag even if you want the new default.
-Existing sessions keep their choices when you rerun setup. For temporary
-worker overrides and prewarmed slots, see the [CLI reference](cli.md).
+Existing sessions keep their choices when you rerun setup. `resume` also
+keeps them. If you change a role after approval, have the Lead update
+`plan.json` and request a fresh Gate 2 decision before dispatch.
+
+The plan names the approved Builder and Auditor CLI and model. To require
+different model providers, set `review.required` and `review.differentProvider`
+to `true` and supply distinct `provider` names in `roles.builder` and
+`roles.auditor`. These are declarations. Verify the actual model routing
+with the provider. Both roles can use the same CLI.
+
+A live, verified prewarmed slot can be reused without overrides. Supplying
+a dispatch override resolves any omitted fields from the session defaults.
+The resulting role and worktree must still match the approved plan.
+See the [CLI reference](cli.md) for details.
 
 ## Locate settings and state
 
@@ -105,7 +129,10 @@ Windows falls back to the user's roaming and local AppData directories.
 - `<configDir>/config.json` holds the three CLI and model choices.
   `roles/<role>.md` overrides a bundled role contract and `adapters/*.json`
   adds [CLI adapters](adapters.md) under the same root.
-- `<stateRoot>` holds [session records](workflow.md) and managed tools.
+- `<stateRoot>/<workspace-hash>/<session>` holds [session records](workflow.md),
+  including `plan.json`, approval snapshots, handoffs, reports and evidence.
+  Find the exact directory with `dsq status feature-search --local`.
+- `<stateRoot>` also holds managed tools.
   DeltaSquad prepends existing `bin` and `npm/bin` directories under this root
   to its process PATH. On Windows the managed npm directory is `npm`.
   If a tool resolves differently in your shell, see [Troubleshooting](troubleshooting.md).

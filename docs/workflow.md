@@ -2,95 +2,134 @@
 
 [DeltaSquad](../README.md) · [First session](getting-started.md) · [CLI reference](cli.md)
 
-Imagine a product list that already sorts by price. You want keyword search
-and category filters. The examples below follow one named session,
-`feature-search`, from the same project directory throughout.
+This walkthrough uses [v0.4.0](getting-started.md#choose-one-installation-path).
+You want to add keyword and category filters to a product list while keeping
+its price sort. Start the task from the project directory.
 
-## 1. Decide what counts as success
+```sh
+dsq start feature-search
+```
 
-Run `dsq start feature-search` and tell the **Lead** what you want.
+**You** describe the outcome and approve each decision in a separate terminal.
+**α Lead** prepares the documents, requests decisions and coordinates the work.
+**β Builder** implements the change. **γ Auditor** reviews the resulting files
+and evidence in a separate process.
 
-> Add keyword and category filters to the product list. Keep the current
-> sort order. Show me the requirements before designing the change.
-> Have an Auditor check what happens when no products match.
+## Approve the requirements
 
-The Lead might ask whether a product must match both filters and whether
-clearing one filter should preserve the other. Resolve those questions in
-`01-requirements.md`. Confirm the scope once it reflects your intent.
-This is **Gate 1**.
+Tell the Lead what matters. For example, ask for both filters to apply
+together, an empty state when nothing matches, and a test that clears one
+filter without losing the other.
 
-You can locate all the files mentioned here in the session directory printed
-by `dsq status feature-search`. They live outside your project.
+The Lead writes these cases to `01-requirements.md` and requests **Gate 1**.
 
-## 2. Approve a plan you can check
+```sh
+dsq request-approval --session feature-search --gate 1
+```
 
-The Lead writes `02-design.md`. For **Gate 2**, look for the affected files,
-the proposed change and the exact verification commands. For this task,
-ask for at least these cases.
+In **your own interactive terminal** in the same project, replace
+`<request-id>` with the ID the Lead provides. Use this same procedure at
+each gate, with the new ID each time.
+
+```text
+dsq status feature-search --local
+dsq approve --session feature-search --request <request-id>
+```
+
+Check the session, request ID, contents and changes from the previous
+decision. Type `APPROVE` only if you agree. Otherwise cancel and ask the
+Lead to revise the draft and request a new decision. A newer request
+replaces any pending one. Edits during confirmation invalidate the request.
+
+The status output shows the **session directory**. All documents, handoffs,
+reports and check logs below live there, outside the project. The Lead can
+use `dsq status feature-search --json` to find `dir` and `approvals.pending.id`.
+
+## Approve the design and plan
+
+For Git, set `workspace` to the canonical worktree root so candidate checks
+include sibling directories. List files relative to that root. If the session
+started in a subdirectory, pass the same root to `dispatch --cwd` for each
+worker. A nested repository or submodule needs its own plan.
+
+The Lead writes `02-design.md` with the implementation approach, risks and
+test cases. For **Gate 2**, check that each case has a way to verify it.
 
 | Case | Expected behavior |
 | --- | --- |
-| Keyword and category selected | Only products matching both appear. |
-| No matches | Show the empty state. Clearing a filter restores the expected rows. |
-| Existing price sort | The filtered rows keep their relative order. |
+| Keyword and category selected | Only rows matching both appear. |
+| No matches | The empty state appears. Clearing one filter keeps the other active. |
+| Existing price sort | Matching rows preserve their relative order. |
 
-The Lead records each real decision with [`dsq approve`](cli.md#record-decisions-and-dispatch-work).
-The CLI stores the evidence and document digests. It cannot authenticate
-who supplied the text. If you change the requirements, review both gates
-again. A design-only change needs a fresh Gate 2.
+The Lead also completes the session's `plan.json` template. The following
+example assumes a project at `/work/shop` with an `npm test` script. Keep the
+actual canonical workspace and role selections from the template unless
+you explicitly choose different ones. Check model access with the CLI and
+account you intend to use.
 
-For an explicitly approved, small, reversible edit, a lightweight decision
-can replace Gates 1 and 2. It covers the current documents and **one new
-assignment UUID**. A separate review assignment needs another decision.
-Use the standard path for the two assignments in this example.
+```json
+{
+  "workspace": "/work/shop",
+  "files": ["src/search.ts", "tests/search.test.ts"],
+  "roles": {
+    "builder": { "cli": "codex", "model": "gpt-6.1-sol" },
+    "auditor": { "cli": "codex", "model": "gpt-6.1-terra" }
+  },
+  "checks": [
+    { "id": "unit", "command": "npm test" }
+  ],
+  "review": { "required": true }
+}
+```
 
-## 3. Follow the implementation
+- **Workspace and scope.** Use an existing absolute worktree path. List
+  each file to edit or create relative to that root. Avoid directories,
+  globs, duplicate paths and link aliases. For a different worktree, check
+  the [Worker overrides](cli.md#worker-overrides).
+- **Roles.** The effective CLI and model must match for each Worker. The
+  roles may share a CLI. Prefer models from different providers for all
+  three roles when available, especially for Builder and Auditor.
+- **Provider requirements.** To require distinct providers, declare the
+  actual model source in `roles.builder.provider` and `roles.auditor.provider`
+  and set `review.differentProvider` to `true`. Keep `review.required` true.
+  Missing, unknown or matching sources cannot establish independence.
+  Check the declarations against the actual models, including earlier
+  Builders on the worktree. A CLI name alone cannot establish provenance.
+- **Checks and review.** Give each command a unique ID. Include at least one
+  mandatory check. Mark an optional one with `"optional": true`. Independent
+  review is required by default. A standard plan can explicitly set
+  `review.required` to `false`. Review that exception at Gate 2.
 
-The Lead prepares a handoff and dispatches the **Builder**. The Builder
-receives a snapshot of the instructions, implements the change and reports
-what it actually ran. A worker that is already open waits for dispatch.
+The Lead now requests the design decision. Confirm the new ID as at Gate 1.
 
-In v0.3.0, keep one writing session per worktree. DeltaSquad compares the
-paths declared by active Builders in that session. It cannot infer an
-approved file list from the design prose or observe every file write.
-Inspect the actual diff, including new files. If the scope needs to expand,
-return to the relevant approval before continuing.
+```sh
+dsq request-approval --session feature-search --gate 2
+```
 
-## 4. Review the result and decide
+Changing requirements requires a new Gate 1 and Gate 2. Changing the design,
+plan or saved role choices requires a new Gate 2. Even formatting edits
+change document digests. Keep routine progress notes in a separate file.
 
-The Lead gives a separate **Auditor** the implementation, test evidence and
-a review focus. For example, the Auditor might notice that a test asserts
-the empty state but never clears the category filter. Ask for the trigger,
-expected behavior and file evidence. The Builder checks the finding before
-changing code. Recheck the fix against the original acceptance cases.
+### Lightweight alternative
 
-The [Lead contract](../assets/roles/lead.md) calls for a class-wide audit
-on the second recurrence of a defect class. After three automatic fix rounds
-with unresolved Blocker or Major findings, the Lead must present a design
-and root-cause retrospective and wait for your decision. The agents follow
-these instructions through their role contracts.
+For a small, reversible task, the Lead may prepare both documents and the
+plan together, then request **one decision in place of Gates 1 and 2**.
 
-**Gate 3** is your review of the actual change. Read the Lead's
-`03-review.md` alongside the original report in `reports/` and the test
-output. Ask these questions before accepting.
+```sh
+dsq request-approval --session feature-search --lightweight
+```
 
-- Does the diff match the scope, including files that were already modified?
-- Which checks passed, failed or were skipped? Are any serious findings open?
-- Has the code changed since testing or review? If so, request a new check
-  of the current revision. An earlier completion remains in the history.
+Confirm the request in your own terminal. This permits one Builder assignment
+UUID. Recovering that UUID and dispatching the Auditor are allowed. A second
+Builder task, a larger scope or new instructions need renewed approval.
+Checks, independent review and Gate 3 still apply.
 
-In this version, Gate 3 takes place in conversation. The `approve` command
-records only Gates 1 and 2 or a lightweight decision. Committing, pushing
-or releasing requires separate authorization.
+## Dispatch and recover a Builder
 
-## Inside a handoff
-
-This section is for people inspecting or integrating with the protocol.
-The Lead normally prepares these files. Generate a fresh UUID for each
-new assignment. The examples show the format with illustrative IDs and paths.
-
-**Builder slot 1** uses `handoffs/b1.md`. The file list contains exact
-workspace-relative paths, including files to create. Avoid symlinks.
+The Lead prepares `handoffs/b1.md` for Builder slot 1. Use a fresh UUID for
+each new assignment. Generate one with
+`node -e "console.log(require('node:crypto').randomUUID())"`.
+The UUIDs below illustrate one run.
 
 ```text
 assignment_id: a4ae14fa-224a-41d7-8ae3-f373dd11d301
@@ -98,12 +137,106 @@ role: builder
 slot: 1
 files: ["src/search.ts", "tests/search.test.ts"]
 
-Combine both filters without changing sort order.
-Run the checks from the approved design and report the actual results.
+Combine both filters without changing sort order. Test clearing one
+filter after a zero-result search. Report the changes and any blockers.
 ```
 
-**Auditor slot 1** uses `handoffs/a1.md`. The report path is determined by
-the review round and slot.
+```sh
+dsq dispatch --session feature-search --role builder --slot 1
+```
+
+The declared files must be a subset of the approved list. Concurrent
+Builders in one session need disjoint files. An unresolved Builder reserves
+the worktree against other sessions sharing the same state directory. Use
+separate worktrees for parallel tasks. Actual filesystem access depends on
+the [adapter and its environment](adapters.md#what-protects-the-review-workspace).
+
+Dispatch saves snapshots of the handoff, requirements and design. If the
+send times out or the Lead used `--no-wait`, collect the result under the
+**same UUID**. Substitute the actual assignment ID from this task.
+
+```sh
+dsq dispatch --session feature-search --status a4ae14fa-224a-41d7-8ae3-f373dd11d301
+```
+
+Recovery works even after approvals or draft files change. It never resends
+the task. Inspect the JSON `state` and follow the
+[recovery guide](troubleshooting.md#an-assignment-timed-out) if unresolved.
+Each Worker emits one `DSQ_RESULT` line for its reply. DeltaSquad stores
+the matching receipt in `handoffs/result-<uuid>.json`. A completed assignment
+records the Worker's reply. Acceptance still depends on the current files.
+
+## Record checks for the current candidate
+
+After the Builders finish and **before running the approved checks**, the
+Lead captures the candidate.
+
+```sh
+dsq candidate --session feature-search
+```
+
+Read the returned `id`, `changed` and `changes`. The candidate covers the
+approved plan, a baseline saved at first dispatch and the current file
+snapshot. Check pre-existing edits separately.
+
+- In Git, coverage includes tracked files, non-ignored untracked files
+  and explicitly approved paths. Inspect ignored files, submodule contents
+  and external inputs yourself. Changes to HEAD, branch or index can block
+  delivery. Preserve existing user changes.
+- Outside Git, only explicitly listed files are covered. Check the rest of
+  the workspace manually.
+- Inspect `delivery.outside` for changes beyond the plan and
+  `delivery.unattributed` for changes outside the dispatched Builder files.
+  A file comparison cannot identify who made an edit.
+
+Run the approved command separately in the intended worktree. Save its
+raw output at a fresh path in the session directory. For example, after
+running `npm test`, the Lead can prepare `checks.json` as follows. Replace
+the candidate ID, working directory, source, exit code, counts and log
+path with the actual results.
+
+```json
+{
+  "candidateId": "<id returned by dsq candidate>",
+  "checks": [
+    {
+      "id": "unit",
+      "command": "npm test",
+      "cwd": "/work/shop",
+      "source": "human",
+      "exitCode": 0,
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0,
+      "output": "unit-run-1.log"
+    }
+  ]
+}
+```
+
+Use the exact approved ID and command, an absolute `cwd` and a session-relative
+`output` path. For local `self` and `independent` checks, `cwd` must be inside
+the approved worktree. Use `ci` or `human` for results from those sources.
+Report all three counts for tests. Zero passes, zero failures and zero
+skips do not establish a successful test run. Omit counts for a build or
+another check that has no test cases. Only optional checks may have skips,
+with a `reason`. Use `"exitCode": null` and a reason
+when skipping an entire optional check.
+
+```sh
+dsq record-checks --session feature-search --file checks.json
+dsq status feature-search --json
+```
+
+The command checks the candidate and records the declared results and log
+digests. It cannot verify who ran a command. Keep the original logs available
+for inspection. If the files changed during testing, capture a fresh candidate
+and repeat verification.
+
+## Review the same candidate
+
+The Lead prepares `handoffs/a1.md` for Auditor slot 1 and dispatches it.
+Use a fresh review round and report path for a follow-up review.
 
 ```text
 assignment_id: e3ae65c0-1c92-4fe3-9762-288b5447734b
@@ -113,21 +246,70 @@ round: 1
 lens: Filter combinations and empty state
 report: reports/r1-a1.md
 
-Check the diff and tests for clearing a filter after a zero-result search.
+Check the diff, the test for clearing a filter and the raw test output.
 ```
 
-Dispatch seals the handoff and approved documents in the session's
-`handoffs/` directory. The worker resolves the message paths from
-`DELTASQUAD_SESSION_DIR`, verifies the snapshots and emits a single
-`DSQ_RESULT` line. An example reply from a worker that needs clarification
-might look like this.
+```sh
+dsq dispatch --session feature-search --role auditor --slot 1
+```
+
+Dispatch binds the review to a candidate ID. The Auditor writes the assigned
+report under `reports/`, including evidence and exactly one `DSQ_REVIEW` line
+matching the dispatch. For a clean review, substitute the actual candidate ID
+in the following example.
 
 ```text
-DSQ_RESULT {"assignment_id":"a4ae14fa-224a-41d7-8ae3-f373dd11d301","role":"builder","slot":1,"status":"blocked","summary":"Which fields should keyword search include?"}
+DSQ_REVIEW {"assignment_id":"e3ae65c0-1c92-4fe3-9762-288b5447734b","candidateId":"<candidateId from dispatch>","slot":1,"round":1,"lens":"Filter combinations and empty state","findings":[]}
 ```
 
-DeltaSquad saves a matching reply in `handoffs/result-<uuid>.json`.
-An Auditor also needs the assigned report containing the UUID to complete.
-A report can contain serious findings even when the assignment completed.
-If a reply is late, [recover the same assignment](troubleshooting.md#an-assignment-timed-out)
-before considering another dispatch.
+Only then does the Auditor emit a terminal receipt.
+
+```text
+DSQ_RESULT {"assignment_id":"e3ae65c0-1c92-4fe3-9762-288b5447734b","role":"auditor","slot":1,"status":"completed","summary":"Checked filter behavior and unit results."}
+```
+
+A prose report with only the assignment UUID can be retained as unverified
+history. It cannot satisfy a required review. Check the latest review for
+each lens on this candidate. Compare the report and preserved original
+in `delivery.reports` with the [Auditor contract](../assets/roles/auditor.md).
+
+### Resolve findings
+
+Each finding needs an `id`, `category`, `severity` (`Blocker`, `Major`, `Minor`),
+`status` (`open`, `resolved`, `recurred`) and `summary`. Keep the same ID,
+category and severity across reviews. Have the Auditor explicitly resolve
+or classify a recurrence. Omitting a finding leaves it open.
+
+On the second recurrence of a defect class, stop for an invariant audit.
+After three automatic fix rounds with unresolved Blocker or Major findings,
+stop for a Design & Root-Cause Retrospective. A second opinion on the same
+revision does not count as another fix round. Read the Lead's
+`retrospective.md`. To authorize further repairs, run the following in your
+independent terminal and confirm the displayed analysis with `APPROVE`.
+
+```sh
+dsq acknowledge-retrospective --session feature-search
+```
+
+This resumes repairs. The Auditor still needs to verify the fixes.
+
+## Accept delivery
+
+The Lead summarizes the results in `03-review.md`. Check
+`dsq status feature-search --json`. When `delivery.ready` is true, the Lead
+can request **Gate 3**.
+
+```sh
+dsq request-approval --session feature-search --gate 3
+```
+
+Review the actual changes, original reports, test outputs and limitations.
+Confirm with `dsq approve --session feature-search --request <request-id>`
+using this final request's ID. Check `approvals.gate3` in local JSON status.
+
+If the code changes after review, earlier assignments can still show
+`completed` while their evidence becomes stale. For an in-scope edit, capture
+the new candidate, rerun checks, repeat the required review and request
+Gate 3 again. See [delivery blockers](troubleshooting.md#gate-3-is-blocked).
+Committing, pushing, opening or merging a pull request and publishing a
+release all require separate authorization.

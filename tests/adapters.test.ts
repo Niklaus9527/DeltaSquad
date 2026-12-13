@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { adapters, adapterErrors, authenticationStatus, getAdapter, listAdapters, loadUserAdapters, validateRoleConfig, type BuildRequest } from '../src/adapters/index.js';
-import { configDir, type DeclarativeAdapterManifest } from '../src/config.js';
-import { diagnostics } from '../src/doctor.js';
+import { adapters, adapterErrors, authenticationStatus, buildAdapterCommand, getAdapter, launchDirectory, listAdapters, loadUserAdapters, validateRoleConfig, type BuildRequest } from '../src/adapters/index.js';
+import { canonicalWorkspace, configDir, type DeclarativeAdapterManifest } from '../src/config.js';
+import { diagnostics, modelWarnings, roleModelWarning } from '../src/doctor.js';
 import { tokenizeCommand } from '../src/adapters/custom.js';
 import { tomlQuote } from '../src/adapters/codex.js';
 const req = (changes: Partial<BuildRequest> = {}): BuildRequest => ({ role: 'auditor', mode: 'worker', writeScope: 'report_dir', model: 'selected model', prompt: 'read source; report only', cwd: '/work tree', workspaceDir: '/work tree', sessionId: 'session-1', sessionDir: '/state/session-1', reportDir: '/state/session-1/reports', contractPath: '/roles/auditor.md', dsqCommand: 'node /tool/cli.js', ...changes });
@@ -166,26 +166,26 @@ test('TOML injection escapes quotes, slashes, control characters without line br
   assert.equal(tomlQuote('Unicode Δ'), '"Unicode Δ"');
 });
 test('codex cache lookup is read only, handles both schemas and malformed files', async () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'dsq-cache-')); const oldHome = process.env.HOME; const oldProfile = process.env.USERPROFILE;
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-cache-'));
   try {
-    process.env.HOME = root; process.env.USERPROFILE = root;
+    const env = isolatedEnv(root);
     mkdirSync(path.join(root, '.codex'));
     const cache = path.join(root, '.codex', 'models_cache.json');
     const content = JSON.stringify({ models: [{ slug: 'cached-model' }, { id: 'other-model' }, { slug: 'gpt-6.1-sol' }, {}] });
     writeFileSync(cache, content);
-    const builder = await adapters.codex.listModels('builder');
+    const builder = await adapters.codex.listModels('builder', env);
     assert.equal(builder[0].value, 'gpt-6.1-sol');
-    assert.equal((await adapters.codex.listModels('auditor'))[0].value, 'gpt-6.1-terra');
+    assert.equal((await adapters.codex.listModels('auditor', env))[0].value, 'gpt-6.1-terra');
     assert.equal(builder.filter(m => m.value === 'gpt-6.1-sol').length, 1);
     assert.ok(builder.some(m => m.value === 'cached-model'));
     assert.equal(readFileSync(cache, 'utf8'), content);
     writeFileSync(cache, JSON.stringify([{ id: 'top-level' }]));
-    assert.ok((await adapters.codex.listModels('lead')).some(m => m.value === 'top-level'));
+    assert.ok((await adapters.codex.listModels('lead', env)).some(m => m.value === 'top-level'));
     writeFileSync(cache, '{');
-    assert.ok((await adapters.codex.listModels('lead')).length >= 2);
+    assert.ok((await adapters.codex.listModels('lead', env)).length >= 2);
     rmSync(cache);
-    assert.ok((await adapters.codex.listModels('lead')).length >= 2);
-  } finally { if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome; if (oldProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = oldProfile; rmSync(root, { recursive: true, force: true }); }
+    assert.ok((await adapters.codex.listModels('lead', env)).length >= 2);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 for (const role of ['lead', 'builder', 'auditor'] as const) test(`claude ${role} has scope-specific tool policy`, () => {
   const built = adapters.claude.build(req({ role, mode: role === 'lead' ? 'lead' : 'worker', writeScope: role === 'auditor' ? 'report_dir' : role === 'lead' ? 'session_dir' : 'workspace', reportDir: 'C:\\state\\reports' }));
@@ -470,5 +470,156 @@ test('model discovery honors explicit home and environment without writing provi
     executable(root, 'agy', 'console.log(JSON.stringify({models: [{id: "isolated-discovery"}]}));');
     assert.ok((await adapters.agy.listModels('lead', env)).some(model => model.value === 'isolated-discovery'));
     assert.equal(readFileSync(file, 'utf8'), JSON.stringify([{ id: 'isolated-cache-model' }]));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('live CLI catalog supersedes conflicting cache, suppresses hidden models and does not mix in recommendations', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-live-catalog-'));
+  try {
+    const env = isolatedEnv(root);
+    env.CODEX_HOME = path.join(root, 'profile');
+    mkdirSync(env.CODEX_HOME);
+    const cache = path.join(env.CODEX_HOME, 'models_cache.json');
+    const cached = JSON.stringify({ models: [{ slug: 'other-client' }] });
+    writeFileSync(cache, cached);
+    executable(root, 'codex', `
+      require('node:assert/strict').deepEqual(process.argv.slice(2), ['debug', 'models']);
+      console.log(process.env.MODELS);
+    `);
+    env.MODELS = JSON.stringify({ models: [
+      { slug: 'listed', visibility: 'list' }, { id: 'listed' }, { slug: 'gpt-6.1-sol', visibility: 'hide' },
+      { id: 'inconsistent' }, { id: 'inconsistent', hidden: true }, null, {}, { id: '\x1b[2J' },
+    ] });
+    const choices = await adapters.codex.listModels('builder', env);
+    assert.deepEqual(choices.map(c => c.value), ['listed']);
+    assert.equal(choices[0].hint, 'Listed by CLI');
+    for (const items of [[], [{ slug: 'hidden', visibility: 'hide' }]]) {
+      env.MODELS = JSON.stringify(items);
+      assert.deepEqual(await adapters.codex.listModels('lead', env), []);
+    }
+    assert.equal(readFileSync(cache, 'utf8'), cached);
+    assert.deepEqual(readdirSync(env.CODEX_HOME), ['models_cache.json']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an inaccessible catalog keeps cache and static suggestions separate from actual model access', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-model-fallback-'));
+  try {
+    const env = isolatedEnv(root);
+    env.CODEX_HOME = path.join(root, 'alternate');
+    mkdirSync(env.CODEX_HOME);
+    writeFileSync(path.join(env.CODEX_HOME, 'models_cache.json'), JSON.stringify([
+      { slug: 'cached' }, { slug: 'cached' }, { id: 'gpt-6.1-sol', visibility: 'hide' },
+    ]));
+    executable(root, 'codex', 'console.log("malformed"); process.exit(Number(process.env.EXIT_CODE));');
+    for (const code of ['0', '1']) {
+      env.EXIT_CODE = code;
+      const choices = await adapters.codex.listModels('lead', env);
+      assert.equal(choices.filter(m => m.value === 'cached').length, 1);
+      assert.match(choices.find(m => m.value === 'cached')!.hint!, /cached.*unverified/i);
+      assert.ok(choices.some(m => m.hint?.includes('Static suggestion')));
+      assert.ok(!choices.some(m => m.value === 'gpt-6.1-sol'));
+    }
+    const roles = { lead: { cli: 'codex', model: 'cached' }, builder: { cli: 'codex', model: 'manual' }, auditor: { cli: 'codex', model: '' } };
+    assert.deepEqual(await modelWarnings({ version: 1, roles }, env), []);
+    const output = (await diagnostics({ version: 1, roles }, env)).join('\n');
+    assert.match(output, /Cached only.*visibility unknown/);
+    assert.match(output, /Explicitly configured.*visibility unknown/);
+    assert.match(output, /CLI default.*model unknown/);
+    assert.doesNotMatch(output, /not listed by the current CLI/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('doctor probes each CLI once, explains an unlisted model and never substitutes it or tests inference', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-model-doctor-'));
+  try {
+    const env = isolatedEnv(root);
+    const log = path.join(root, 'calls');
+    env.ARGS_LOG = log;
+    executable(root, 'codex', `
+      const action = process.argv.slice(2).join(' ');
+      require('node:fs').appendFileSync(process.env.ARGS_LOG, action + '\\n');
+      if (action === 'debug models') console.log(JSON.stringify({ models: [process.env.VISIBLE] }));
+      else if (action !== 'login status') process.exit(1);
+    `);
+    env.VISIBLE = 'usable';
+    const selection = { cli: 'codex', model: 'usable' };
+    const roles = { lead: selection, builder: { cli: 'codex', model: 'formerly-listed' }, auditor: selection };
+    const output = (await diagnostics({ version: 1, roles }, env)).join('\n');
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').sort(), ['debug models', 'login status']);
+    assert.match(output, /Authentication: verified/);
+    assert.match(output, /Listed by current CLI/);
+    assert.match(output, /formerly-listed.*not listed.*dsq start <session> --builder-model <id>/);
+    assert.match(output, /do not verify model access/);
+    assert.equal(roles.builder.model, 'formerly-listed');
+    assert.equal((await modelWarnings({ version: 1, roles }, env)).length, 1);
+    env.VISIBLE = 'formerly-listed';
+    const changed = await modelWarnings({ version: 1, roles }, env);
+    assert.equal(changed.length, 2);
+    assert.match(changed[0], /--lead-model/);
+    assert.match(changed[1], /--auditor-model/);
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').slice(2), ['debug models', 'debug models']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('single-role preflight uses the selected CLI and explicit model without running defaults or custom commands', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-preflight-'));
+  try {
+    const env = isolatedEnv(root);
+    env.LOG = path.join(root, 'calls');
+    for (const cli of ['agy', 'codex']) executable(root, cli, `
+      const action = process.argv.slice(2).join(' ');
+      require('node:fs').appendFileSync(process.env.LOG, action + '\\n');
+      console.log(JSON.stringify(['visible']));
+    `);
+    const selected = Object.freeze({ cli: 'codex', model: 'selected-override' });
+    const issue = await roleModelWarning('builder', selected, env);
+    assert.match(issue!, /Builder.*selected-override.*not listed/);
+    assert.match(issue!, /--builder-model/);
+    assert.equal(await roleModelWarning('auditor', { cli: 'agy', model: 'visible' }, env), undefined);
+    assert.equal(await roleModelWarning('builder', { cli: 'codex', model: '' }, env), undefined);
+    assert.equal(await roleModelWarning('auditor', { cli: 'custom', model: 'agy private' }, env), undefined);
+    assert.deepEqual(readFileSync(env.LOG, 'utf8').trim().split('\n'), ['debug models', 'models']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('custom commands are not model identifiers and do not appear in diagnostics', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-custom-diagnostics-'));
+  try {
+    const env = isolatedEnv(root);
+    const selection = { cli: 'custom', model: 'manual-tool --arg PRIVATE-ARGUMENT' };
+    const config = { version: 1 as const, roles: { lead: selection, builder: selection, auditor: selection } };
+    assert.deepEqual(await modelWarnings(config, env), []);
+    const output = (await diagnostics(config, env)).join('\n');
+    assert.match(output, /Custom command.*model unknown/);
+    assert.doesNotMatch(output, /PRIVATE-ARGUMENT/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('adapter launch directory uses the resolved worktree or a declared report directory only', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-launch-'));
+  try {
+    const env = isolatedEnv(root);
+    const reportDir = path.join(root, 'reports'), cwd = path.join(root, 'worktree');
+    mkdirSync(reportDir);
+    mkdirSync(cwd);
+    saveManifest(env, manifest());
+    assert.throws(() => buildAdapterCommand(adapters.codex, req({ cwd, workspaceDir: cwd, reportDir: cwd, sessionDir: root })),
+      /report directory/);
+    for (const adapter of listAdapters(env)) {
+      for (const role of ['lead', 'builder', 'auditor'] as const) {
+        const writeScope = role === 'lead' ? 'session_dir' : role === 'auditor' ? 'report_dir' : 'workspace';
+        const request = req({ role, mode: role === 'lead' ? 'lead' : 'worker', writeScope, cwd, workspaceDir: cwd,
+          reportDir, sessionDir: root, model: adapter.id === 'custom' ? 'tool --flag' : '' });
+        const expected = canonicalWorkspace(adapter.id === 'codex' && role === 'auditor' ? reportDir : cwd);
+        assert.equal(launchDirectory(adapter, role, cwd, reportDir), expected);
+        const command = buildAdapterCommand(adapter, request);
+        assert.equal(command.cwd, expected);
+        assert.equal(command.env.DELTASQUAD_PROJECT_DIR, cwd);
+        assert.equal(command.env.DELTASQUAD_REPORT_DIR, reportDir);
+        assert.throws(() => buildAdapterCommand({ ...adapter, build: r => ({ ...adapter.build(r), cwd: root }) }, request),
+          /launch directory/);
+      }
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { confirmApproval, planTemplate, type Context, type Gate, type Plan } from '../src/control/approvals.js';
 
-function fixture() {
+function fixture(project = 'project') {
   const createdRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-cli-')));
   const root = process.platform === 'win32' ? createdRoot.toLowerCase() : createdRoot;
-  const bin = path.join(root, 'bin'), workspace = path.join(root, 'project');
+  const bin = path.join(root, 'bin'), workspace = path.join(root, project);
   mkdirSync(bin); mkdirSync(workspace);
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: path.join(root, 'config'),
     XDG_STATE_HOME: path.join(root, 'state'), XDG_RUNTIME_DIR: path.join(root, 'runtime'),
@@ -17,8 +18,9 @@ function fixture() {
     PATH: `${bin}${path.delimiter}${process.env.PATH}`, DSQ_TEST_STATE: path.join(root, 'workers.json'),
     DSQ_TEST_LEAD: path.join(root, 'lead.json'), DSQ_TEST_CALLS: path.join(root, 'calls.jsonl'),
     DSQ_TEST_ATTACH_PID: path.join(root, 'attach.pid'), DSQ_TEST_CORE_PID: String(process.pid) };
-  for (const key of ['HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_WORKSPACE_ID', 'HERDR_SESSION',
-    'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_PARENT']) delete env[key];
+  for (const key of ['CODEX_HOME', 'HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID', 'HERDR_WORKSPACE_ID', 'HERDR_SESSION',
+    'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_PARENT', 'DELTASQUAD_ROLE', 'DELTASQUAD_SESSION',
+    'DELTASQUAD_SESSION_DIR', 'DELTASQUAD_SLOT', 'DELTASQUAD_HANDOFF', 'DELTASQUAD_ROLE_CONTRACT']) delete env[key];
   function stub(name: string, body: string) {
     const script = path.join(bin, `${name}.cjs`);
     writeFileSync(script, `#!/usr/bin/env node\n${body}`, { mode: 0o755 });
@@ -81,6 +83,12 @@ switch (args[0]) {
   case 'send': {
     const message = JSON.parse(args.at(-1));
     if (message.result_file) throw new Error('Worker cannot write outside its sandbox');
+    if (message.role === 'auditor') {
+      const {assignment_id, candidateId, slot, round, lens} = message;
+      if (!candidateId) throw new Error('Unbound review');
+      fs.writeFileSync(require('node:path').join(process.env.DSQ_TEST_AUDIT_ROOT, message.report),
+        'DSQ_REVIEW ' + JSON.stringify({assignment_id, candidateId, slot, round, lens, findings: []}));
+    }
     if (!process.env.DSQ_TEST_NO_RESULT) fs.writeFileSync(file + '.reply-' + args.at(-2), 'DSQ_RESULT ' +
       JSON.stringify({assignment_id: message.assignment_id, role: message.role, slot: message.slot, status: 'completed', summary: 'fixture done'}));
     break;
@@ -96,7 +104,18 @@ switch (args[0]) {
 }
 console.log(JSON.stringify(result));
 `);
-  for (const name of ['agy', 'codex', 'claude', 'copilot']) stub(name, `require('node:fs').writeFileSync(process.env.DSQ_TEST_LEAD,JSON.stringify({argv:process.argv.slice(2),env:process.env}));`);
+  for (const name of ['agy', 'codex', 'claude', 'copilot']) stub(name, `
+const args = process.argv.slice(2);
+const fs = require('node:fs');
+if (['models', 'debug models'].includes(args.join(' '))) {
+  if (process.env.DSQ_TEST_CATALOG_LOG) {
+    fs.appendFileSync(process.env.DSQ_TEST_CATALOG_LOG, args.join(' ') + '\\n');
+    console.log(JSON.stringify({models: ['only-visible']}));
+  }
+} else {
+  fs.writeFileSync(process.env.DSQ_TEST_LEAD, JSON.stringify({argv:args,env:process.env}));
+}
+`);
   const cli = path.resolve('dist/cli.js');
   function run(...args: string[]) {
     const result = spawnSync(process.execPath, [cli, ...args], { env, cwd: workspace, encoding: 'utf8', shell: false, timeout: 20000 });
@@ -199,26 +218,146 @@ test('M11 attach without a name selects the latest live session and rejects a st
   } finally { f.clean(); }
 });
 
-test('M11 approve records exact document digests, lightweight evidence and rejects invalid choices', () => {
+// The real CLI must never accept scripted approvals. Exercise its request path
+// and call the decision primitive only on a private fixture as the human stand-in.
+function approvalFixture(f: ReturnType<typeof fixture>, dir: string) {
+  const ctx: Context = { ...JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8')), dir };
+  const planFile = path.join(dir, 'plan.json');
+  assert.deepEqual(JSON.parse(readFileSync(planFile, 'utf8')), planTemplate(ctx));
+  const plan: Plan = { ...planTemplate(ctx), files: ['change-1.ts'], checks: [{ id: 'test', command: 'node --version' }] };
+  writeFileSync(path.join(dir, '01-requirements.md'), '# Approved requirements\n');
+  writeFileSync(path.join(dir, '02-design.md'), '# Approved design\n');
+  const writePlan = () => writeFileSync(planFile, JSON.stringify(plan));
+  const status = () => JSON.parse(f.ok('status', ctx.sessionId, '--json').stdout);
+  function request(gate: Gate) {
+    const args = gate === 'lightweight' ? ['--lightweight'] : ['--gate', String(gate)];
+    const response = JSON.parse(f.ok('request-approval', '--session', ctx.sessionId, '--json', ...args).stdout);
+    assert.equal(response.gate, gate);
+    assert.equal(response.approved, false);
+    assert.equal(status().approvals.pending.id, response.id);
+    return response;
+  }
+  function approve(gate: Gate) {
+    const { id, digest } = request(gate);
+    return confirmApproval(ctx, id, gate === 3 ? status().delivery : undefined, digest);
+  }
+  writePlan();
+  return { ctx, plan, writePlan, request, approve, status };
+}
+
+test('M11 approval requests bind exact documents and refuse scripted, managed or legacy decisions', () => {
   const f = fixture();
   try {
     f.ok('setup', '--preset', 'agy-codex', '--yes'); const { dir } = f.start();
-    for (const [gate, name, text] of [['1', '01-requirements.md', '# Approved requirements\n'], ['2', '02-design.md', '# Approved design\n']]) {
-      writeFileSync(path.join(dir, name), text);
-      const approval = JSON.parse(f.ok('approve', '--session', 'task', '--gate', gate, '--evidence', `Approved Gate ${gate}`, '--approver', 'Reviewer').stdout);
-      assert.equal(approval[`gate${gate}`], 'approved'); assert.equal(approval.approver, 'Reviewer');
-      assert.equal(approval.documents[name], createHash('sha256').update(text).digest('hex'));
-      assert.equal(approval.evidence, `Approved Gate ${gate}`);
+    const control = approvalFixture(f, dir);
+    const index = path.join(dir, 'control', 'approvals.json');
+    for (const choice of [[], ['--gate', '1'], ['--gate', '3'], ['--lightweight'], ['--gate', '1', '--lightweight']]) {
+      assert.notEqual(f.run('approve', '--session', 'task', '--evidence', 'Invalid', '--approver', 'Reviewer', ...choice).status, 0);
     }
-    const lightweight = JSON.parse(f.ok('approve', '--session', 'task', '--lightweight', '--evidence', 'Small change approved').stdout);
-    assert.equal(lightweight.lightweight, true); assert.equal(lightweight.evidence, 'Small change approved');
-    const saved = readFileSync(path.join(dir, 'approval.json'), 'utf8');
-    for (const choice of [[], ['--gate', '3'], ['--gate', '1', '--lightweight']]) {
-      assert.notEqual(f.run('approve', '--session', 'task', '--evidence', 'Invalid', ...choice).status, 0);
-      assert.equal(readFileSync(path.join(dir, 'approval.json'), 'utf8'), saved);
+    for (const choice of [[], ['--gate', '0'], ['--gate', '1', '--lightweight']]) {
+      assert.notEqual(f.run('request-approval', '--session', 'task', ...choice).status, 0);
     }
-    assert.notEqual(f.run('approve', '--session', 'task', '--gate', '1').status, 0);
-    assert.notEqual(f.run('approve', '--session', 'task', '--lightweight', '--evidence', ' ').status, 0);
+    assert.equal(existsSync(index), false);
+    for (const [gate, file] of [[1, '01-requirements.md'], [2, '02-design.md']] as const) {
+      const request = control.request(gate);
+      const hash = createHash('sha256').update(readFileSync(path.join(dir, file))).digest('hex');
+      assert.ok(request.summary.includes(hash));
+      const saved = readFileSync(index, 'utf8');
+      const attempt = () => f.run('approve', '--session', 'task', '--request', request.id);
+      const nonInteractive = attempt();
+      assert.notEqual(nonInteractive.status, 0);
+      assert.match(nonInteractive.stderr, /interactive|TTY|terminal/i);
+      f.env.DELTASQUAD_ROLE = 'lead';
+      const managed = attempt();
+      delete f.env.DELTASQUAD_ROLE;
+      assert.notEqual(managed.status, 0);
+      assert.match(managed.stderr, /managed|role/i);
+      assert.equal(readFileSync(index, 'utf8'), saved);
+      confirmApproval(control.ctx, request.id, undefined, request.digest);
+      assert.equal(control.status().approvals[`gate${gate}`], true);
+    }
+    assert.notEqual(f.run('request-approval', '--session', 'task', '--gate', '3').status, 0);
+    assert.equal(existsSync(path.join(dir, 'approval.json')), false);
+    const calls = f.calls().length;
+    assert.match(f.ok('status', 'task', '--local').stdout, /task/);
+    assert.equal(control.status().sessionId, 'task');
+    const status = control.status();
+    assert.deepEqual(status.approved.files, control.plan.files);
+    assert.equal(status.approved.workspace, control.plan.workspace);
+    assert.ok(status.approvals.decisions.gate1 && status.approvals.decisions.gate2);
+    assert.equal(f.calls().length, calls, 'local status and JSON reads must not contact Core');
+    control.request(2);
+    writeFileSync(path.join(dir, '02-design.md'), 'Revised while approval is pending');
+    assert.match(control.status().next, /replace the stale request/);
+  } finally { f.clean(); }
+});
+
+test('M11 records current checks and auditor evidence, then invalidates Gate 3 on edits', () => {
+  const f = fixture();
+  try {
+    f.ok('setup', '--preset', 'agy-codex', '--yes'); const { dir } = f.start();
+    const control = approvalFixture(f, dir);
+    control.approve(1); control.approve(2);
+    const task = (role: 'builder' | 'auditor', fields: string) => {
+      const id = randomUUID();
+      writeFileSync(path.join(dir, 'handoffs', role === 'builder' ? 'b1.md' : 'a1.md'),
+        `assignment_id: ${id}\nrole: ${role}\nslot: 1\n${fields}\n\nCheck the fixture.\n`);
+      const result = JSON.parse(f.ok('dispatch', '--session', 'task', '--role', role).stdout);
+      assert.equal(result.id, id);
+      assert.equal(result.state, 'completed');
+      return result;
+    };
+    task('builder', 'files: ["change-1.ts"]');
+    const file = path.join(f.workspace, 'change-1.ts');
+    writeFileSync(file, 'version A');
+    const candidate = JSON.parse(f.ok('candidate', '--session', 'task').stdout);
+    assert.ok(candidate.id);
+    assert.deepEqual(candidate.changed, ['change-1.ts']);
+    const run = spawnSync(process.execPath, ['--version'], { env: f.env, cwd: f.workspace, shell: false, encoding: 'utf8' });
+    assert.equal(run.status, 0);
+    writeFileSync(path.join(dir, 'result.log'), run.stdout);
+    const record = { candidateId: candidate.id, checks: [{ ...control.plan.checks[0], source: 'self',
+      cwd: f.workspace, exitCode: run.status, output: 'result.log' }] };
+    writeFileSync(path.join(dir, 'checks.json'), JSON.stringify(record));
+    assert.notEqual(f.run('record-checks', '--session', 'task', '--file', '../checks.json').status, 0);
+    f.ok('record-checks', '--session', 'task', '--file', 'checks.json');
+    assert.equal(control.status().delivery.checks[0].status, 'passed');
+    assert.equal(control.status().delivery.ready, false);
+    f.env.DSQ_TEST_AUDIT_ROOT = dir;
+    const review = task('auditor', 'round: 1\nlens: behavior\nreport: reports/r1-a1.md');
+    assert.equal(review.candidateId, candidate.id);
+    assert.equal(control.status().delivery.ready, true);
+    control.approve(3);
+    assert.equal(control.status().approvals.gate3, true);
+    writeFileSync(file, 'version B');
+    const current = control.status();
+    assert.equal(current.approvals.gate3, false);
+    assert.equal(current.delivery.ready, false);
+    assert.equal(current.delivery.checks[0].status, 'stale');
+    assert.equal(current.delivery.reports[0].status, 'stale');
+    assert.notEqual(f.run('record-checks', '--session', 'task', '--file', 'checks.json').status, 0);
+    assert.equal(JSON.parse(f.ok('dispatch', '--session', 'task', '--status', review.id).stdout).state, 'completed');
+
+    // New code inside the original scope needs fresh evidence, not a new design.
+    const second = JSON.parse(f.ok('candidate', '--session', 'task').stdout);
+    assert.notEqual(second.id, candidate.id);
+    const rerun = spawnSync(process.execPath, ['--version'], { env: f.env, cwd: f.workspace, shell: false, encoding: 'utf8' });
+    assert.equal(rerun.status, 0);
+    writeFileSync(path.join(dir, 'second.log'), rerun.stdout);
+    record.candidateId = second.id;
+    record.checks[0].output = 'second.log';
+    writeFileSync(path.join(dir, 'checks.json'), JSON.stringify(record));
+    f.ok('record-checks', '--session', 'task', '--file', 'checks.json');
+    assert.equal(control.status().delivery.ready, false);
+    const followUp = task('auditor', 'round: 2\nlens: behavior\nreport: reports/r2-a1.md');
+    assert.equal(followUp.candidateId, second.id);
+    control.approve(3);
+    const accepted = control.status();
+    assert.equal(accepted.approvals.gate3, true);
+    assert.equal(accepted.approvals.decisions.gate2, current.approvals.decisions.gate2);
+    assert.notEqual(accepted.approvals.decisions.gate3, current.approvals.decisions.gate3);
+    assert.equal(accepted.delivery.reports[0].status, 'stale');
+    assert.equal(accepted.delivery.reports[1].status, 'verified');
   } finally { f.clean(); }
 });
 
@@ -226,7 +365,7 @@ test('M11 dispatch forwards cwd, CLI, model, timeout and no-wait; status recover
   const f = fixture();
   try {
     f.ok('setup', '--preset', 'agy-codex', '--yes'); const { dir } = f.start();
-    f.ok('approve', '--session', 'task', '--lightweight', '--evidence', 'Fixture approved');
+    const control = approvalFixture(f, dir);
     function handoff(slot: number) {
       const id = randomUUID();
       writeFileSync(path.join(dir, 'handoffs', `b${slot}.md`), `assignment_id: ${id}\nrole: builder\nslot: ${slot}\nfiles: ["change-${slot}.ts"]\n\nImplement the approved fixture.\n`);
@@ -235,6 +374,11 @@ test('M11 dispatch forwards cwd, CLI, model, timeout and no-wait; status recover
     const worktree = path.join(f.root, 'worktree'); mkdirSync(worktree);
     const literalArgument = 'literal model token;$()';
     const customCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(literalArgument)}`;
+    const original = structuredClone(control.plan);
+    control.plan.workspace = worktree;
+    control.plan.roles.builder = { cli: 'custom', model: customCommand };
+    control.writePlan();
+    const light = control.approve('lightweight');
     const id = handoff(1);
     const started = JSON.parse(f.ok('dispatch', '--session', 'task', '--role', 'builder', '--slot', '1', '--cwd', worktree,
       '--cli', 'custom', '--model', customCommand, '--no-wait').stdout);
@@ -253,7 +397,11 @@ test('M11 dispatch forwards cwd, CLI, model, timeout and no-wait; status recover
     assert.equal(f.calls().filter(row => row[0] === 'send').length, 1);
     const second = handoff(2);
     assert.match(f.run('dispatch', '--session', 'task', '--role', 'builder', '--slot', '2').stderr, /Lightweight approval already used/);
-    f.ok('approve', '--session', 'task', '--lightweight', '--evidence', 'Second fixture approved');
+    assert.equal(control.status().approvals.assignmentId, id);
+    Object.assign(control.plan, original, { files: ['change-2.ts'] });
+    control.writePlan();
+    const renewed = control.approve('lightweight');
+    assert.notEqual(renewed.id, light.id);
     const completed = JSON.parse(f.ok('dispatch', '--session', 'task', '--role', 'builder', '--slot', '2', '--timeout', '12').stdout);
     assert.equal(completed.id, second); assert.equal(completed.state, 'completed');
     const timed = f.calls().filter(row => row[0] === 'send').at(-1)!; assert.ok(timed.includes('--wait')); assert.equal(timed[timed.indexOf('--timeout') + 1], '12');
@@ -295,4 +443,58 @@ test('M11 writer attachment detaches after an atomic runtime revocation and rele
     }
     f.clean();
   }
+});
+
+test('approval instructions keep the active CLI and quote the actual workspace for another terminal', () => {
+  const f = fixture("Delta's project $demo");
+  try {
+    f.ok('setup', '--preset', 'agy-codex', '--yes');
+    const { dir, lead } = f.start();
+    const control = approvalFixture(f, dir);
+    const result = spawnSync(process.execPath, [f.cli, 'request-approval', '--session', 'task', '--gate', '1', '--dir', f.workspace],
+      { env: f.env, cwd: f.root, shell: false, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const id = control.status().approvals.pending.id;
+    const escape = process.platform === 'win32' ? "''" : "'\"'\"'";
+    const dirArg = "'" + control.ctx.workspace.replaceAll("'", escape) + "'";
+    const command = result.stdout.trim().split('\n').at(-1)!;
+    assert.equal(command, lead.env.DELTASQUAD_DSQ_BIN + ' approve --session task --request ' + id + ' --dir ' + dirArg);
+    assert.ok(command.includes(f.cli));
+    if (process.platform === 'win32') assert.ok(command.startsWith("& '"));
+  } finally { f.clean(); }
+});
+
+test('model preflight covers resume, prewarm and effective dispatch without probing receipt recovery', () => {
+  const f = fixture();
+  try {
+    f.ok('setup', '--preset', 'agy-codex', '--yes');
+    const log = path.join(f.root, 'queries');
+    f.env.DSQ_TEST_CATALOG_LOG = log;
+    const { dir } = f.start('task', '--lead-model', 'lead-model');
+    assert.match(f.ok('resume', 'task').stderr, /lead-model/);
+    const workerArgs = ['--session', 'task', '--role', 'builder'];
+    assert.match(f.ok('worker', 'start', ...workerArgs, '--model', 'override-model').stderr, /override-model/);
+    const control = approvalFixture(f, dir);
+    control.plan.roles.builder.model = 'override-model';
+    control.writePlan();
+    control.approve(1);
+    control.approve(2);
+    const handoff = () => {
+      const id = randomUUID();
+      writeFileSync(path.join(dir, 'handoffs', 'b1.md'), 'assignment_id: ' + id + '\nrole: builder\nslot: 1\nfiles: ["change-1.ts"]\n');
+      return id;
+    };
+    const id = handoff();
+    const first = f.ok('dispatch', ...workerArgs);
+    assert.match(first.stderr, /override-model/);
+    assert.equal(JSON.parse(first.stdout).state, 'completed');
+    const queries = readFileSync(log, 'utf8');
+    f.ok('dispatch', ...workerArgs);
+    f.ok('dispatch', '--session', 'task', '--status', id);
+    assert.equal(readFileSync(log, 'utf8'), queries);
+    assert.equal(f.calls().filter(args => args[0] === 'send').length, 1);
+    handoff();
+    assert.match(f.ok('dispatch', ...workerArgs, '--model', 'override-model').stderr, /override-model/);
+    assert.equal(readFileSync(log, 'utf8'), queries + 'debug models\n');
+  } finally { f.clean(); }
 });

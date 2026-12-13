@@ -23,7 +23,7 @@ node dist/cli.js --version
 node dist/cli.js --help
 ```
 
-Use `node dist/cli.js` when testing this checkout. A global `dsq` may
+Use `node dist/cli.js` when testing the source build. A global `dsq` may
 point to a different version. To coordinate a change with DeltaSquad itself,
 use a separately installed release to run the team. Keep the test sessions,
 state, configuration and Core socket separate from the coordinating process.
@@ -32,10 +32,17 @@ state, configuration and Core socket separate from the coordinating process.
 
 | Change | Start here |
 | --- | --- |
-| CLI commands, flags or output | [CLI](src/cli.ts) and [command reference](docs/cli.md) |
-| Session lifecycle, approvals or worker replies | [Architecture](ARCHITECTURE.md), [session tests](tests/session.test.ts) and [workflow](docs/workflow.md) |
+| CLI commands, flags or output | [CLI](src/cli.ts), [decision commands](src/control/commands.ts) and [command reference](docs/cli.md) |
+| Session lifecycle or role processes | [Session modules](src/session/), [coordinator](src/session.ts) and [session tests](tests/session.test.ts) |
+| Assignment boundaries and replies | [Dispatch](src/dispatch.ts), [worktree reservations](src/scope.ts) and [receipts](src/receipts.ts) |
+| Approval, candidate or review decisions | [Control modules](src/control/), [approval tests](tests/approvals.test.ts), [evidence tests](tests/evidence.test.ts) and [workflow](docs/workflow.md) |
 | Another CLI or new preset | [Adapter guide](docs/adapters.md), [presets](assets/presets/) and [adapter tests](tests/adapters.test.ts) |
-| Installation or authentication | [Setup](src/setup.ts), [diagnostics](src/doctor.ts) and [configuration](docs/configuration.md) |
+| Installation, model discovery or authentication | [Setup](src/setup.ts), [diagnostics](src/doctor.ts) and [configuration](docs/configuration.md) |
+
+Keep modules focused on a responsibility. Share behavior through small
+interfaces when real use cases need it. Keep vendor-specific probes and
+argument construction under `src/adapters/`. A single CLI may offer
+several providers, so test the effective role and model independently.
 
 Keep the English and Chinese READMEs aligned on the main workflow, command
 examples, limitations and release links. Use the focused guides for details.
@@ -76,6 +83,10 @@ npm test
 - Test failure and recovery paths as well as success. For changes to
   dispatch, check duplicate sends, isolation between tasks and what happens
   when the caller exits before a reply.
+- For decision changes, cover a human confirmation, a stale request, a
+  candidate changed after verification and a legacy session. Exercise
+  `status --local` and `status --json` without a running Core. Keep signed-in
+  status, model visibility and actual account access distinct in tests.
 - For package changes, build once and use the same candidate for installation
   checks. Set `OUT` to a fresh, empty directory outside the repository.
 
