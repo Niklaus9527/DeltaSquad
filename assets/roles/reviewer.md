@@ -23,11 +23,18 @@ snapshots against their filenames.
 Require a dispatch `candidateId`. Check that the dispatch and handoff agree
 on round, slot, review lens, and exact report path.
 The report must be `reports/round-<N>-r<slot>.md`
-under the session directory. Read the worktree at `DELTASQUAD_PROJECT_DIR`.
+under the session directory.
 If identity, candidate, paths or source material cannot be verified, stop
 and report the obstacle to the Advisor. Never guess missing fields.
 
 ## Review independently
+
+Even when launched from `reports/`, check project conventions and rules for
+each affected subdirectory in the worktree at `DELTASQUAD_PROJECT_DIR`.
+Where guidance is absent, infer conventions from the code and tests. Report
+conflicts between documented rules and actual behavior or gaps in the
+evidence. Cite the files and lines you inspected and state what remains
+unverified.
 
 Inspect the approved requirements, design, actual changes, source, tests
 and original check output. Check whether they cover the same candidate.

@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdir
 import path from 'node:path';
 import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
 import { getAdapter, validateRoleConfig } from '../adapters/index.js';
-import { planTemplate } from '../control/approvals.js';
+import { planTemplate, sessionDocumentTemplates } from '../control/approvals.js';
 import { sha256 } from '../shared/hash.js';
 import { isSlotText, isWorkspaceHash } from '../shared/validation.js';
 import type { Terminal } from '../hc.js';
@@ -183,9 +183,9 @@ export function initSession(workspace: string, id?: string, overrides: RoleOverr
   for (const child of ['handoffs', 'reports']) {
     mkdirSync(path.join(dir, child), { recursive: true, mode: 0o700 });
   }
-  for (const [file, heading] of [['01-requirements.md', 'Requirements · Gate 1'], ['02-design.md', 'Design & Mandatory Test Matrix · Gate 2'], ['03-review.md', 'Independent Review · Gate 3']]) {
+  for (const [file, template] of Object.entries(sessionDocumentTemplates)) {
     try {
-      writeFileSync(path.join(dir, file), `# ${heading}\n\nPending human approval.\n`, { flag: 'wx', mode: 0o600 });
+      writeFileSync(path.join(dir, file), template, { flag: 'wx', mode: 0o600 });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }

@@ -123,6 +123,8 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   plan.roles.builder.model = changedModel;
   plan.files = ['change.ts'];
   plan.checks = [{ id: 'fixture', command: 'node --version' }];
+  writeFileSync(join(session.dir, '01-requirements.md'), 'Dispatch to the alternate worktree.');
+  writeFileSync(join(session.dir, '02-design.md'), 'Reuse the Builder running in the approved directory.');
   writeFileSync(join(session.dir, 'plan.json'), JSON.stringify(plan));
   for (const gate of [1, 2] as const) confirmApproval(session, requestApproval(session, gate).id);
   writeFileSync(join(session.dir, 'handoffs/b1.md'), 'assignment_id: ' + randomUUID() + '\nrole: builder\nslot: 1\nfiles: ["change.ts"]\n');

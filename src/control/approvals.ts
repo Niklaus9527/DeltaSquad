@@ -17,6 +17,14 @@ export interface Plan {
   review: { required: boolean; differentProvider?: boolean };
 }
 
+const req = '01-requirements.md';
+const design = '02-design.md';
+export const sessionDocumentTemplates = Object.freeze({
+  [req]: '# Requirements · Gate 1\n\nPending human approval.\n',
+  [design]: '# Design & Mandatory Test Matrix · Gate 2\n\nPending human approval.\n',
+  '03-review.md': '# Independent Review · Gate 3\n\nPending human approval.\n',
+});
+
 export function planTemplate(ctx: Context): Plan {
   const role = ({ cli, model }: RoleConfig) => ({ cli, model });
   return { workspace: ctx.workspace, files: [], roles: { builder: role(ctx.roles.builder), reviewer: role(ctx.roles.reviewer) },
@@ -108,8 +116,6 @@ interface View extends Reference {
   summary: string;
   approvedAt?: string;
 }
-const req = '01-requirements.md';
-const design = '02-design.md';
 const manifest = 'plan.json';
 const control = (ctx: Context, file: string) => path.join(realpathSync(ctx.dir), 'control', file);
 const indexPath = (ctx: Context) => control(ctx, 'approvals.json');
@@ -204,6 +210,14 @@ export function bindLightweight(ctx: Context, id: string, assignmentId: string):
   if (!state.assignmentId) atomicWriteJson(indexPath(ctx), { ...state, assignmentId });
 }
 
+// Normalize only for placeholder detection. Snapshots and verify() use the original text.
+function normalizeDraft(value: string) {
+  return value.replaceAll('\r\n', '\n').trim();
+}
+function isDefaultPlaceholder(name: keyof typeof sessionDocumentTemplates, value: string) {
+  return normalizeDraft(value) === normalizeDraft(sessionDocumentTemplates[name]);
+}
+
 function capture(ctx: Context, state: Ledger, gate: Gate, delivery?: Delivery) {
   if (gate === 3) {
     const { id } = currentPlan(ctx, state);
@@ -215,6 +229,16 @@ function capture(ctx: Context, state: Ledger, gate: Gate, delivery?: Delivery) {
   const prior = gate === 2 ? active(ctx, state, 1) : undefined;
   const inputs = drafts(ctx, gate);
   if (prior) verify(prior, { [req]: inputs[req] });
+  const unedited: string[] = [];
+  if (isDefaultPlaceholder(req, inputs[req])) {
+    if (prior) throw new Error(`Gate 1 approved the default draft. Edit ${req} and request fresh Gate 1 approval before Gate 2.`);
+    unedited.push(req);
+  }
+  if (gate !== 1 && isDefaultPlaceholder(design, inputs[design])) unedited.push(design);
+  if (unedited.length) {
+    const target = gate === 'lightweight' ? gate : 'Gate ' + gate;
+    throw new Error(`Default draft detected. Edit ${unedited.join(' and ')} and request ${target} approval again.`);
+  }
   if (gate !== 1) {
     const plan = parsePlan(inputs[manifest]);
     if (gate === 'lightweight' && !plan.review.required) throw new Error('Lightweight approval still requires independent review');

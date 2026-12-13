@@ -2,14 +2,14 @@
 
 [DeltaSquad](../README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-This guide uses **v0.6.0** role names and flags. Check `dsq --version` and
+This guide uses **v0.6.0+** role names and flags. Check `dsq --version` and
 `dsq start --help` if you have more than one installation.
 
-If the latest release is still v0.5.0, follow the
+If you're running v0.5.0, follow the
 [v0.5.0 guide](https://github.com/Niklaus9527/DeltaSquad/blob/v0.5.0/docs/getting-started.md)
 or [build this checkout](#try-the-source-build) to try the new roles.
 
-When switching to v0.6.0, finish active work with the original version and
+When switching from v0.5.0 to v0.6.0, finish active work with the original version and
 save your [configuration](configuration.md#locate-settings-and-state). Run
 `dsq setup` for the new roles and start a fresh session. Earlier sessions
 and approvals stay on disk and require their original version.
@@ -68,14 +68,16 @@ you want to keep before running it.
 ```sh
 npm ci
 npm run build
+node dist/cli.js --version
 node dist/cli.js start --help
 node dist/cli.js setup --ui plain
 node dist/cli.js doctor
 ```
 
-Check for `--advisor-model` and `--reviewer-model`. The role keys are
-`advisor`, `builder` and `reviewer`. Start a fresh session. Use the version
-that created earlier sessions to inspect their records.
+This checkout builds v0.7.0. Check for `--advisor-model` and `--reviewer-model`.
+The role keys are `advisor`, `builder` and `reviewer`. Start a fresh session.
+See [approval recovery](troubleshooting.md#an-approval-is-missing-or-stale)
+for v0.6.0 sessions with default drafts.
 
 When using the source build, replace `dsq` with
 `node` followed by the absolute path to the built `dist/cli.js` from

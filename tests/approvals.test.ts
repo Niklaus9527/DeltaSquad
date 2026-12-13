@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -36,6 +36,152 @@ function fixture(t: TestContext) {
   };
   return { ctx, tree, write, plan, approve };
 }
+
+// Keep the original v0.6.0 text here so a template change cannot silently drop upgrade coverage.
+const req = '01-requirements.md', design = '02-design.md';
+const defaultReq = '# Requirements · Gate 1\n\nPending human approval.\n';
+const defaultDesign = '# Design & Mandatory Test Matrix · Gate 2\n\nPending human approval.\n';
+
+function controlFiles(ctx: Context) {
+  const dir = path.join(ctx.dir, 'control');
+  return existsSync(dir) ? readdirSync(dir).sort().map(name => [name, readFileSync(path.join(dir, name))]) : [];
+}
+
+function rejectsWithoutWrites(ctx: Context, action: () => unknown, error: RegExp) {
+  const before = controlFiles(ctx);
+  assert.throws(action, error);
+  assert.deepEqual(controlFiles(ctx), before);
+}
+
+// Simulate an upgrade by putting the old draft bytes in the fixture and all matching snapshots.
+function restoreLegacyDraft(ctx: Context, name: string, value: string) {
+  writeFileSync(path.join(ctx.dir, name), value);
+  const dir = path.join(ctx.dir, 'control');
+  const index = path.join(dir, 'approvals.json');
+  const state = JSON.parse(readFileSync(index, 'utf8'));
+  for (const ref of [...state.history, state.pending]) {
+    if (!ref) continue;
+    const file = path.join(dir, 'request-' + ref.id + '.json');
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    if (!(name in saved.inputs)) continue;
+    saved.inputs[name] = value;
+    const bytes = JSON.stringify(saved, null, 2) + '\n';
+    writeFileSync(file, bytes);
+    ref.digest = createHash('sha256').update(bytes).digest('hex');
+  }
+  writeFileSync(index, JSON.stringify(state));
+}
+
+test('Gate 1 needs only requirements and rejected Gate 2 and lightweight requests preserve a valid pending request', t => {
+  const { ctx, write } = fixture(t);
+  write(design, defaultDesign);
+  for (const text of [defaultReq, defaultReq.replaceAll('\n', '\r\n'), ' \t' + defaultReq + '\n ']) {
+    write(req, text);
+    rejectsWithoutWrites(ctx, () => requestApproval(ctx, 1), /01-requirements\.md/);
+    assert.equal(approvalStatus(ctx).pending, undefined);
+  }
+  write(req, 'Save edits.');
+  const first = requestApproval(ctx, 1);
+  assert.equal(first.approved, false);
+  assert.equal(approvalStatus(ctx).gate1, false);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), /Gate 1 approval is missing/);
+  confirmApproval(ctx, first.id);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), /02-design\.md/);
+  assert.equal(approvalStatus(ctx).pending, undefined);
+  const pending = requestApproval(ctx, 1);
+  for (const gate of [2, 'lightweight'] as const) {
+    rejectsWithoutWrites(ctx, () => requestApproval(ctx, gate), /02-design\.md/);
+    assert.deepEqual(previewApproval(ctx, pending.id), pending);
+  }
+  confirmApproval(ctx, pending.id);
+  write(design, 'Use a transaction.');
+  const second = requestApproval(ctx, 2);
+  assert.equal(second.approved, false);
+  assert.equal(approvalStatus(ctx).gate2, false);
+  assert.equal(confirmApproval(ctx, second.id).approved, true);
+});
+
+test('lightweight names every untouched draft and accepts short edits without granting approval', t => {
+  const { ctx, write } = fixture(t);
+  const request = () => requestApproval(ctx, 'lightweight');
+  write(req, defaultReq);
+  write(design, defaultDesign);
+  rejectsWithoutWrites(ctx, request, /01-requirements\.md.*02-design\.md/);
+  write(design, 'Use a lock.');
+  rejectsWithoutWrites(ctx, request, /01-requirements\.md/);
+  write(req, 'Prevent double writes.');
+  write(design, '  ' + defaultDesign.replaceAll('\n', '\r\n'));
+  rejectsWithoutWrites(ctx, request, /02-design\.md/);
+  write(design, 'Use a lock.');
+  const pending = request();
+  assert.equal(pending.approved, false);
+  assert.equal(approvalStatus(ctx).pending?.id, pending.id);
+  assert.throws(() => approvedPlan(ctx), /approval is missing/);
+});
+
+test('only placeholder detection normalizes whitespace and line endings', t => {
+  const { ctx, write, approve } = fixture(t);
+  const edited = defaultReq + 'Keep edits.\n';
+  write(req, edited);
+  approve(1);
+  const pending = requestApproval(ctx, 2);
+  write(design, 'Save atomically.\r\n');
+  rejectsWithoutWrites(ctx, () => confirmApproval(ctx, pending.id), /stale.*02-design/);
+  write(design, 'Save atomically.\n');
+  confirmApproval(ctx, pending.id);
+  assert.equal(approvedPlan(ctx).requirements, edited);
+  for (const text of [' ' + edited, edited.replaceAll('\n', '\r\n'), defaultReq]) {
+    write(req, text);
+    rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), /Gate 1.*stale.*01-requirements/);
+    assert.throws(() => approvedPlan(ctx), /stale.*01-requirements/);
+    assert.match(approvalStatus(ctx).reason!, /stale.*01-requirements/);
+  }
+});
+
+for (const [gate, name, draft, error] of [
+  [1, req, defaultReq, /edit.*01-requirements\.md.*request/i],
+  [2, design, defaultDesign, /edit.*02-design\.md.*request/i],
+  ['lightweight', design, defaultDesign, /edit.*02-design\.md.*request/i],
+  [2, req, defaultReq, /edit.*01-requirements\.md.*request.*Gate 1/i],
+] as const) {
+  test('legacy pending ' + gate + ' cannot preview or confirm an untouched ' + name, t => {
+    const { ctx, approve } = fixture(t);
+    if (gate === 2) approve(1);
+    const pending = requestApproval(ctx, gate);
+    restoreLegacyDraft(ctx, name, draft);
+    rejectsWithoutWrites(ctx, () => previewApproval(ctx, pending.id), error);
+    rejectsWithoutWrites(ctx, () => confirmApproval(ctx, pending.id), error);
+    assert.equal(approvalStatus(ctx).pending?.id, pending.id);
+  });
+}
+
+test('legacy decisions still support Gate 3 but a new Gate 2 requires fresh Gate 1 approval', t => {
+  const { ctx, approve, write } = fixture(t);
+  const first = approve(1), second = approve(2);
+  restoreLegacyDraft(ctx, req, defaultReq);
+  restoreLegacyDraft(ctx, design, defaultDesign);
+  const freshGate1 = /edit.*01-requirements\.md.*request.*Gate 1/i;
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), freshGate1);
+  assert.equal(approvedPlan(ctx).id, second.id);
+  assert.equal(approvalStatus(ctx).gate2, true);
+  const delivery = { ready: true, digest: 'candidate', summary: 'Verified' };
+  const pending = requestApproval(ctx, 3, delivery);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 1), /01-requirements\.md/);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), freshGate1);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 'lightweight'), /01-requirements\.md.*02-design\.md/);
+  assert.deepEqual(previewApproval(ctx, pending.id, delivery), pending);
+  confirmApproval(ctx, pending.id, delivery);
+  assert.equal(approvalStatus(ctx, delivery).gate3, true);
+  write(req, 'Save edits.');
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), /Gate 1.*stale/);
+  approve(1);
+  write(design, 'Use a transaction.');
+  approve(2);
+  for (const { id } of [first, second]) {
+    assert.equal(previewApproval(ctx, id).approved, true);
+    assert.equal(confirmApproval(ctx, id).approved, true);
+  }
+});
 
 test('old evidence remains readable and cannot authorize a new dispatch', t => {
   const { ctx, write, approve } = fixture(t);

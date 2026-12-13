@@ -361,6 +361,11 @@ test('M10: Windows npm shims resolve directly to Node and reject generic unsafe 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+function writeSlotDrafts(dir: string) {
+  writeFileSync(path.join(dir, '01-requirements.md'), 'Keep concurrent workers on separate files.');
+  writeFileSync(path.join(dir, '02-design.md'), 'Assign one source file per slot.');
+}
+
 function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'))) {
   const workspace = path.join(root, 'project');
   mkdirSync(workspace);
@@ -368,6 +373,7 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
   const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
   writeGlobalConfig({ version: 1, roles }, env);
   const session = initSession(workspace, 'login', {}, env);
+  writeSlotDrafts(session.dir);
   const plan = planTemplate(session);
   plan.files = ['src/slot1.ts', 'src/slot2.ts', 'src/slot3.ts'];
   plan.checks = [{ id: 'unit', command: 'npm test' }];
@@ -1641,6 +1647,7 @@ test('separate processes share one writer reservation until verified terminal st
     const work = f.session.workspace;
     const sessions = ['one', 'two'].map(name => initSession(work, name, {}, f.options.env));
     for (const session of sessions) {
+      writeSlotDrafts(session.dir);
       writeFileSync(path.join(session.dir, 'plan.json'), JSON.stringify(f.plan));
       for (const gate of [1, 2] as const) confirmApproval(session, requestApproval(session, gate).id);
       writeFileSync(path.join(session.dir, 'handoffs/b1.md'), 'assignment_id: ' + randomUUID() + '\nrole: builder\nslot: 1\nfiles: ["src/slot1.ts"]\n');
@@ -1765,6 +1772,7 @@ test('nested workspaces share ownership, separate workspaces run in parallel', a
     const send = async (workspace: string, name: string) => {
       mkdirSync(workspace, { recursive: true });
       const session = initSession(workspace, name, {}, f.options.env);
+      writeSlotDrafts(session.dir);
       writeFileSync(path.join(session.dir, 'plan.json'), JSON.stringify({ ...f.plan, workspace: session.workspace }));
       for (const gate of [1, 2] as const) confirmApproval(session, requestApproval(session, gate).id);
       writeFileSync(path.join(session.dir, 'handoffs/b1.md'), 'assignment_id: ' + randomUUID() + '\nrole: builder\nslot: 1\nfiles: ["src/slot1.ts"]\n');
@@ -1877,6 +1885,7 @@ test('a restored v0.3 in-flight assignment blocks another session even without a
     writeFileSync(file, JSON.stringify(old));
     rmSync(path.join(stateRoot(f.options.env), '.worktrees', 'writers.json'));
     const other = initSession(f.session.workspace, 'restored', {}, f.options.env);
+    writeSlotDrafts(other.dir);
     writeFileSync(path.join(other.dir, 'plan.json'), JSON.stringify(f.plan));
     for (const gate of [1, 2] as const) confirmApproval(other, requestApproval(other, gate).id);
     writeFileSync(path.join(other.dir, 'handoffs/b2.md'), 'assignment_id: ' + randomUUID() + '\nrole: builder\nslot: 2\nfiles: ["src/slot2.ts"]\n');

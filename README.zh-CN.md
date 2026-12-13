@@ -40,7 +40,7 @@
 从你常用的[编程工具](docs/adapters.md#built-in-choices)开始。DeltaSquad 支持 Codex CLI、Claude Code、Antigravity（`agy`）和 GitHub Copilot CLI。
 
 支持 macOS、Linux 和 Windows。[通过 npm 安装](docs/getting-started.md)需要 Node.js 20+。
-下文使用 v0.6.0 的角色名和参数。[从源码运行](docs/getting-started.md#try-the-source-build)时，将 `dsq` 替换为 `node /绝对路径/dist/cli.js`。
+下文使用 v0.6.0+ 的角色名和参数。[从源码运行](docs/getting-started.md#try-the-source-build)时，将 `dsq` 替换为 `node /绝对路径/dist/cli.js`。
 
 1. 如果安装脚本没有打开向导，运行 `dsq setup`，选择 **Terminal → Custom per-role**。
    核对安装计划，其中 [Herdr Core](https://herdr.dev/core/)（`hc`）负责让会话持续运行。
@@ -53,7 +53,7 @@ dsq doctor
 dsq start feature-search
 ```
 
-可以试试上面的需求，或者让 Advisor 先只读查看现有测试，找一个值得讨论的边界情况。其他角色按需启动。
+可以试试上面的需求。在 v0.7.0 中，Advisor 会先核对项目约定、代码和测试，标明已有结论的出处，在开工前请你确认尚未明确的行为。其他角色按需启动。
 
 每次需要你决定时，Advisor 会给出完整审批命令。在**另一个交互终端**里核对项目、请求 ID 和变更内容，
 同意后再输入 `APPROVE`。[小而可逆的改动](docs/workflow.md#lightweight-alternative)可以合并需求和方案两次确认，仍需检查、独立审查和最终验收。
