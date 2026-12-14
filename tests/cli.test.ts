@@ -102,7 +102,9 @@ switch (args[0]) {
   }
   case 'attach':
     if (process.env.DSQ_TEST_HOLD_ATTACH) {
-      fs.writeFileSync(process.env.DSQ_TEST_ATTACH_PID, String(process.pid));
+      const ready = process.env.DSQ_TEST_ATTACH_PID;
+      fs.writeFileSync(ready + '.tmp', String(process.pid));
+      fs.renameSync(ready + '.tmp', ready);
       setInterval(() => {}, 1000);
     }
     break;
@@ -653,7 +655,9 @@ test('M11 writer attachment detaches after an atomic runtime revocation and rele
     const exited = new Promise<number | null>((resolve, reject) => { child!.once('error', reject); child!.once('exit', resolve); });
     const runtimeFile = path.join(dir, 'runtime.json');
     const deadline = Date.now() + 10000;
-    while (!f.calls().some(row => row[0] === 'attach' && row.at(-1) === f.terminals()[0].address && f.calls().filter(call => call[0] === 'attach').length >= 2)) {
+    // The held attach publishes its PID atomically. Read the call log only
+    // after the writer exits so we never parse a partially appended line.
+    while (!existsSync(f.env.DSQ_TEST_ATTACH_PID!)) {
       assert.ok(Date.now() < deadline, 'Writer attachment did not begin');
       await new Promise(resolve => setTimeout(resolve, 20));
     }
@@ -663,6 +667,8 @@ test('M11 writer attachment detaches after an atomic runtime revocation and rele
     const timeout = setTimeout(() => child?.kill(), 5000);
     try { assert.equal(await exited, 0, output); }
     finally { clearTimeout(timeout); }
+    const address = f.terminals()[0].address;
+    assert.deepEqual(f.calls().filter(row => row[0] === 'attach').map(row => row.at(-1)), [address, address]);
     assert.equal(JSON.parse(readFileSync(runtimeFile, 'utf8')).writer, undefined);
   } finally {
     child?.kill();
