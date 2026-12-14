@@ -3,18 +3,20 @@ import * as p from '@clack/prompts';
 import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import { isWorkerRole, roleIds, squadRoles, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, runViewer, type Frontend, type ViewerTarget } from './hc.js';
+import { HcClient, HcError, HcResponseError, HcTargetError, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
+import { inspectProvider } from './session/runtime.js';
 import {
   resolveRole, initSession, loadSession, loadExistingSession, listStoredSessions,
   appendEvent, type RoleOverrides, type Runtime, type Session,
-  reconcileRole, dispatchAssignment, recoverAssignment, listSessions, attachSession, listRuntime, matchesProvider, readViewerTarget, stopManagedRoles,
+  reconcileRole, dispatchAssignment, recoverAssignment, listSessions, publicSessionSummary, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
   roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
-import { approvalListener, localStatus, quoteCliArgument, registerControl, renderStatus, timeoutMs } from './control/commands.js';
-import { interactiveAttachment } from './control/interaction.js';
+import { approvalListener, hasContinuityState, localStatus, recentEvents, renderContinuityPanel, quoteCliArgument, registerControl, renderStatus, timeoutMs } from './control/commands.js';
+import { interactiveAttachment, MenuInput, requireHuman, showContinuityPanel } from './control/interaction.js';
 import { registerVerification, serviceChecks } from './control/verification.js';
+import { isModelFingerprint } from './shared/hash.js';
 import { escapeTerminalText, isSlotNumber, isSlotText } from './shared/validation.js';
 import { update } from './update.js';
 import { doctor, modelWarnings, roleModelWarning } from './doctor.js';
@@ -28,22 +30,91 @@ if (Number(process.versions.node.split('.')[0]) < 24) {
 const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.`)
-  .version('0.8.0');
+  .version('0.9.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
 const workspace = (options: Options) => path.resolve(String(options.dir || process.cwd()));
-async function attachment(sessionDir: string, id: string, address: string, observe: boolean, run: (signal: AbortSignal) => Promise<number>): Promise<number> {
-  const controller = new AbortController();
-  if (observe) return run(controller.signal);
+function coreDiagnostic(error: unknown): string {
+  return error instanceof HcError || error instanceof HcResponseError ? error.message : 'Invalid Core response';
+}
+// Runtime and event history can predate redaction at the Core boundary.
+function diagnosticField(key: string, value: unknown) {
+  if (key === 'argv' || key === 'foreground' || key === 'env') return undefined;
+  return typeof value === 'string' ? redactDiagnosticsText(value) : value;
+}
+
+// Core carries process details for internal identity checks. Only publish
+// the session's routing labels and the fields needed to locate a worker.
+const publicLabels = new Set(['ds_ws', 'ds_session', 'ds_role', 'ds_slot', 'ds_cli', 'ds_project', 'ds_instance']);
+function printTerminals(terminals: Terminal[]) {
+  const rows = terminals.map(({ address, state, status, cwd, labels }) => ({
+    address, state, status, cwd,
+    labels: Object.fromEntries(Object.entries(labels).filter(([key, value]) =>
+      key === 'ds_model' ? isModelFingerprint(value) : publicLabels.has(key))),
+  }));
+  console.log(JSON.stringify(rows, diagnosticField, 2));
+}
+
+async function probeLiveRoles(session: Session) {
+  let runtime: Runtime | undefined;
+  try { runtime = await listRuntime(session, hc); }
+  catch (error) {
+    if (!(error instanceof HcError || error instanceof HcResponseError || error instanceof HcTargetError)) throw error;
+    return { lines: ['Core unavailable'], error: coreDiagnostic(error) };
+  }
+  if (!runtime) return { lines: ['No managed providers'] };
+  const providers = await Promise.all(Object.entries(runtime.providers).map(async ([key, provider]) => {
+    const [role, slot] = key.split('/');
+    const label = Object.values(runtime.views).find(view => view.role === role && view.slot === Number(slot))?.target.label
+      || roleDisplayLabel(session, role as RoleId, Number(slot));
+    const base = { role, slot: Number(slot), label, ...provider };
+    try {
+      const result = await inspectProvider(session, hc, runtime, key, provider);
+      if (result.kind === 'match') {
+        return { ...base, state: result.terminal.state, status: result.terminal.status, identityMatches: true,
+          live: result.live ? 'live' : 'finished' };
+      }
+      const live = { gone: 'unavailable', reused_address: 'address reused', identity_mismatch: 'identity mismatch' };
+      return { ...base, state: 'unavailable', identityMatches: false, reason: result.kind, live: live[result.kind] };
+    } catch (error) {
+      return { ...base, state: 'unavailable', error: coreDiagnostic(error), live: 'Core unavailable' };
+    }
+  }));
+  const lines = providers.map(provider => escapeTerminalText(`${provider.label} · ${provider.live}`));
+  return { lines: lines.length ? lines : ['No managed providers'], runtime: { ...runtime, providers } };
+}
+
+async function attachment(sessionDir: string, id: string, address: string, observe: boolean,
+  run: (signal: AbortSignal) => Promise<number>, controller = new AbortController()): Promise<number> {
   const expected: Runtime = JSON.parse(readFileSync(path.join(sessionDir, 'runtime.json'), 'utf8'));
+  if (observe && expected.views[id] && expected.views[id].role !== 'advisor') return run(controller.signal);
   const metadata: Session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8'));
   const session = loadSession(metadata.workspace, metadata.sessionId);
   if (session.dir !== sessionDir || expected.providers['advisor/1']?.address !== address) throw new Error('Approval view session mismatch');
+  const input = new MenuInput();
   const ownsInput = () => {
     try { return !controller.signal.aborted && isSessionWriter(sessionDir, id, expected); }
     catch { return false; }
   };
+  async function showProgress() {
+    const status = localStatus(session);
+    if (!hasContinuityState(status)) return;
+    const live = await probeLiveRoles(session);
+    if (controller.signal.aborted || (!observe && !ownsInput())) return;
+    const panel = renderContinuityPanel(status, live.lines);
+    let interactive = process.platform !== 'win32';
+    try { requireHuman(); } catch { interactive = false; }
+    if (interactive) await showContinuityPanel(input, panel, controller.signal, observe ? undefined : ownsInput);
+    else console.log(panel.summary);
+    if (!controller.signal.aborted && await verifiedAdvisorAddress(session, hc) !== address) {
+      throw new Error('Advisor changed during continuity panel');
+    }
+  }
+  if (observe) {
+    await showProgress();
+    return run(controller.signal);
+  }
   const checkWriter = () => { if (!ownsInput()) controller.abort(); };
   const verify = async () => await verifiedAdvisorAddress(session, hc) === address && ownsInput();
   const serviceGate = approvalListener(session, ownsInput);
@@ -66,7 +137,9 @@ async function attachment(sessionDir: string, id: string, address: string, obser
       watcher.on('error', checkWriter);
     } catch { /* The interval also covers filesystems without watch support. */ }
     checkWriter();
-    return await interactiveAttachment(controller, run, verify, async ask => {
+    if (!controller.signal.aborted) await showProgress();
+    if (!ownsInput()) return 0;
+    return await interactiveAttachment(input, controller, run, verify, async ask => {
       await poll('approval', () => serviceGate(ask));
       await poll('verification', () => serviceChecks(session, ask, controller.signal, ownsInput));
     });
@@ -86,7 +159,8 @@ async function plainAttachment(session: Session, takeover = false): Promise<numb
 }
 async function viewAttachment(sessionDir: string, id: string, target: ViewerTarget, frontend?: Frontend): Promise<number> {
   try {
-    return await attachment(sessionDir, id, target.address, target.observe ?? true, signal => runViewer(target, frontend, target.observe, signal));
+    return await startViewerReporting(target, frontend, (controller, attach) =>
+      attachment(sessionDir, id, target.address, target.observe ?? true, attach, controller));
   } finally {
     await releaseViewerTarget(sessionDir, id);
   }
@@ -221,7 +295,7 @@ program.command('sessions')
   .action(async (options: Options) => {
     const dir = workspace(options);
     const items = await listSessions(options.all ? undefined : dir, process.env, hc, { all: Boolean(options.all) });
-    if (options.json) console.log(JSON.stringify(items, null, 2));
+    if (options.json) console.log(JSON.stringify(items.map(publicSessionSummary), null, 2));
     else if (!items.length) console.log(`No sessions found${options.all ? '' : ` for ${dir}`}; run dsq start`);
     else for (const session of items) {
       const status = session.live ? `live (${session.liveRoles.join(', ')})` : 'stopped';
@@ -277,7 +351,7 @@ program.command('dispatch')
     const session = existing(workspace(options), String(options.session));
     const timeout = timeoutMs(options.timeout);
     if (options.status !== undefined) {
-      console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc, timeout), null, 2));
+      console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc, timeout), diagnosticField, 2));
       return;
     }
     if (!options.role) throw new Error('Dispatch requires --role builder or --role reviewer');
@@ -286,7 +360,7 @@ program.command('dispatch')
       cli: options.cli as string | undefined, model: options.model as string | undefined,
       timeoutMs: timeout, noWait: options.wait === false, preflight: warnWorkerModel,
     }, hc);
-    console.log(JSON.stringify(assignment, null, 2));
+    console.log(JSON.stringify(assignment, diagnosticField, 2));
   });
 program.command('_view <sessionDir> <binding>', { hidden: true })
   .action(async (sessionDir: string, binding: string) => {
@@ -335,7 +409,7 @@ program.command('worker <action>')
           slot: options.slot === undefined ? undefined : slotNumber(options.slot),
         });
       }
-      console.log(JSON.stringify(terminals, null, 2));
+      printTerminals(terminals);
     }
   });
 program.command('status [session]')
@@ -350,37 +424,24 @@ program.command('status [session]')
     const dir = workspace(options);
     const sessions = options.all ? listStoredSessions(dir) : [existing(dir, id)];
     if (options.json) {
-      const statuses = sessions.map(localStatus);
+      const statuses = sessions.map(session => localStatus(session));
       console.log(JSON.stringify(options.all ? statuses : statuses[0], null, 2));
       return;
     }
     for (const session of sessions) {
-      console.log(renderStatus(localStatus(session), Boolean(options.details)));
+      const events = recentEvents(session);
+      console.log(renderStatus(localStatus(session, events), Boolean(options.details)));
       if (options.local) continue;
-      const runtime = await listRuntime(session, hc);
-      if (runtime) {
-        const providers = await Promise.all(Object.entries(runtime.providers).map(async ([key, provider]) => {
-          const [role, slot] = key.split('/');
-          const label = Object.values(runtime.views).find(view => view.role === role && view.slot === Number(slot))?.target.label
-            || roleDisplayLabel(session, role as RoleId, Number(slot));
-          try {
-            const terminal = await hc.getTerminal(provider.address);
-            return { role, slot: Number(slot), label, ...provider, state: terminal.state, status: terminal.status,
-              identityMatches: matchesProvider(session, runtime, key, provider, terminal) };
-          } catch (error) {
-            return { role, slot: Number(slot), label, ...provider, state: 'unavailable', error: String(error) };
-          }
-        }));
-        if (options.details) console.log(JSON.stringify({ ...runtime, providers }, null, 2));
-        else for (const provider of providers) {
-          const identity = 'identityMatches' in provider && provider.identityMatches === false ? ' (identity mismatch)' : '';
-          console.log(escapeTerminalText(`${provider.label} · ${provider.state}${identity}`));
-        }
-      }
+      const live = await probeLiveRoles(session);
+      console.log('Live (Core)\n' + live.lines.join('\n'));
       if (!options.details) continue;
-      console.log(JSON.stringify(await hc.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }), null, 2));
-      const events = path.join(session.dir, 'events.jsonl');
-      console.log(existsSync(events) ? readFileSync(events, 'utf8').trim().split('\n').slice(-8).join('\n') : 'No events');
+      if (live.error) { console.log(escapeTerminalText(live.error)); continue; }
+      if (live.runtime) console.log(JSON.stringify(live.runtime, diagnosticField, 2));
+      try {
+        printTerminals(await hc.listTerminals({ ds_ws: session.ws6, ds_session: session.sessionId }));
+      } catch (error) { console.log(coreDiagnostic(error)); }
+      const lines = events.slice(-8).map(event => JSON.stringify(event, diagnosticField));
+      console.log(escapeTerminalText(lines.join('\n') || 'No events'));
     }
   });
 program.command('stop [session]')
@@ -404,6 +465,7 @@ program.command('stop [session]')
 try {
   await program.parseAsync();
 } catch (error) {
-  console.error(`dsq: ${error instanceof Error ? error.message : String(error)}`);
+  const message = error instanceof HcError ? coreDiagnostic(error) : error instanceof Error ? error.message : String(error);
+  console.error(`dsq: ${message}`);
   process.exitCode = 1;
 }

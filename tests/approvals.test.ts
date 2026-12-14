@@ -6,7 +6,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { canonicalWorkspace, withStateLock } from '../src/config.js';
 import {
-  approvalOutcome, approvalStatus, approvedPlan, bindLightweight, confirmApproval, parsePlan, planTemplate, planSummary,
+  approvalOutcome, approvalStatus, approvedPlan, bindLightweight, inspectApprovals, confirmApproval, parsePlan, planTemplate, planSummary,
   previewApproval, requestApproval, returnForDiscussion, setApprovalWait,
   type Context, type Delivery, type Gate, type Plan,
 } from '../src/control/approvals.js';
@@ -414,4 +414,64 @@ test('Git plans cover the whole working tree and reject nested checkout aliases'
   assert.throws(() => parsePlan(JSON.stringify(plan)), /nested worktree/);
   const linked = { ...plan, workspace: sub, files: ['a.ts'] };
   assert.deepEqual(parsePlan(JSON.stringify(linked)), linked);
+});
+
+test('M4: switching between lightweight and standard previews compares approved inputs without model commands', t => {
+  const { ctx, approve, plan, write } = fixture(t);
+  approve('lightweight');
+  write(req, 'New requirement.\n');
+  const first = approve(1);
+  assert.match(first.summary, /01-requirements.md changed from .* at line 1/);
+  plan.files = ['src/b.ts'];
+  plan.roles.builder = { cli: 'custom', model: 'node private-option' };
+  ctx.roles.reviewer = { cli: 'custom', model: 'node saved-private-option' };
+  plan.checks[0].command = 'npm run build:all';
+  plan.checks.push({ id: 'extra', command: 'node --version' });
+  plan.review.required = false;
+  write('plan.json', JSON.stringify(plan));
+  const second = approve(2);
+  for (const change of [/files removed.*src\/a.ts/, /files added.*src\/b.ts/, /checks changed.*build/,
+    /checks added.*extra/, /roles.builder changed/, /Session role defaults.reviewer changed/, /review changed/]) {
+    assert.match(second.summary, change);
+  }
+  assert.doesNotMatch(second.summary, /First request|private-option/);
+  plan.checks.pop();
+  plan.review.required = true;
+  write('plan.json', JSON.stringify(plan));
+  assert.match(approve('lightweight').summary, /checks removed.*extra/);
+  write(design, 'Changed design.');
+  assert.equal(approvalStatus(ctx).gate2, false);
+  assert.throws(() => approvedPlan(ctx), /stale/);
+});
+
+test('M4: history ignores a damaged snapshot, detects every drift and never authorizes an old decision', t => {
+  const { ctx, approve, write, plan } = fixture(t);
+  approve(1);
+  const second = approve(2);
+  const inspect = () => inspectApprovals(ctx, () => undefined);
+  for (const name of [design, 'plan.json', 'Session role defaults']) {
+    const model = ctx.roles.builder.model;
+    if (name === design) write(name, 'Revision');
+    else if (name === 'plan.json') write(name, JSON.stringify({ ...plan, files: ['new.ts'] }));
+    else ctx.roles.builder.model = 'new';
+    const status = inspect();
+    assert.deepEqual(status.history.staleInputs, [name]);
+    assert.deepEqual(status.history.requiredGates, [2]);
+    assert.equal(status.approvals.gate1, true);
+    assert.equal(status.approvals.gate2, false);
+    write(design, 'Save atomically.\n');
+    write('plan.json', JSON.stringify(plan));
+    ctx.roles.builder.model = model;
+  }
+  write(req, 'Revision');
+  write('plan.json', '{');
+  assert.deepEqual(inspect().history.staleInputs, [req, 'plan.json']);
+  assert.equal(inspect().history.draftFiles, undefined);
+  write('control/request-' + second.id + '.json', '{}');
+  const broken = inspect();
+  assert.equal(broken.history.decisions.gate2, undefined);
+  assert.equal(broken.history.lastPlan, undefined);
+  assert.match(broken.problem!, /snapshot changed/);
+  assert.deepEqual(broken.history.requiredGates, [1, 2]);
+  assert.throws(() => approvedPlan(ctx), /snapshot/);
 });

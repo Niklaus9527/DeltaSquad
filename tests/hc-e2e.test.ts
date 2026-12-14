@@ -4,8 +4,10 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { planTemplate, requestApproval, confirmApproval } from '../src/control/approvals.js';
-import { join, delimiter } from 'node:path';
-import { HcClient, execSafe, modelFingerprint, resolveExecutable, workerName } from '../src/hc.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { join, delimiter, resolve } from 'node:path';
+import { HcClient, HcError, HcTargetError, execSafe, resolveExecutable, workerName } from '../src/hc.js';
+import { modelFingerprint } from '../src/shared/hash.js';
 import { canonicalWorkspace, writeGlobalConfig } from '../src/config.js';
 import { dispatchAssignment, initSession, listRuntime, reconcileRole, recoverAssignment, stopManagedRoles } from '../src/session.js';
 
@@ -16,7 +18,9 @@ const env: NodeJS.ProcessEnv = { ...process.env, HOME: scratch, USERPROFILE: scr
   XDG_DATA_HOME: join(scratch, 'data'), XDG_STATE_HOME: join(scratch, 'state'),
   XDG_RUNTIME_DIR: join(scratch, 'runtime'), APPDATA: join(scratch, 'roaming'),
   LOCALAPPDATA: join(scratch, 'local') };
-for (const key of ['HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_PARENT']) delete env[key];
+for (const key of ['HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_PARENT', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_WORKSPACE_ID',
+  'HERDR_SESSION', 'HERDR_APP_HOME', 'DELTASQUAD_ROLE', 'DELTASQUAD_SESSION_DIR', 'DELTASQUAD_ROLE_CONTRACT',
+  'DELTASQUAD_SLOT', 'DELTASQUAD_HANDOFF', 'DELTASQUAD_PROJECT_DIR']) delete env[key];
 for (const key of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR']) mkdirSync(env[key]!, { recursive: true, mode: 0o700 });
 const client = new HcClient(env);
 const addresses = new Set<string>();
@@ -181,6 +185,121 @@ test('M13 real hc: same-core restart repairs stale providers and preserves a liv
   addresses.delete(advisor.address); addresses.delete(recovered.address);
 });
 
+test('M1/M3 real hc: Advisor continuity is visible before writable, observer, transferred and restarted attachments',
+  { timeout: 120000 }, async t => {
+    if (process.platform === 'win32') { t.skip('Windows uses the text brief'); return; }
+    if (!resolveExecutable('hc')) {
+      assert.notEqual(process.env.DELTASQUAD_REQUIRE_REAL_HC, '1', 'required real hc binary is absent');
+      t.skip('hc binary absent'); return;
+    }
+    attempted = true;
+    const workspace = join(scratch, 'continuity');
+    mkdirSync(workspace);
+    const app = join(scratch, 'full-screen.cjs');
+    writeFileSync(app, `process.stdout.write('\\x1b[?1049h');
+      setInterval(() => process.stdout.write('\\x1b[2J\\x1b[HREADY advisor/1'), 100);`);
+    const advisorRole = { cli: 'custom', model: JSON.stringify(process.execPath) + ' ' + JSON.stringify(app) };
+    // Workers must accept input without emitting a receipt before removal.
+    const worker = { cli: 'custom', model: JSON.stringify(process.execPath) + ' -e "process.stdin.resume();setInterval(()=>{},1000)"' };
+    writeGlobalConfig({ version: 1, roles: { advisor: advisorRole, builder: worker, reviewer: worker } }, env);
+    const session = initSession(workspace, 'continuity', {}, env);
+    const options = { dsqCommand: 'dsq', env };
+    const advisor = await reconcileRole(session, 'advisor', 1, options, client);
+    addresses.add(advisor.address);
+    const plan = planTemplate(session);
+    plan.files = ['app.ts'];
+    plan.checks = [{ id: 'unit', command: 'npm test' }];
+    const files = ['01-requirements.md', '02-design.md', 'plan.json'];
+    for (const [index, body] of ['Restore search', 'Test before release', JSON.stringify(plan)].entries()) {
+      writeFileSync(join(session.dir, files[index]), body);
+    }
+    for (const gate of [1, 2] as const) {
+      const decision = confirmApproval(session, requestApproval(session, gate).id);
+      files.push('control/request-' + decision.id + '.json');
+    }
+    files.push('control/approvals.json');
+    const saved = () => files.map(file => readFileSync(join(session.dir, file)));
+    const original = saved();
+    const cli = resolve('dist/cli.js');
+    let serial = 0;
+    const open = async (...args: string[]) => {
+      const terminal = await client.runRole({ name: 'continuity-view-' + ++serial, cwd: workspace,
+        labels: {}, argv: [process.execPath, cli, ...args], env: {
+          HOME: scratch, HC_SESSION: env.HC_SESSION!, HC_SOCKET: env.HC_SOCKET!, HERDR_APP_HOME: join(scratch, 'app'),
+          XDG_CONFIG_HOME: env.XDG_CONFIG_HOME!, XDG_STATE_HOME: env.XDG_STATE_HOME!, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR!,
+          XDG_DATA_HOME: env.XDG_DATA_HOME!,
+        } });
+      const { address } = terminal;
+      addresses.add(address);
+      const visible = async (expected: string) => {
+        let screen = '';
+        const deadline = Date.now() + 10000;
+        do {
+          const read = await execSafe('hc', ['read', address], { env });
+          assert.ok(read.ok, read.stderr);
+          screen = read.stdout;
+          if (screen.includes(expected)) return screen;
+          await delay(100);
+        } while (Date.now() < deadline);
+        assert.fail('Missing ' + expected + ' in ' + screen);
+      };
+      const key = async (name: string) => {
+        const result = await execSafe('hc', ['keys', address, name], { env });
+        assert.ok(result.ok, result.stderr);
+      };
+      await visible('Continue to Advisor');
+      await delay(350);
+      const summary = await visible('View details');
+      for (const text of ['Persisted (offline)', 'Restore search', 'Assignments:', 'Changes:', 'Next:', 'Live (Core)', 'live']) {
+        assert.ok(summary.includes(text), summary);
+      }
+      assert.doesNotMatch(summary, /READY advisor|Approve and continue/);
+      return { terminal, summary, visible, key, async enter() { await key('enter'); await visible('READY advisor/1'); } };
+    };
+    const writable = await open('attach', session.sessionId);
+    const writer = (await listRuntime(session, client))!.writer!;
+    assert.ok(writer && !writer.revoked);
+    await writable.key('down');
+    await writable.visible('▸ View details');
+    await writable.key('enter');
+    await writable.visible('Show summary');
+    await writable.enter();
+    const observer = await open('attach', session.sessionId);
+    assert.equal((await listRuntime(session, client))!.writer?.id, writer.id);
+    await observer.enter();
+    const transfer = await open('attach', session.sessionId, '--write');
+    assert.notEqual((await listRuntime(session, client))!.writer?.id, writer.id);
+    await transfer.enter();
+    for (const { terminal } of [writable, observer, transfer]) {
+      await client.killAndRemove(terminal.address);
+      addresses.delete(terminal.address);
+    }
+    const before = await client.coreIdentity();
+    const restarted = await execSafe('hc', ['server', 'restart', '--json'], { env, timeout: 30000 });
+    assert.ok(restarted.ok, restarted.stderr);
+    assert.notEqual((await client.coreIdentity()).pid, before.pid);
+    const resumed = await open('resume', session.sessionId);
+    assert.match(resumed.summary, /Core restarted/);
+    await resumed.enter();
+    assert.deepEqual(saved(), original);
+    await client.killAndRemove(resumed.terminal.address);
+    addresses.delete(resumed.terminal.address);
+    const id = randomUUID();
+    writeFileSync(join(session.dir, 'handoffs/b1.md'), `assignment_id: ${id}\nrole: builder\nslot: 1\nfiles: ["app.ts"]\n`);
+    const task = await dispatchAssignment(session, 'builder', 1, { ...options, noWait: true }, client);
+    assert.equal(task.state, 'intent');
+    await client.killAndRemove(task.provider!.address);
+    const started = performance.now();
+    const unknown = await recoverAssignment(session, id, client, 60000);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 10000, `Recovery of a gone terminal took ${elapsed} ms with a 60 s timeout`);
+    assert.equal(unknown.state, 'dispatch_unknown');
+    assert.match(unknown.error!, /gone/);
+    await stopManagedRoles(session, client, true);
+    assert.equal((await listRuntime(session, client))!.assignments[id].state, 'interrupted');
+    addresses.delete(advisor.address);
+  });
+
 function externalHcFixture(code: string) {
   const root = mkdtempSync(join(scratch, 'external-hc-')), bin = join(root, 'bin');
   mkdirSync(bin);
@@ -294,4 +413,123 @@ else if(command==='get'){const code=Number(process.env.DSQ_GET_CODE);if(process.
     if (scenario.fails) await assert.rejects(client.listTerminals({}, true), scenario.fails);
     else assert.deepEqual(await client.listTerminals({}, true), []);
   });
+});
+
+test('SC-08: malformed Core JSON errors identify the operation without quoting the response', async () => {
+  const fixture = externalHcFixture(`const argv = ['private-argument'];
+    console.log(JSON.stringify({argv, foreground:{argv}}).slice(0,-1));`);
+  await assert.rejects(new HcClient(fixture.env).getTerminal('t1'), { message: 'hc get returned invalid JSON' });
+});
+
+test('SC-12: Core decoding rejects conflicting addresses and non-string cwd values', async () => {
+  const f = externalHcFixture(`console.log(JSON.stringify({address:'t2',terminal:{address:process.argv.at(-1),cwd:[process.cwd()]}}));`);
+  const hc = new HcClient(f.env);
+  await assert.rejects(hc.getTerminal('t1'), /unverifiable terminal identity/);
+  const row = await hc.getTerminal('t2');
+  assert.equal(row.address, 't2');
+  assert.equal(row.cwd, '');
+});
+
+test('Core validates label maps before matching terminals or confirming absence', async () => {
+  const f = externalHcFixture(`const row = JSON.parse(process.env.DSQ_REPLY);
+    console.log(JSON.stringify(process.argv[2] === 'get' && Array.isArray(row) ? { address: 't1' } : row));`);
+  const reply = (row: unknown) => new HcClient({ ...f.env, DSQ_REPLY: JSON.stringify(row) });
+  const address = 't1';
+  for (const labels of [null, 42, [], 'text', { ds_instance: 17 }, { ds_slot: null }, { ds_role: {} }]) {
+    const row = { address, labels };
+    await assert.rejects(reply(row).getTerminal(address), HcTargetError);
+    await assert.rejects(reply([{ terminal: row }]).listTerminals({}, true, { confirmAbsence: true }), HcTargetError);
+  }
+  const labels = { ds_slot: '1', ds_role: 'builder' };
+  const terminal = { address, labels };
+  await assert.rejects(reply({ labels: { ds_slot: 1 }, terminal }).getTerminal(address), HcTargetError);
+  assert.deepEqual((await reply({ labels, terminal }).getTerminal(address)).labels, labels);
+  assert.deepEqual((await reply({ address }).getTerminal(address)).labels, {});
+});
+
+test('SC-12: only an omitted address can fall back to the terminal id', async () => {
+  const f = externalHcFixture(`const row = { id: 't2' };
+    console.log(JSON.stringify(process.argv[2] === 'ls' ? [{...row, address:null}] : row));`);
+  const hc = new HcClient(f.env);
+  assert.equal((await hc.getTerminal('t2')).address, 't2');
+  await assert.rejects(hc.listTerminals({}, true, { confirmAbsence: true }), /unverifiable terminal identity/);
+});
+
+test('SC-12: losing a listed instance during enrichment cannot confirm absence', async () => {
+  const f = externalHcFixture(`const address = 't2';
+    if (process.argv[2] === 'ls') console.log(JSON.stringify([{address,labels:{ds_instance:'saved'}}]));
+    else if (process.env.DSQ_TEST_LOST) {
+      console.error(JSON.stringify({error:{kind:'not_found'}}));
+      process.exitCode = 3;
+    } else console.log(JSON.stringify({address,labels:{ds_instance:'different'}}));`);
+  for (const lost of ['', '1']) {
+    const hc = new HcClient({ ...f.env, DSQ_TEST_LOST: lost });
+    const filter = { ds_instance: 'saved' };
+    assert.deepEqual(await hc.listTerminals(filter, true), []);
+    await assert.rejects(hc.listTerminals(filter, true, { confirmAbsence: true }), /unverifiable terminal identity/);
+  }
+});
+
+test('SC-08: Core cleanup and protocol errors keep reasons without terminal payloads', async () => {
+  const canary = 'private-' + randomUUID();
+  const f = externalHcFixture(`const argv = [${JSON.stringify(canary)}];
+    const row = { argv, foreground: { argv }, env: { SECRET: argv[0] } };
+    console.error(JSON.stringify({ error: { kind: 'permission_denied', message: 'cannot use ' + JSON.stringify(row) } }));
+    if (process.argv[2] === 'rm') console.log('partial ' + JSON.stringify(row).slice(0, -1));
+    else console.log(JSON.stringify(row));
+    process.exitCode = 7;`);
+  const hc = new HcClient(f.env);
+  await assert.rejects(hc.getTerminal('t1'), (error: Error & { result?: { stdout: string } }) => {
+    assert.match(error.message, /get failed \(7\).*permission_denied/);
+    assert.equal(error.message.includes(canary), false);
+    assert.ok(error.result?.stdout.includes(canary), 'raw protocol data remains available to the client');
+    return true;
+  });
+  await assert.rejects(hc.killAndRemove('t1'), (error: Error) => {
+    assert.match(error.message, /kill.*permission_denied[\s\S]*rm.*permission_denied/);
+    assert.equal(error.message.includes(canary), false);
+    return true;
+  });
+});
+
+test('SC-08: silent failures cannot reconstruct a command from the child arguments', async () => {
+  const argument = 'private-' + randomUUID();
+  const result = await execSafe(process.execPath, ['-e', 'process.exit(7)', argument]);
+  assert.equal(result.code, 7);
+  assert.equal(result.ok, false);
+  assert.equal(result.stderr.includes(argument), false);
+  const error = new HcError('run', result);
+  assert.match(error.message, /hc run failed \(7\)/);
+  assert.equal(error.message.includes(argument), false);
+});
+
+test('SC-08: launch errors expose only known categories, including when serialized', () => {
+  const privateValue = 'secret_argument';
+  for (const kind of ['unavailable', privateValue]) {
+    const echo = JSON.stringify({ error: { kind, message: privateValue } });
+    for (const [stdout, stderr] of [[echo, privateValue], [privateValue, echo]]) {
+      const error = new HcError('run', { ok: false, code: 7, stdout, stderr });
+      assert.ok(!(String(error) + JSON.stringify(error)).includes(privateValue));
+      assert.equal(error.message.includes('unavailable'), kind === 'unavailable');
+    }
+  }
+});
+
+test('SC-08: diagnostics consider both streams before retaining any free text', () => {
+  const argument = 'private-' + randomUUID();
+  const echo = 'cannot use ' + argument;
+  for (const payload of [
+    JSON.stringify({ argv: [argument] }),
+    JSON.stringify({ terminal: { foreground: { argv: [argument] } } }),
+    'truncated {"env":{"SECRET":"' + argument,
+    JSON.stringify({ error: { kind: 'unavailable', message: JSON.stringify({ argv: [argument] }) } }),
+  ]) {
+    for (const [stdout, stderr] of [[payload, echo], [echo, payload]]) {
+      const error = new HcError('get', { ok: false, code: 7, stdout, stderr });
+      assert.equal(error.message.includes(argument), false);
+      if (payload.includes('unavailable')) assert.match(error.message, /unavailable/);
+    }
+  }
+  const result = { ok: false, code: 7, stdout: 'check transport', stderr: 'socket unavailable' };
+  assert.match(new HcError('get', result).message, /socket unavailable[\s\S]*check transport/);
 });

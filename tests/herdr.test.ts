@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { HcClient, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, isTerminalNotFound } from '../src/hc.js';
+import { HcClient, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, startViewerReporting, isTerminalNotFound } from '../src/hc.js';
+import { initSession, claimSessionWriter, releaseSessionWriter, isSessionWriter } from '../src/session.js';
+import { writeGlobalConfig } from '../src/config.js';
 
 const root = mkdtempSync(path.join(tmpdir(), 'dsq-ui-unit-'));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -36,8 +38,14 @@ if(a[1]===state.tuiErrorAt){
 console.error(state.tuiRaw||JSON.stringify({id:state.tuiResponseId||('cli:pane:'+a[1].replace('-','_')),error:{code:state.tuiCode,message:'pane_not_found diagnostic context'}}));
 if(state.tuiConflict)output({id:'cli:pane:get',error:{code:'permission_denied'}});
 process.exitCode=state.tuiExit||1;
-}else if(a[0]==='pane'&&a[1]==='get')output({result:{pane:{pane_id:'pane-own',workspace_id:'workspace-own',tab_id:'tab-own',terminal_id:state.tuiForeign?'term-other':'term-own'}}});
-else if(a[0]==='pane'&&a[1]==='process-info')output({result:{process_info:{foreground_processes:[{pid:state.foregroundPid,argv:state.viewerArgv}]}}});
+}else if(a[0]==='tab'&&a[1]==='create')output({result:{root_pane:{pane_id:'pane-own',workspace_id:'workspace-own',tab_id:'tab-own',terminal_id:'term-own'}}});
+else if(a[1]==='report-agent'){state.agent=a[a.indexOf('--agent')+1];output({ok:true});}
+else if(a[1]==='report-metadata'){state.display=a[a.indexOf('--display-agent')+1];output({ok:true});}
+else if(a[1]==='release-agent'){delete state.agent;output({ok:true});}
+else if(a[0]==='pane'&&a[1]==='get')output({result:{pane:{pane_id:'pane-own',workspace_id:'workspace-own',tab_id:'tab-own',
+  agent:state.agent,display_agent:state.display,terminal_id:state.tuiForeign?'term-other':'term-own'}}});
+else if(a[0]==='pane'&&a[1]==='process-info')output({result:{process_info:{shell_pid:12,
+  foreground_processes:[{pid:12,name:'sh'},{pid:state.foregroundPid,argv:state.viewerArgv}]}}});
 else output({ok:true});
 }
 // The parent polls this file while the attach subprocess is running.
@@ -178,20 +186,29 @@ test('aborting a view detaches its own attach subprocess', async () => {
   assert.equal(calls.filter(args => ['kill', 'rm', 'server'].includes(args[1])).length, 0);
 });
 
-test('viewer accepts a restarted PID and checks core identity once during healthy polling', { timeout: 10000 }, async () => {
+test('viewer accepts a restarted PID and checks core identity once during healthy polling', { timeout: 20000 }, async () => {
   const f = fixture();
   const previousPath = process.env.PATH;
   const signal = new AbortController();
   process.env.PATH = f.env.PATH;
-  const timer = setTimeout(() => signal.abort(), 1600);
+  // Slow process startup must not consume the polling window. Require a
+  // provider check after the attach subprocess actually starts.
+  const timer = setTimeout(() => signal.abort(), 15000);
+  const polled = (calls: string[][]) => {
+    const attached = calls.findIndex(args => args[1] === 'attach');
+    return attached >= 0 && calls.slice(attached + 1).some(args => args[1] === 'get');
+  };
+  const watcher = setInterval(() => { if (polled(f.read().calls)) signal.abort(); }, 50);
   try {
     const context = { kind: 'tui' as const, endpoint: path.join(root, 'private.sock'),
       container: 'workspace-own', caller: 'pane-own' };
     assert.equal(await runViewer({ address: 't-view', instance: 'own', core: 'core-own/pid-7' }, context, true, signal.signal), 0);
     const calls: string[][] = f.read().calls;
+    assert.ok(polled(calls), 'viewer polls while attached');
     assert.ok(calls.filter(args => args[1] === 'get').length >= 2, 'viewer polls the provider');
     assert.equal(calls.filter(args => args[1] === 'server').length, 1, 'healthy polling reuses the startup core attestation');
   } finally {
+    clearInterval(watcher);
     clearTimeout(timer);
     signal.abort();
     if (previousPath === undefined) delete process.env.PATH;
@@ -275,5 +292,58 @@ test('a persistent core receives the new client tool PATH without receiving clie
     const stopped = await execSafe(core, ['server', 'stop'], { env: initial, timeout: 20000 });
     assert.equal(stopped.ok, true, stopped.stderr);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SC-06: managed TUI readiness and writer survive a long recovery panel before attachment', { timeout: 30000 }, async () => {
+  const f = fixture();
+  const dir = path.dirname(f.stateFile);
+  const env: NodeJS.ProcessEnv = { ...f.env, XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_STATE_HOME: path.join(dir, 'state'),
+    APPDATA: path.join(dir, 'config'), LOCALAPPDATA: path.join(dir, 'state') };
+  const role = { cli: 'custom', model: 'node -e "0"' };
+  writeGlobalConfig({ version: 1, roles: { advisor: role, builder: role, reviewer: role } }, env);
+  const session = initSession(dir, 'recovery', {}, env);
+  const hc = new HcClient(env);
+  const lease = await claimSessionWriter(session, hc);
+  const context = { kind: 'tui' as const, endpoint: path.join(dir, 'private.sock'), container: 'workspace-own', caller: 'pane-own' };
+  const target = { address: 't-view', instance: 'own', core: 'core-own/pid-42', observe: false,
+    marker: 'dsq-' + lease.id, label: 'α Advisor · recovery' };
+  const argv = [process.execPath, 'view.js', '_view-env'];
+  writeFileSync(f.stateFile, JSON.stringify({ ...f.read(), viewerArgv: argv }));
+  const previousPath = process.env.PATH;
+  process.env.PATH = env.PATH;
+  try {
+    const code = await startViewerReporting(target, context, async (controller, attach) => {
+      const ready = f.read();
+      assert.equal(ready.agent, 'dsq');
+      assert.equal(ready.display, target.label);
+      const view = await createView(context, { label: target.label, marker: target.marker, argv }, env);
+      assert.equal(view.managed, true);
+      await new Promise(resolve => setTimeout(resolve, 11500));
+      assert.equal(isSessionWriter(session.dir, lease.id), true);
+      assert.equal(f.read().agent, 'dsq');
+      const calls: string[][] = f.read().calls;
+      assert.ok(calls.filter(args => args[1] === 'get').length > 1);
+      assert.ok(!calls.some(args => args[1] === 'attach' || args.includes('release-agent')));
+      const running = attach(controller.signal);
+      try {
+        const deadline = Date.now() + 5000;
+        while (!f.read().calls.some((args: string[]) => args[1] === 'attach')) {
+          assert.ok(Date.now() < deadline, 'Advisor attach did not start');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      } finally { controller.abort(); }
+      return running;
+    });
+    assert.equal(code, 0);
+    const calls: string[][] = f.read().calls;
+    assert.deepEqual(calls.filter(args => args[1] === 'attach'), [['hc', 'attach', target.address]]);
+    for (const operation of ['report-agent', 'report-metadata', 'release-agent']) {
+      assert.equal(calls.filter(args => args.includes(operation)).length, 1);
+    }
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    await releaseSessionWriter(session, lease.id, hc);
   }
 });

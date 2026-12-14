@@ -15,9 +15,20 @@ export interface Snapshot {
   files: Record<string, string>;
 }
 
+function fileKey(file: string) {
+  return process.platform === 'win32' ? file.replaceAll('\\', '/').toLowerCase() : file;
+}
+
+export function explicitPaths(files: string[]) {
+  return files.map(fileKey).sort();
+}
+
 // Both the worktree and the index may already be dirty before the first assignment.
 // Hash the logical index, not the index file (its timestamp cache changes on read).
-function gitMetadata(workspace: string, names: Set<string>): Snapshot['git'] {
+function scanWorkspace(workspace: string, visible: (name: string) => void): Snapshot['git'] {
+  if (canonicalWorkspace(workspace) !== workspace || !lstatSync(workspace).isDirectory()) {
+    throw new Error('The approved workspace has changed');
+  }
   const root = worktreeRoot(workspace);
   if (!root) return;
   if (root !== workspace) throw new Error('Capture requires the full Git worktree root: ' + root);
@@ -45,12 +56,12 @@ function gitMetadata(workspace: string, names: Set<string>): Snapshot['git'] {
     if (split < 0) throw new Error('Malformed Git index');
     const file = row.slice(split + 1);
     if (row.startsWith('160000 ')) submodules.push(file);
-    else names.add(file);
+    else visible(file);
   }
   for (const name of read(['ls-files', '--others', '--exclude-standard', '-z']).split('\0')) {
     if (!name) continue;
     if (name.endsWith('/')) submodules.push(name.slice(0, -1));
-    else names.add(name);
+    else visible(name);
   }
   return { head, branch, index: sha256(staged), submodules };
 }
@@ -94,23 +105,32 @@ export function fileHash(file: string, buffer = Buffer.allocUnsafe(64 * 1024)): 
   } finally { closeSync(descriptor); }
 }
 
-export function snapshot(workspace: string, files: string[]): Snapshot {
-  if (canonicalWorkspace(workspace) !== workspace || !lstatSync(workspace).isDirectory()) {
-    throw new Error('The approved workspace has changed');
-  }
-  const names = new Set(files.map(file => file.split(path.sep).join('/')));
-  const git = gitMetadata(workspace, names);
+function hashFiles(workspace: string, names: Set<string>): Snapshot['files'] {
   const entries = new Map<string, string>();
   const buffer = Buffer.allocUnsafe(64 * 1024);
   for (const relative of [...names].sort()) {
     const absolute = localPath(workspace, relative);
     const entry = lstatSync(absolute, { throwIfNoEntry: false });
     if (!entry) continue;
-    const name = process.platform === 'win32' ? relative.toLowerCase() : relative;
     const digest = entry.isSymbolicLink() ? sha256(readlinkSync(absolute, { encoding: 'buffer' })) : fileHash(absolute, buffer);
-    entries.set(name, `${entry.mode}:${digest}`);
+    entries.set(fileKey(relative), `${entry.mode}:${digest}`);
   }
-  return { workspace, git, files: Object.fromEntries(entries) };
+  return Object.fromEntries(entries);
+}
+
+export function snapshot(workspace: string, files: string[]): Snapshot {
+  const names = new Set(files.map(file => file.split(path.sep).join('/')));
+  const git = scanWorkspace(workspace, name => names.add(name));
+  return { workspace, git, files: hashFiles(workspace, names) };
+}
+
+// Git already covers visible paths, including files added after the baseline.
+// Seed only unseen explicit paths so expanding scope cannot erase a change.
+export function baselineAdditions(base: Snapshot, added: string[]) {
+  const names = new Set(added.filter(name => !Object.hasOwn(base.files, name)));
+  const git = scanWorkspace(base.workspace, name => names.delete(fileKey(name)));
+  if (!!git !== !!base.git) throw new Error('Workspace Git status changed after the initial baseline');
+  return hashFiles(base.workspace, names);
 }
 
 export function compareSnapshots(before: Snapshot, after: Snapshot, allowed: string[]) {
@@ -121,15 +141,17 @@ export function compareSnapshots(before: Snapshot, after: Snapshot, allowed: str
     before: Object.hasOwn(before.files, file) ? before.files[file] : null,
     after: Object.hasOwn(after.files, file) ? after.files[file] : null,
   }));
-  const permitted = new Set(allowed.map(file => process.platform === 'win32' ? file.replaceAll('\\', '/').toLowerCase() : file));
+  const permitted = new Set(allowed.map(fileKey));
   const outside = changed.filter(file => !permitted.has(file));
   const issues: string[] = [];
   if (before.workspace !== after.workspace) issues.push('Workspace changed');
-  if (before.git?.head !== after.git?.head || before.git?.branch !== after.git?.branch) issues.push('Git HEAD or branch changed');
-  if (before.git?.index !== after.git?.index) issues.push('Git index changed');
+  const gitDrift: string[] = [];
+  if (before.git?.head !== after.git?.head || before.git?.branch !== after.git?.branch) gitDrift.push('Git HEAD or branch changed');
+  if (before.git?.index !== after.git?.index) gitDrift.push('Git index changed');
   if (JSON.stringify(before.git?.submodules) !== JSON.stringify(after.git?.submodules)) {
-    issues.push('Git submodules or nested repositories changed');
+    gitDrift.push('Git submodules or nested repositories changed');
   }
+  issues.push(...gitDrift);
   if (outside.length) issues.push(`Changes outside approved scope: ${JSON.stringify(outside)}`);
-  return { changed, changes, outside, issues };
+  return { changed, changes, outside, gitDrift, issues };
 }

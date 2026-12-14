@@ -42,9 +42,38 @@ structured summaries across workspaces. `dsq status --all` and `dsq stop --all`
 cover sessions in the selected workspace only. For those two commands, choose
 either a name or `--all`. Without either, they select the latest session there.
 
+In `sessions --json`, a custom command appears as a `sha256-` fingerprint in
+the role's `model` field. Ordinary model IDs remain visible.
+
 Listings and batch stops cover sessions using the current role schema.
 If the latest session uses an earlier schema, specify a current session
 by name. Use the original version to open the older session.
+
+### Read the recovery brief
+
+In v0.9.0, `attach` (including observation and `--write`), `resume`,
+`start <existing>` and `start --last` show existing progress before opening
+the Advisor terminal. On interactive POSIX terminals, press Enter to continue.
+Esc also continues, but can pause the next [decision](troubleshooting.md#an-approval-is-missing-or-stale)
+if the terminal input is ambiguous. Choose **View details** with ↑ or ↓ and Enter.
+Use ← and → for pages. The panel cannot approve a request or run a check.
+Windows and non-TTY callers receive a text brief. Empty sessions skip it.
+
+`status` separates **Persisted (offline)** from **Live (Core)**. The latter
+reports live, finished or unavailable roles, identity mismatches or an
+unreachable Core. Both `--local` and `--json` omit the live probe.
+The JSON `continuity` object adds the following to v0.8.0 status.
+
+| Field | What to inspect |
+| --- | --- |
+| `confirmed` | Last decisions with timestamps and active flags, requirements excerpt and previous scope |
+| `completed` | Assignment counts, last candidate, checks and reviews |
+| `changes` | Changed inputs, plan differences, required gates, workspace and Git drift, stale evidence, findings, incomplete stops and recent Core restarts |
+| `next` | Immediate action and who should take it |
+
+History remains visible when authorization expires. Use current `approvals`
+and `delivery` for dispatch and acceptance. Restart detection uses a bounded
+tail of the session event log, so older restarts can drop out of the brief.
 
 Both local status modes can read the worktree, Git metadata, logs and reports.
 In JSON, check `dir` for the session directory, `approvals.pending.id` for a
@@ -115,6 +144,11 @@ address individual Builder or Reviewer slots. Specify
 | `dsq worker list --session feature-search` | List workers as JSON. Filter by `--role`, `--slot` or both. |
 | `dsq worker start --session feature-search --role reviewer --slot 1` | Prepare a waiting worker. Defaults are `builder` and slot `1`. |
 | `dsq worker stop --session feature-search --role reviewer --slot 1` | Stop the specified worker. Omitting both filters targets every worker in the session. |
+
+`worker list` and `worker stop` return the same JSON fields as the terminal
+list in `status --details`. Each entry includes the address, state, working
+directory, DSQ labels and status when available. Process arguments and
+environment variables stay private.
 
 Slots range from 1 to 99 per role. To prepare several workers at startup, use
 `dsq start feature-search --with builder=1,reviewer=1`. Each count allocates
@@ -192,7 +226,9 @@ wait is 600 seconds. Set `DELTASQUAD_DISPATCH_TIMEOUT_MS` in milliseconds or
 use `--timeout <seconds>` with a positive integer for a single call.
 `--no-wait` sends once and returns. Use `--status` with the original UUID
 to collect immediately, or add `--timeout <seconds>` to wait for the reply.
-Recovery needs no role and never sends another assignment.
+Recovery needs no role and never sends another assignment. It checks saved
+receipts first. A missing or reused terminal ends the wait immediately,
+even with `--timeout`. The assignment stays reserved without a final receipt.
 Inspect the returned JSON `state` before acting on the result.
 An earlier UUID remains recoverable when documents or approvals change.
 See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
@@ -230,6 +266,11 @@ read the Advisor's `retrospective.md` and run
 Type `APPROVE` to authorize further repairs. Open findings remain in effect.
 
 ## Stop a task
+
+An explicit stop first collects any available receipt from disk or a verified
+terminal. It checks identity again before cleanup. Only unresolved assignments
+are interrupted. A failed stop leaves the stop guard active. Correct the
+problem and retry the same stop.
 
 Check `dsq status feature-search` first. Stopping a worker can interrupt
 unfinished work. Closing a viewer leaves the underlying role running.

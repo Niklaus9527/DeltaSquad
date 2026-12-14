@@ -1,10 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, canonicalWorkspace, roleIds, withStateLock, type RoleId } from '../config.js';
-import { HcClient, formatCoreIdentity, isTerminalNotFound, type Terminal } from '../hc.js';
+import { HcClient, HcResponseError, HcTargetError, formatCoreIdentity, isTerminalNotFound, type Terminal } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
 import { isSlotNumber } from '../shared/validation.js';
-import type { Runtime, RuntimeHc, Session, ProviderRecord } from './types.js';
+import type { Runtime, RuntimeHc, Session, ProviderRecord, TerminalIdentity } from './types.js';
 import { appendEvent, isLive } from './store.js';
 
 export const runtimePath = (session: Session) => path.join(session.dir, 'runtime.json');
@@ -41,12 +41,10 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
     if (prior.coreId === liveCore.id && prior.corePid !== liveCore.pid) {
       for (const [key, record] of Object.entries(prior.providers)) {
         if (record.phase !== 'running' || hasUnresolved(prior, record)) continue;
-        try {
-          if (isLive(await verifyProvider(session, hc, prior, key, record, true))) continue;
-        } catch (error) {
-          if (!isTerminalNotFound(error) && !String(error).includes('Provider ownership or liveness mismatch')) throw error;
-        }
-        stale.set(key, record.instance);
+        const result = await inspectProvider(session, hc, prior, key, record);
+        // An invalid response cannot establish that a provider became stale.
+        if (result.kind === 'identity_mismatch' && result.error) throw result.error;
+        if (result.kind !== 'match' || !result.live) stale.set(key, record.instance);
       }
     }
   }
@@ -101,21 +99,118 @@ export function roleLabels(session: Session, runtime: Runtime, key: string, reco
   const labels = { ds_ws: session.ws6, ds_session: session.sessionId, ds_role: role, ds_slot: slot, ds_cli: record.cli, ds_model: record.model };
   return record.legacy ? labels : { ...labels, ds_project: runtime.project, ds_instance: record.instance };
 }
-export function terminalProof(terminal: Terminal): string {
+export function tryTerminalIdentity(terminal: Terminal): TerminalIdentity | undefined {
+  const { id, pid, created_ms, created_at, started_at } = terminal;
+  const identity: TerminalIdentity = {};
+  if ((typeof id === 'string' && id.trim()) || (typeof id === 'number' && Number.isSafeInteger(id))) identity.id = id;
+  if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) identity.pid = pid;
+  if (typeof created_ms === 'number' && Number.isSafeInteger(created_ms)) identity.created_ms = created_ms;
+  if (typeof created_at === 'string' && Number.isFinite(Date.parse(created_at))) identity.created_at = created_at;
+  if (typeof started_at === 'string' && Number.isFinite(Date.parse(started_at))) identity.started_at = started_at;
+  return Object.keys(identity).length ? identity : undefined;
+}
+// An absent creation time is optional. A conflict within one response (null)
+// cannot prove either ownership or replacement. Check every supplied field
+// before comparing the resulting instant, even when Core switches formats.
+function creationTime(identity: TerminalIdentity): number | undefined | null {
+  const { created_ms, created_at, started_at } = identity;
+  const created = created_at === undefined ? undefined : Date.parse(created_at);
+  const started = started_at === undefined ? undefined : Date.parse(started_at);
+  const time = created_ms ?? created ?? started;
+  if ((created_ms !== undefined && created_ms !== time) || (created !== undefined && created !== time)
+    || (started !== undefined && started !== time)) return null;
+  return time;
+}
+function differentProcess(saved: TerminalIdentity, current: TerminalIdentity) {
+  return (saved.id !== undefined && current.id !== undefined && String(saved.id) !== String(current.id))
+    || (saved.pid !== undefined && current.pid !== undefined && saved.pid !== current.pid);
+}
+function contradictsIdentity(saved: TerminalIdentity, current: TerminalIdentity) {
+  const before = creationTime(saved), after = creationTime(current);
+  if (before === null || after === null) return false;
+  if (differentProcess(saved, current)) return true;
+  if (before === undefined || after === undefined || before === after) return false;
+  // A whole-second timestamp may just be a truncated copy of the other one.
+  return (before % 1000 !== 0 && after % 1000 !== 0) || Math.floor(before / 1000) !== Math.floor(after / 1000);
+}
+export function tryTerminalProof(terminal: Terminal): string | undefined {
   const stable = { id: terminal.id, pid: terminal.pid, created_ms: terminal.created_ms, created_at: terminal.created_at, started_at: terminal.started_at };
-  if (!stable.created_ms && !stable.created_at && !stable.started_at) throw new Error('Legacy terminal lacks stable creation identity');
+  if (!stable.created_ms && !stable.created_at && !stable.started_at) return;
   return sha256(JSON.stringify(stable));
 }
+export function terminalProof(terminal: Terminal): string {
+  const proof = tryTerminalProof(terminal);
+  if (!proof) throw new Error('Legacy terminal lacks stable creation identity');
+  return proof;
+}
 export function matchesProvider(session: Session, runtime: Runtime, key: string, record: ProviderRecord, terminal: Terminal): boolean {
-  return Object.entries(roleLabels(session, runtime, key, record)).every(([k, value]) => terminal.labels[k] === value)
-    && canonicalWorkspace(terminal.cwd) === record.cwd && (!record.legacy || terminalProof(terminal) === record.proof);
+  if (terminal.address !== record.address || typeof terminal.cwd !== 'string'
+    || !terminal.cwd.length || !path.isAbsolute(terminal.cwd)) return false;
+  if (!Object.entries(roleLabels(session, runtime, key, record)).every(([k, value]) => terminal.labels[k] === value)
+    || canonicalWorkspace(terminal.cwd) !== record.cwd) return false;
+  const current = tryTerminalIdentity(terminal) ?? {};
+  const after = creationTime(current);
+  if (after === null) return false;
+  if (record.legacy || !record.identity) {
+    return record.proof !== undefined ? tryTerminalProof(terminal) === record.proof : !record.legacy;
+  }
+  const before = creationTime(record.identity);
+  if (before === null || differentProcess(record.identity, current)) return false;
+  if (before !== undefined) return before === after;
+  return record.proof === undefined || tryTerminalProof(terminal) === record.proof;
+}
+
+// An address is reusable. A failed label match alone tells us nothing about
+// the original instance. Transport errors must escape both probes for retry.
+export async function inspectProvider(session: Session, hc: RuntimeHc, runtime: Runtime, key: string, record: ProviderRecord) {
+  const [role, slot] = key.split('/');
+  const identity = { ds_ws: session.ws6, ds_session: session.sessionId, ds_role: role, ds_slot: slot };
+  const entries = Object.entries(identity);
+  const sameSlot = (row: Terminal) => entries.every(([name, value]) => row.labels[name] === value);
+  // Apply one ownership rule to the direct get and every enriched search
+  // result. A different instance label alone cannot clear a reservation.
+  function foreign(row: Terminal, listed?: Terminal): boolean {
+    const labels = row.labels;
+    if ((!record.legacy && labels.ds_instance === record.instance) || sameSlot(row) || (listed && sameSlot(listed))) return false;
+    const current = tryTerminalIdentity(row) ?? {};
+    if (creationTime(current) === null || (record.proof && !tryTerminalProof(row))) return false;
+    if (record.identity && contradictsIdentity(record.identity, current)) return true;
+    return !record.proof && !record.legacy && !!labels.ds_instance?.trim()
+      && entries.some(([name, value]) => labels[name]?.trim() && labels[name] !== value);
+  }
+  const mismatch = (error?: HcTargetError | HcResponseError) => ({ kind: 'identity_mismatch', error } as const);
+  const confirmLoss = async (loss: { kind: 'gone'; error: unknown } | { kind: 'reused_address' }) => {
+    const filters = record.legacy ? identity : { ds_instance: record.instance };
+    try {
+      const rows = await hc.listTerminals(filters, true, { confirmAbsence: true, canExclude: foreign });
+      return rows.length === 0 ? loss : mismatch();
+    } catch (error) {
+      if (error instanceof HcTargetError || error instanceof HcResponseError) return mismatch(error);
+      throw error;
+    }
+  };
+  let terminal: Terminal;
+  try { terminal = await hc.getTerminal(record.address); }
+  catch (error) {
+    if (error instanceof HcTargetError) return mismatch(error);
+    if (!isTerminalNotFound(error)) throw error;
+    return confirmLoss({ kind: 'gone', error });
+  }
+  // A response for a different address proves nothing about this target,
+  // even if its labels and creation metadata identify a foreign process.
+  if (terminal.address !== record.address) return mismatch(new HcTargetError());
+  if (matchesProvider(session, runtime, key, record, terminal)) {
+    return { kind: 'match', terminal, live: isLive(terminal) } as const;
+  }
+  return foreign(terminal) ? confirmLoss({ kind: 'reused_address' }) : mismatch();
 }
 export async function verifyProvider(session: Session, hc: RuntimeHc, runtime: Runtime, key: string, record: ProviderRecord, allowFinished = false): Promise<Terminal> {
-  const terminal = await hc.getTerminal(record.address);
-  if (!matchesProvider(session, runtime, key, record, terminal) || (!allowFinished && !isLive(terminal))) {
+  const result = await inspectProvider(session, hc, runtime, key, record);
+  if (result.kind === 'gone') throw result.error;
+  if (result.kind !== 'match' || (!allowFinished && !result.live)) {
     throw new Error(`Provider ownership or liveness mismatch: ${key}`);
   }
-  return terminal;
+  return result.terminal;
 }
 export function processExists(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;

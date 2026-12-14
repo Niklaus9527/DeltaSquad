@@ -82,6 +82,16 @@ acceptance still apply.
 | Return to the Advisor | `dsq resume feature-search` |
 | Stop all roles for this task | `dsq stop feature-search --include-advisor` |
 
+In v0.9.0, use `dsq attach feature-search` while the Advisor is live or
+`dsq resume feature-search` after a restart. The read-only brief separates
+**Persisted (offline)** decisions, work, changes and next steps from
+**Live (Core)** roles. Press Enter to continue or choose **View details**.
+This works with v0.8.0 sessions.
+
+If the scope changes, [check which decisions need renewal](docs/workflow.md#change-an-existing-task).
+For a missing reply, [recover the original UUID](docs/troubleshooting.md#an-assignment-timed-out)
+before assigning more work.
+
 Closing a view leaves the session running. Records live outside your repository.
 Write access depends on the tools and environment. Inspect the diff and original
 outputs before accepting. Commits, pushes and releases need separate permission.

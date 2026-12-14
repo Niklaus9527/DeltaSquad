@@ -34,6 +34,13 @@ export interface RuntimeHc extends HcApi {
   waitForOutput?(address: string, timeoutMs: number): Promise<void>;
   readOutput(address: string): Promise<string>;
 }
+export interface TerminalIdentity {
+  id?: string | number;
+  pid?: number;
+  created_ms?: number;
+  created_at?: string;
+  started_at?: string;
+}
 export interface ProviderRecord {
   address: string;
   instance: string;
@@ -46,6 +53,7 @@ export interface ProviderRecord {
   phase: 'starting' | 'running' | 'stopping';
   legacy?: boolean;
   proof?: string;
+  identity?: TerminalIdentity;
 }
 export interface Assignment {
   id: string;

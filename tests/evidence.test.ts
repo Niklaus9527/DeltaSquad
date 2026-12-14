@@ -173,8 +173,36 @@ test('Git candidate covers preexisting staged and dirty files, binary, Unicode, 
   assert.match(f.status().blocked!, /scope/);
   assert.throws(() => assertCanBuild(f.ctx, f.approval), /scope/);
   f.gitCommand('add', '--', 'x.ts');
-  assert.match(f.status().blocked!, /index/);
+  const drift = f.status();
+  assert.match(drift.blocked!, /index/);
+  assert.deepEqual(drift.gitDrift, ['Git index changed']);
+  assert.deepEqual(drift.outside, ['unapproved-file']);
   assert.deepEqual(readFileSync(f.file('x.ts')), Buffer.from([0, 1, 0xff]));
+});
+
+test('Git scope extension reads only new ignored files and leaves full verification to dispatch', t => {
+  const f = fixture(t, true);
+  writeFileSync(f.file('.gitignore'), 'ignored.ts\n');
+  writeFileSync(f.file('ignored.ts'), 'preexisting');
+  writeFileSync(f.file('x.ts'), 'tracked');
+  f.gitCommand('add', '--', 'x.ts');
+  f.before();
+
+  // This tracked path cannot be hashed. Extending the baseline must not
+  // read it again, and the independent pre-dispatch scan must still reject it.
+  rmSync(f.file('x.ts'));
+  mkdirSync(f.file('x.ts'));
+  writeFileSync(f.file('visible.ts'), 'added after baseline');
+  f.plan.files.push('visible.ts', 'ignored.ts');
+  f.before();
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /regular file/);
+
+  rmSync(f.file('x.ts'), { recursive: true });
+  writeFileSync(f.file('x.ts'), 'tracked');
+  assert.deepEqual(f.status().changed, ['visible.ts']);
+  writeFileSync(f.file('ignored.ts'), 'modified after expansion');
+  assert.deepEqual(f.candidate().changes.map(row => [row.file, row.kind]),
+    [['ignored.ts', 'modified'], ['visible.ts', 'added']]);
 });
 
 test('non-Git candidate is explicit, approval-bound and stale after a change after review', t => {
@@ -726,4 +754,376 @@ test('new code cannot revive a legacy resolution superseded by a later check', t
   f.review(next.id).seal();
   assert.deepEqual(f.status().unresolved, [major]);
   assert.equal(f.status().ready, false);
+});
+
+test('M1/M4: stale gates retain history, scope drift, unresolved findings and invalid evidence without granting authority', t => {
+  const f = fixture(t, true);
+  approve(f);
+  const role = { ...f.ctx.roles.advisor, isolation: 'prompt-only' as const };
+  const session = { ...f.ctx, roles: { advisor: role, builder: role, reviewer: role },
+    version: 1 as const, ws6: 'abcdef', createdAt: '', updatedAt: '' };
+  f.before();
+  writeFileSync(f.file('x.ts'), 'prior work');
+  const { id } = f.candidate();
+  f.record(id);
+  const review = f.review(id, [major]);
+  review.seal();
+  const before = readFileSync(f.session('evidence/index.json'));
+  writeFileSync(f.session('02-design.md'), 'Revised');
+  f.plan.files = ['y.ts'];
+  f.plan.roles.builder = { cli: 'custom', model: 'node secret-command' };
+  writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+  session.roles.builder = { ...role, model: 'node private-default' };
+  f.gitCommand('symbolic-ref', 'HEAD', 'refs/heads/continuity');
+  writeFileSync(f.session('events.jsonl'), 'x'.repeat(70000) + '\n' +
+    JSON.stringify({ type: 'core_restarted', sessionId: 'local', ts: '2026-01-02T00:00:00Z' }) + '\n{');
+  const design = localStatus(session);
+  assert.equal(design.approvals.gate1, true);
+  assert.equal(design.approved, undefined);
+  assert.deepEqual(design.continuity.changes.requiredGates, [2]);
+  writeFileSync(f.session('01-requirements.md'), 'New scope');
+  const status = localStatus(session);
+  const { confirmed, changes, completed } = status.continuity;
+  assert.deepEqual(changes.requiredGates, [1, 2]);
+  assert.deepEqual(changes.staleInputs, ['01-requirements.md', '02-design.md', 'plan.json', 'Session role defaults']);
+  assert.deepEqual(changes.outsideDraft, ['x.ts']);
+  assert.deepEqual(changes.outsideApproved, []);
+  assert.deepEqual(changes.staleChecks, ['unit']);
+  assert.deepEqual(changes.staleReviews, [review.task.id]);
+  assert.deepEqual(changes.unresolved, [major]);
+  assert.match(changes.gitDrift.join(' '), /branch/);
+  assert.equal(changes.coreRestartedAt, '2026-01-02T00:00:00Z');
+  assert.equal(completed.lastCandidate?.id, id);
+  assert.equal(confirmed.requirementsExcerpt, 'Requirements');
+  assert.deepEqual(confirmed.lastPlan?.files, ['x.ts']);
+  assert.equal(confirmed.decisions.gate2?.active, false);
+  assert.equal(status.approvals.gate1, false);
+  assert.equal(status.delivery, null);
+  assert.doesNotMatch(JSON.stringify(status), /secret-command|private-default/);
+  assert.match(renderStatus(status, true), /files removed.*x.ts/);
+  assert.match(renderStatus(status, true), /- Requirements\n\+ New scope/);
+  assert.throws(() => approvedPlan(session), /stale/);
+  assert.deepEqual(readFileSync(f.session('evidence/index.json')), before);
+  const approval = (gate: 1 | 2) => confirmApproval(session, requestApproval(session, gate).id);
+  approval(1);
+  approval(2);
+  const current = approvedPlan(session);
+  assert.throws(() => assertCanBuild(session, current), /outside approved scope/);
+  const renewed = localStatus(session);
+  assert.equal(renewed.delivery?.ready, false);
+  assert.deepEqual(renewed.continuity.changes.outsideApproved, ['x.ts']);
+  assert.equal(renewed.delivery?.checks[0].status, 'stale');
+  assert.equal(renewed.delivery?.reports[0].status, 'stale');
+  assert.deepEqual(readFileSync(f.session('evidence/index.json')), before);
+});
+
+function continuitySession(f: ReturnType<typeof fixture>) {
+  const role = { ...f.ctx.roles.advisor, isolation: 'prompt-only' as const };
+  return { ...f.ctx, roles: { advisor: role, builder: role, reviewer: role },
+    version: 1 as const, ws6: 'abcdef', createdAt: '', updatedAt: '' };
+}
+
+for (const later of [false, true]) {
+  for (const existing of [false, true]) {
+    test('SC-04: narrowed Git scope retains ' + (existing ? 'existing' : 'absent') +
+      ' ignored paths from ' + (later ? 'later' : 'initial') + ' approval', t => {
+      const f = fixture(t, true);
+      const session = continuitySession(f);
+      const renew = () => {
+        writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+        f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, 2).id).id;
+      };
+      writeFileSync(f.file('.gitignore'), 'ignored.ts\n');
+      if (existing) writeFileSync(f.file('ignored.ts'), 'original');
+      if (!later) f.plan.files.push('ignored.ts');
+      approve(f);
+      f.before();
+      if (later) {
+        writeFileSync(f.file('x.ts'), 'earlier work');
+        f.plan.files.push('ignored.ts');
+        renew();
+        f.before();
+        assert.deepEqual(f.status().changed, ['x.ts']);
+      }
+      if (!existing) writeFileSync(f.file('ignored.ts'), 'new');
+      f.plan.files = ['x.ts'];
+      renew();
+      const expected = existing ? [] : ['ignored.ts'];
+      assert.deepEqual(f.status().outside, expected);
+      assert.deepEqual(localStatus(session).continuity.changes.outsideApproved, expected);
+      const build = () => assertCanBuild(f.ctx, f.approval);
+      if (existing) assert.doesNotThrow(build);
+      else {
+        assert.throws(build, /outside approved scope/);
+        const { id } = f.candidate();
+        f.record(id);
+        f.review(id).seal();
+        assert.equal(f.status().ready, false);
+        assert.throws(() => requestApproval(f.ctx, 3, f.status()));
+      }
+      writeFileSync(f.session('02-design.md'), 'changed');
+      assert.deepEqual(localStatus(session).continuity.changes.outsideApproved, expected);
+    });
+  }
+}
+
+test('SC-04: a legacy Git baseline uses candidate paths without mutating the ledger on read', t => {
+  const f = fixture(t, true);
+  writeFileSync(f.file('.gitignore'), 'ignored.ts\n');
+  f.plan.files.push('ignored.ts');
+  f.before();
+  f.candidate();
+  const file = f.session('evidence/index.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  delete state.baselines[0].coverage;
+  writeFileSync(file, JSON.stringify(state));
+  f.plan.files = ['x.ts'];
+  writeFileSync(f.file('ignored.ts'), 'unexpected');
+  assert.deepEqual(f.status().outside, ['ignored.ts']);
+  assert.equal(readFileSync(file, 'utf8'), JSON.stringify(state));
+});
+
+function legacyGitBaseline(f: ReturnType<typeof fixture>) {
+  f.before();
+  const file = f.session('evidence/index.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(state.candidates, []);
+  delete state.baselines[0].coverage;
+  writeFileSync(file, JSON.stringify(state));
+  return file;
+}
+
+for (const scenario of ['narrow directly', 'retry broad scope', 'approval history alone']) {
+  test('SC-04: v0.8.0 Git upgrade before the first candidate: ' + scenario, t => {
+    const f = fixture(t, true);
+    const session = continuitySession(f);
+    writeFileSync(f.file('x.ts'), 'tracked');
+    writeFileSync(f.file('.gitignore'), 'ignored.ts\n');
+    f.gitCommand('add', '--', 'x.ts', '.gitignore');
+    f.plan.files.push('ignored.ts');
+    approve(f);
+    const file = legacyGitBaseline(f);
+    const before = readFileSync(file);
+    if (scenario !== 'approval history alone') {
+      f.runtime([{ id: randomUUID(), role: 'builder', slot: 1, state: 'completed',
+        provider: { address: 't1' }, scope: [f.file('ignored.ts')] }]);
+    }
+    writeFileSync(f.file('ignored.ts'), 'Builder addition');
+    if (scenario === 'retry broad scope') {
+      f.before();
+      assert.deepEqual(f.status().changed, ['ignored.ts']);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).baselines[0].data.files['ignored.ts'], undefined);
+    }
+    f.plan.files = ['x.ts'];
+    writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+    assert.deepEqual(localStatus(session).continuity.changes.outsideDraft, ['ignored.ts']);
+    f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, 2).id).id;
+    const current = localStatus(session);
+    assert.equal(current.approvals.gate2, true);
+    assert.deepEqual(current.delivery?.outside, ['ignored.ts']);
+    assert.deepEqual(current.continuity.changes.outsideApproved, ['ignored.ts']);
+    assert.deepEqual(current.continuity.changes.outsideDraft, ['ignored.ts']);
+    assert.throws(() => assertCanBuild(f.ctx, f.approval), /outside approved scope/);
+    if (scenario !== 'retry broad scope') assert.deepEqual(readFileSync(file), before);
+    const { id } = f.candidate();
+    f.record(id);
+    f.review(id).seal();
+    assert.equal(f.status().ready, false);
+    assert.throws(() => requestApproval(f.ctx, 3, f.status()));
+    writeFileSync(f.session('02-design.md'), 'changed');
+    assert.deepEqual(localStatus(session).continuity.changes.outsideApproved, ['ignored.ts']);
+  });
+}
+
+test('SC-04: legacy coverage recovers only same-workspace Builder scopes without an approval ledger', t => {
+  const f = fixture(t, true);
+  writeFileSync(f.file('.gitignore'), '*.ignored\n');
+  legacyGitBaseline(f);
+  const task = { role: 'builder', state: 'completed', provider: { address: 't1' } };
+  f.runtime([{ ...task, scope: [f.file('builder.ignored')] },
+    { ...task, role: 'reviewer', scope: [f.file('reviewer.ignored')] },
+    { ...task, workspace: f.ctx.workspace, scope: [path.join(f.ctx.workspace, 'other.ignored')] }]);
+  for (const name of ['builder', 'reviewer', 'other']) writeFileSync(f.file(name + '.ignored'), 'new');
+  assert.deepEqual(f.status().outside, ['builder.ignored']);
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /outside approved scope/);
+});
+
+test('SC-05: stale design and requirements keep findings reopened by a return to revision A', t => {
+  const f = fixture(t);
+  approve(f);
+  const session = continuitySession(f);
+  f.before();
+  for (const revision of ['A', 'B']) {
+    writeFileSync(f.file('x.ts'), revision);
+    const { id } = f.candidate();
+    f.record(id);
+    f.review(id, [revision === 'A' ? major : { ...major, status: 'resolved' }]).seal();
+  }
+  assert.deepEqual(f.status().unresolved, []);
+  writeFileSync(f.file('x.ts'), 'A');
+  assert.deepEqual(f.status().unresolved, [major]);
+  for (const draft of ['02-design.md', '01-requirements.md']) {
+    writeFileSync(f.session(draft), 'changed');
+    const status = localStatus(session);
+    assert.equal(status.approvals.gate1, draft === '02-design.md');
+    assert.equal(status.approvals.gate2, false);
+    assert.equal(status.delivery, null);
+    assert.deepEqual(status.continuity.changes.unresolved, [major]);
+    assert.throws(() => approvedPlan(session), /stale/);
+  }
+});
+
+for (const gate of [2, 'lightweight'] as const) {
+  function prepare(t: { after(fn: () => void): void }) {
+    const f = fixture(t, true);
+    writeFileSync(f.file('x.ts'), 'tracked');
+    writeFileSync(f.file('.gitignore'), 'ignored.ts\n');
+    f.gitCommand('add', '--', 'x.ts', '.gitignore');
+    writeFileSync(f.session('01-requirements.md'), 'Requirements');
+    writeFileSync(f.session('02-design.md'), 'Design');
+    if (gate === 2) confirmApproval(f.ctx, requestApproval(f.ctx, 1).id);
+    const renew = (files: string[]) => {
+      f.plan.files = files;
+      writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+      f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, gate).id).id;
+    };
+    const completed = () => ({ id: randomUUID(), role: 'builder', slot: 1, state: 'completed',
+      provider: { address: 't1' }, approvalId: f.approval.id, scope: [f.file('x.ts')] });
+    return { f, session: continuitySession(f), renew, completed };
+  }
+
+  for (const sequence of ['narrow before first dispatch', 'expand after first dispatch']) {
+    test('SC-04: legacy Git coverage, ' + sequence + ' under ' + gate, t => {
+      const { f, session, renew, completed } = prepare(t);
+      writeFileSync(f.file('ignored.ts'), 'already here');
+      const expand = sequence === 'expand after first dispatch';
+      if (!expand) renew(['x.ts', 'ignored.ts']);
+      renew(['x.ts']);
+      const ledger = legacyGitBaseline(f);
+      const before = JSON.parse(readFileSync(ledger, 'utf8')).baselines[0];
+      f.runtime([completed()]);
+      if (expand) {
+        renew(['x.ts', 'ignored.ts']);
+        f.before();
+        const after = JSON.parse(readFileSync(ledger, 'utf8')).baselines[0];
+        assert.ok(after.data.files['ignored.ts']);
+        assert.deepEqual(after.coverage.at(-1).files, ['ignored.ts']);
+        assert.equal(after.data.files['x.ts'], before.data.files['x.ts']);
+        assert.equal(after.capturedAt, before.capturedAt);
+      }
+      assert.deepEqual(JSON.parse(readFileSync(ledger, 'utf8')).candidates, []);
+      const current = localStatus(session);
+      assert.equal(current.approvals.gate2, true);
+      assert.deepEqual(current.delivery?.changed, []);
+      assert.deepEqual(current.delivery?.outside, []);
+      assert.deepEqual(current.delivery?.unattributed, []);
+      assert.deepEqual(current.continuity.changes.gitDrift, []);
+      assert.doesNotThrow(() => assertCanBuild(f.ctx, approvedPlan(f.ctx)));
+      writeFileSync(f.session('02-design.md'), 'changed');
+      const stale = localStatus(session);
+      assert.equal(stale.approvals.gate2, false);
+      assert.deepEqual(stale.continuity.changes.changed, []);
+      assert.deepEqual(stale.continuity.changes.outsideApproved, []);
+    });
+  }
+
+  test('SC-04: failed initial preparation still covers absent ignored paths after narrowing under ' + gate, t => {
+    const { f, session, renew, completed } = prepare(t);
+    renew(['x.ts', 'ignored.ts']);
+    const ledger = legacyGitBaseline(f);
+    const failed = { id: randomUUID(), role: 'builder', slot: 1, state: 'failed',
+      approvalId: f.approval.id, scope: [f.file('x.ts')] };
+    f.runtime([failed]);
+    renew(['x.ts']);
+    f.runtime([failed, completed()]);
+    writeFileSync(f.file('ignored.ts'), 'late addition');
+    const prior = readFileSync(ledger);
+    const current = localStatus(session);
+    assert.deepEqual(current.delivery?.changed, ['ignored.ts']);
+    assert.deepEqual(current.continuity.changes.outsideApproved, ['ignored.ts']);
+    assert.throws(() => assertCanBuild(f.ctx, approvedPlan(f.ctx)), /outside approved scope/);
+    assert.deepEqual(readFileSync(ledger), prior);
+    const { id } = f.candidate();
+    f.record(id);
+    f.review(id).seal();
+    assert.deepEqual(f.status().outside, ['ignored.ts']);
+    assert.throws(() => requestApproval(f.ctx, 3, f.status()));
+    writeFileSync(f.session('02-design.md'), 'stale');
+    assert.deepEqual(localStatus(session).continuity.changes.outsideApproved, ['ignored.ts']);
+  });
+
+  for (const priorCandidate of [false, true]) {
+    test('SC-04: legacy expansion refuses early capture under ' + gate + ', prior candidate=' + priorCandidate, t => {
+      const { f, session, renew, completed } = prepare(t);
+      writeFileSync(f.file('ignored.ts'), 'preexisting bytes');
+      renew(['x.ts']);
+      const ledger = legacyGitBaseline(f);
+      f.runtime([completed()]);
+      const prior = priorCandidate ? f.candidate() : undefined;
+      renew(['x.ts', 'ignored.ts']);
+      const before = readFileSync(ledger);
+      const decisions = readFileSync(f.session('control/approvals.json'));
+      assert.throws(f.candidate, /extend the baseline/);
+      const current = localStatus(session);
+      assert.deepEqual(current.delivery?.uncovered, ['ignored.ts']);
+      assert.equal(current.delivery?.lastCandidate?.id, prior?.id);
+      assert.deepEqual(current.delivery?.changed, []);
+      assert.deepEqual(current.delivery?.unattributed, []);
+      assert.throws(() => assertCanBuild(f.ctx, f.approval), /baseline/);
+      assert.throws(() => requestApproval(f.ctx, 3, f.status()));
+      assert.deepEqual(readFileSync(ledger), before);
+      assert.deepEqual(readFileSync(f.session('control/approvals.json')), decisions);
+      f.before();
+      assert.doesNotThrow(() => assertCanBuild(f.ctx, approvedPlan(f.ctx)));
+      assert.deepEqual(f.status().changed, []);
+      assert.deepEqual(f.status().uncovered, []);
+      const next = f.candidate();
+      assert.equal(next.generation, (prior?.generation ?? 0) + 1);
+      const saved = JSON.parse(readFileSync(ledger, 'utf8'));
+      assert.ok(saved.baselines[0].data.files['ignored.ts']);
+      assert.deepEqual(saved.candidates.slice(0, -1), prior ? [prior] : []);
+      writeFileSync(f.session('02-design.md'), 'stale');
+      const stale = localStatus(session);
+      assert.deepEqual(stale.continuity.changes.changed, []);
+      assert.deepEqual(stale.continuity.changes.outsideApproved, []);
+    });
+  }
+}
+
+test('SC-04: a dispatched plan retains ignored paths beyond an individual Builder scope', t => {
+  const f = fixture(t, true);
+  writeFileSync(f.file('.gitignore'), 'ignored.ts\n');
+  f.plan.files.push('ignored.ts');
+  approve(f);
+  legacyGitBaseline(f);
+  f.runtime([{ id: randomUUID(), role: 'builder', state: 'completed', provider: { address: 't1' }, scope: [f.file('x.ts')] }]);
+  writeFileSync(f.file('ignored.ts'), 'later addition');
+  f.plan.files = ['x.ts'];
+  writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+  f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, 2).id).id;
+  assert.deepEqual(f.status().outside, ['ignored.ts']);
+  assert.throws(() => assertCanBuild(f.ctx, f.approval), /outside approved scope/);
+});
+
+test('SC-04: without prior dispatch or candidate only the plan at capture counts as observed', t => {
+  const f = fixture(t, true);
+  writeFileSync(f.file('.gitignore'), '*.ignored\n');
+  writeFileSync(f.file('early.ignored'), 'superseded');
+  writeFileSync(f.file('late.ignored'), 'preexisting');
+  f.plan.files.push('early.ignored');
+  approve(f);
+  const renew = (name: string) => {
+    f.plan.files = ['x.ts', name];
+    writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+    f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, 2).id).id;
+  };
+  renew('observed.ignored');
+  const ledger = legacyGitBaseline(f);
+  writeFileSync(f.file('observed.ignored'), 'new');
+  renew('late.ignored');
+  f.before();
+  const base = JSON.parse(readFileSync(ledger, 'utf8')).baselines[0];
+  assert.ok(base.data.files['late.ignored']);
+  assert.deepEqual(f.status().changed, ['observed.ignored']);
+  assert.deepEqual(f.status().outside, ['observed.ignored']);
 });

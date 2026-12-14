@@ -50,6 +50,13 @@ provider's CLI. Update the plan and renew approval after a role change.
 
 ## An approval is missing or stale
 
+**Decision paused** means the terminal may still be receiving a paste.
+Esc can also look like the start of a paste when control changes hands.
+Once the paste ends, make a fresh selection. If the message stays on
+screen, press Ctrl+C, run `dsq attach feature-search --write` with your
+session name and press Enter on **Continue to Advisor**. Ask the Advisor
+to reopen the pending request or retry the interrupted check batch.
+
 Check `approvals.pending.id` in `dsq status feature-search --json`. If
 the waiting call timed out or the view disconnected, the Advisor can
 [resume by ID](cli.md#record-decisions-and-dispatch-work). Only the view
@@ -97,11 +104,30 @@ loss. An uncaptured reply can scroll out of reach.
 | `completed` | Inspect the diff, actual test output and any report. Confirm that they still cover the code under review. |
 | `failed` or `interrupted` | Inspect partial changes and confirm the worker has stopped working on this task before preparing a replacement with a fresh UUID. |
 
-If the outcome remains unclear, find the worker's terminal address in
-`dsq status feature-search --details`. Read its output with
-`hc read <address>` when `hc` is on your PATH. An idle
-terminal alone cannot establish success. Preserve the evidence and ask the
-user before stopping an unresolved worker.
+In v0.9.0, read the assignment's `error` and `next` in `status --json`.
+A missing Reviewer report requires the exact assigned report and UUID.
+Check **Live (Core)** in plain `status` before reading any terminal output.
+An idle terminal alone cannot establish success.
+
+| Diagnostic | Safe recovery |
+| --- | --- |
+| `gone` or `reused_address` | Recovery returns immediately. Verify what happened to the original work. Never read or kill a replacement terminal. |
+| Ownership or identity mismatch | Stop and investigate the instance, labels and worktree. Missing labels alone do not prove a replacement, especially for v0.8.0 records without creation proof. |
+| Core unavailable | Restore connectivity to the original Core and retry the same UUID. A different Core ID blocks automatic reuse. |
+| Incomplete stop | Inspect the failure, restore access or resolve the identity issue, then retry the same explicit stop. Leave the stop guard intact. |
+
+Until a definitive receipt or confirmed interruption, the slot and Builder
+file and worktree reservations remain occupied. Preserve the evidence and
+ask the user before stopping an unresolved worker. Stop checks disk first,
+then collects any late reply from the verified original terminal. Only
+still-pending work becomes `interrupted`.
+
+When the task itself changed, inspect `continuity.changes` in
+`dsq status feature-search --json` before replacing a stale request. Check
+`requiredGates`, `outsideDraft`, stale checks and reviews, and outstanding
+findings. [Renew approval](workflow.md#change-an-existing-task) before new
+work. The read-only recovery panel also shows the last confirmed context
+on reattachment, even if the current drafts have invalidated it.
 
 ## A worker is waiting or a slot is busy
 

@@ -1,21 +1,22 @@
 import type { Command } from 'commander';
 import { setTimeout as delay } from 'node:timers/promises';
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { modelFingerprint } from '../hc.js';
+import { redactDiagnosticsText } from '../hc.js';
+import { modelFingerprint } from '../shared/hash.js';
 import { loadSession, appendEvent, withCurrentSession } from '../session/store.js';
 import type { Session, Assignment } from '../session/types.js';
 import { pending } from '../scope.js';
-import { escapeTerminalText as clean } from '../shared/validation.js';
+import { escapeTerminalText as clean, isSingleLineText } from '../shared/validation.js';
 import {
-  approvalOutcome, approvedPlan, confirmApproval, inspectApprovals, pendingApproval, planSummary,
-  previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type Gate,
+  approvalOutcome, approvedPlan, confirmApproval, describeDelta, inspectApprovals, pendingApproval, planSummary,
+  previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type ApprovalStatus, type Gate, type Plan,
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
 import { verificationHint } from './verification.js';
 import { localPath } from './candidate.js';
-import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readAssignments, recordChecks, retrospectiveRequest } from './evidence.js';
+import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
 
 type Target = { session: string; dir?: string };
 const current = (options: Target) => loadSession(path.resolve(options.dir || process.cwd()), options.session);
@@ -206,72 +207,185 @@ export function registerControl(program: Command, invocation: string) {
     });
 }
 
-export function localStatus(session: Session) {
+export function recentEvents(session: Session): Record<string, unknown>[] {
+  const file = path.join(session.dir, 'events.jsonl');
+  let fd: number | undefined;
+  try {
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return [];
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    const tail = Buffer.alloc(Math.min(size, 64 * 1024));
+    const bytes = readSync(fd, tail, 0, tail.length, size - tail.length);
+    const lines = tail.toString('utf8', 0, bytes).trimEnd().split('\n');
+    if (tail.length < size) lines.shift();
+    // DSQ writes flat JSON objects. Never pass unparsed legacy diagnostics
+    // (including partial writes and JSON parser errors) to a display path.
+    const events: Record<string, unknown>[] = [];
+    for (const line of lines) {
+      let event;
+      try { event = JSON.parse(line); } catch { continue; }
+      if (isSingleLineText(event?.type) && Object.values(event).every(v => v === null || typeof v !== 'object')) {
+        events.push(event);
+      }
+    }
+    return events;
+  } catch { return []; } // Optional history must not prevent offline recovery.
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+interface Progress {
+  stopping: boolean;
+  active?: Pick<Assignment, 'state' | 'role' | 'slot' | 'id' | 'error'>;
+  approvals: ApprovalStatus;
+  staleRequest?: string;
+  priorLightweight: boolean;
+  problem?: string;
+  delivery?: Pick<ReturnType<typeof deliveryStatus>, 'ready' | 'candidateId' | 'blocked' | 'issues'>;
+  missingCheck?: string;
+}
+
+// Choose the highest-priority action from one snapshot. Only a verification
+// action needs the caller to consult the local runner's request file.
+export function nextAction(progress: Progress) {
+  const { stopping, active, approvals, staleRequest, priorLightweight, problem, delivery, missingCheck } = progress;
+  const renew = approvals.gate1 ? 'Gate 2' : 'Gate 1 before Gate 2';
+  const replace = approvals.gate2 ? 'Recheck the candidate and evidence, then request Gate 3.' : 'Renew ' + renew + '.';
+  const followUp = staleRequest ? ' Then replace the stale request. ' + replace : '';
+  if (stopping) return 'Human: incomplete stop. Check provider ownership and retry the explicit stop.' + followUp;
+  if (active?.state === 'blocked') return `Advisor: resolve ${active.role}/${active.slot} blocker · ${active.error || active.id}` + followUp;
+  if (active) return 'Advisor: collect ' + active.id + ' using dispatch --status' + (active.error ? ' · ' + active.error : '') + followUp;
+  if (staleRequest) return 'Advisor: replace the stale request. ' + replace;
+  if (approvals.pending) return 'Human: inspect request ' + approvals.pending.id + ' for ' + approvals.pending.gate;
+  if (!approvals.gate2) return 'Advisor: request ' + renew + (priorLightweight ? ' or renew lightweight approval' : '');
+  if (problem) return 'Advisor: inspect verification failure: ' + problem;
+  if (approvals.gate3) return 'Accepted. Git and release actions require separate permission.';
+  if (delivery?.ready) return 'Advisor: request Gate 3';
+  if (missingCheck && delivery?.candidateId && !delivery.blocked) return { candidate: delivery.candidateId, check: missingCheck };
+  return 'Advisor: ' + (delivery?.issues[0] || 'inspect evidence');
+}
+
+export function localStatus(session: Session, events = recentEvents(session)) {
   const { sessionId, workspace, dir } = session;
-  let tasks: Assignment[] = [];
+  let tasks: Assignment[] = [], runtimeStopping = false;
   let runtimeError: string | undefined;
-  try { tasks = readAssignments(session); } catch (error) { runtimeError = String(error); }
+  try { ({ assignments: tasks, stopping: runtimeStopping } = readProgress(session)); }
+  catch (error) { runtimeError = String(error); }
+  let coreRestartedAt: string | undefined;
+  for (const event of events) {
+    if (event.type === 'core_restarted' && event.sessionId === sessionId && typeof event.ts === 'string') coreRestartedAt = event.ts;
+  }
   const assignments = tasks.map(task => ({
-    id: task.id, role: task.role, slot: task.slot, state: task.state, error: task.error, scope: task.scope,
+    id: task.id, role: task.role, slot: task.slot, state: task.state, scope: task.scope,
+    error: task.error && redactDiagnosticsText(task.error),
     workspace: task.workspace, cwd: task.provider?.cwd, report: task.report, candidateId: task.candidateId,
     approvalId: task.approvalId, evidence: task.approvalId ? 'recorded' : 'legacy-unverified',
   }));
   const status = inspectApprovals(session, approval => runtimeError ? undefined : deliveryStatus(session, approval, tasks));
-  const { approvals, plan, delivery: details } = status;
+  const { approvals, plan, delivery: details, history } = status;
   const problem = runtimeError ?? status.problem;
   let staleRequest: string | undefined;
   if (approvals.pending) {
     try { previewApproval(session, approvals.pending.id, details); }
     catch (error) { staleRequest = String(error); }
   }
-  const active = assignments.find(pending);
+  const { decisions, lastPlan, requirementsExcerpt, staleInputs, editedDrafts, draftChanges, planChanges, draftFiles, draftWorkspace, requiredGates } = history;
+  const { lastCandidate, ...drift } = workspaceContinuity(session, lastPlan,
+    draftWorkspace && lastPlan && draftWorkspace !== lastPlan.workspace ? [] : draftFiles, details);
   const missing = details?.checks.find((item, index) => plan?.checks[index].action && item.status !== 'passed');
-  const next = active?.state === 'blocked' ? `Advisor: resolve ${active.role}/${active.slot} blocker · ${active.error || active.id}`
-    : active ? 'Advisor: collect ' + active.id + ' using dispatch --status'
-    : staleRequest ? 'Advisor: replace the stale request. ' + staleRequest
-    : approvals.pending ? 'Human: inspect request ' + approvals.pending.id + ' for ' + approvals.pending.gate
-    : !approvals.gate2 ? 'Advisor: request Gate ' + (approvals.gate1 ? '2' : '1')
-    : problem ? 'Inspect verification failure: ' + problem
-    : approvals.gate3 ? 'Accepted. Git and release actions require separate permission.'
-    : details?.ready ? 'Advisor: request Gate 3'
-    : missing && details?.candidateId && !details.blocked ? verificationHint(session, details.candidateId, missing.id)
-    : 'Advisor: ' + (details?.issues[0] || 'inspect evidence');
+  const action = nextAction({ stopping: runtimeStopping, active: assignments.find(pending), approvals, staleRequest,
+    priorLightweight: decisions.gate2?.gate === 'lightweight', problem, delivery: details, missingCheck: missing?.id });
+  const next = typeof action === 'string' ? action : verificationHint(session, action.candidate, action.check);
   // Custom model strings may be literal command lines. Show only their fingerprint.
   function selection(role: {cli: string; model: string; provider?: string}) {
     return { cli: role.cli, modelFingerprint: modelFingerprint(role.model), provider: role.provider ?? 'unknown',
       source: role.provider ? 'declared' : 'unknown' };
   }
+  function scope(plan: Plan) {
+    return { workspace: plan.workspace, files: plan.files, review: plan.review,
+      checks: plan.checks.map(({ id, optional, action, counts }) => ({ id, optional: !!optional, action, counts })),
+      roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
+  }
   const roles = Object.fromEntries(Object.entries(session.roles).map(([key, value]) =>
     [key, { ...selection(value), isolation: value.isolation }]));
-  const approved = plan && { workspace: plan.workspace, files: plan.files, review: plan.review,
-    checks: plan.checks.map(({ id, optional, action, counts }) => ({ id, optional: !!optional, action, counts })),
-    roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
-  return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments, delivery: details ?? null, problem, next };
+  const approved = plan && scope(plan);
+  const count = (state: Assignment['state']) => assignments.filter(task => task.state === state).length;
+  const continuity = {
+    confirmed: { decisions, requirementsExcerpt, lastPlan: lastPlan && scope(lastPlan) },
+    completed: { completed: count('completed'), failed: count('failed'), interrupted: count('interrupted'),
+      pending: assignments.filter(pending).length, lastCandidate,
+      checks: details?.checks.map(({ id, status }) => ({ id, status })) ?? [],
+      reviews: details?.reports.map(({ assignmentId, status }) => ({ assignmentId, status })) ?? [] },
+    changes: { staleInputs, editedDrafts, draftChanges, planChanges, draftFiles, draftWorkspace, requiredGates, runtimeStopping, coreRestartedAt, ...drift },
+    next,
+  };
+  return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments, delivery: details ?? null, problem, next, continuity };
 }
 
-export function renderStatus(value: ReturnType<typeof localStatus>, detailed = false) {
-  const { approvals: a, delivery, assignments } = value;
-  const header = [
-    'Session: ' + value.sessionId, 'Session dir: ' + value.dir,
+type Status = ReturnType<typeof localStatus>;
+export function hasContinuityState(status: Status) {
+  const { confirmed, changes } = status.continuity;
+  return !!(Object.keys(confirmed.decisions).length || status.approvals.pending || status.assignments.length ||
+    changes.baselineAt || changes.staleInputs.length || changes.editedDrafts.length || changes.runtimeStopping || status.problem);
+}
+
+function summary(value: Status) {
+  const { approvals: a, delivery, continuity } = value;
+  const { confirmed, completed: work, changes: drift } = continuity;
+  const { requirementsExcerpt, decisions, lastPlan } = confirmed;
+  const passed = work.checks.filter(check => check.status === 'passed').length;
+  const skipped = work.checks.filter(check => check.status === 'skipped').length;
+  const reviews = work.reviews.filter(review => review.status === 'verified').length;
+  const warning = value.problem || drift.blocked || a.reason;
+  const changes = [
+    ...drift.staleInputs, ...drift.editedDrafts, ...drift.gitDrift,
+    drift.baselineAt && `${drift.changed.length} changed files`,
+    drift.outsideApproved.length && `${drift.outsideApproved.length} outside approved scope`,
+    drift.outsideDraft?.length && `${drift.outsideDraft.length} outside draft`,
+    drift.staleChecks.length && `${drift.staleChecks.length} stale checks`,
+    drift.staleReviews.length && `${drift.staleReviews.length} stale reviews`,
+    drift.coreRestartedAt && 'Core restarted ' + drift.coreRestartedAt,
+    drift.runtimeStopping && 'stop incomplete',
+  ].filter(Boolean);
+  return [
     'Gate 1 ' + (a.lightweight ? 'lightweight' : a.gate1 ? 'approved' : 'pending') +
       ' · Gate 2 ' + (a.gate2 ? 'approved' : 'pending') + ' · Gate 3 ' + (a.gate3 ? 'accepted' : 'pending'),
-  ];
-  if (!detailed) {
-    const passed = delivery?.checks.filter(check => check.status === 'passed').length;
-    const skipped = delivery?.checks.filter(check => check.status === 'skipped').length;
-    const next = value.staleRequest && !assignments.some(pending) ? 'Advisor: replace the stale request.' : value.next;
-    const warning = delivery?.blocked || value.problem || a.reason;
-    return clean([...header,
-      assignments.length && `Assignments: ${assignments.length} total · ${assignments.filter(pending).length} pending`,
-      delivery && `Checks: ${passed}/${delivery.checks.length} passed · ${skipped} skipped · ${delivery.unresolved.length} open Blocker/Major`,
-      warning && !next.includes(warning) && warning,
-      'Next: ' + next,
-    ].filter(Boolean).map(line => String(line).split('\n')[0]).join('\n'));
-  }
+    'Confirmed: ' + (requirementsExcerpt || 'No approved requirements'),
+    ...Object.values(decisions).map(item => (item.gate === 'lightweight' ? 'Lightweight' : 'Gate ' + item.gate) +
+      (item.active ? ' approved ' : ' inactive · last approved ') + item.approvedAt),
+    lastPlan && `Last scope: ${lastPlan.files.length} files · ${lastPlan.files.join(', ').slice(0, 100)}`,
+    `Assignments: ${work.completed} completed · ${work.failed} failed · ${work.interrupted} interrupted · ${work.pending} pending`,
+    work.lastCandidate && `Candidate: #${work.lastCandidate.generation} · ${work.lastCandidate.id.slice(0, 12)}` +
+      (delivery?.candidateId ? ' current' : ' historical'),
+    delivery ? `Checks: ${passed}/${work.checks.length} passed · ${skipped} skipped · ${reviews} verified reviews · ${drift.unresolved.length} open Blocker/Major`
+      : work.lastCandidate && `Historical evidence · ${drift.unresolved.length} open Blocker/Major`,
+    'Changes: ' + (changes.join(' · ') || 'none recorded'),
+    warning && !value.next.includes(warning) && warning.slice(0, 180),
+    'Next: ' + value.next,
+  ].filter(Boolean).map(line => String(line).split('\n')[0]).join('\n');
+}
+
+export function renderStatus(value: Status, detailed = false) {
+  const { approvals: a, delivery, assignments, continuity } = value;
+  const header = ['Session: ' + value.sessionId, 'Session dir: ' + value.dir, 'Persisted (offline)', summary(value)];
+  if (!detailed) return clean(header.join('\n'));
+  const { draftChanges, planChanges, ...drift } = continuity.changes;
   return clean([...header,
     a.decisions && 'Decision IDs: ' + JSON.stringify(a.decisions),
     value.approved && 'Approved scope: ' + JSON.stringify(value.approved),
-    a.reason, ...assignments.map(t => [t.role, t.slot, t.id, t.state, t.evidence, t.error].filter(Boolean).join(' ')),
+    'Last confirmed: ' + JSON.stringify(continuity.confirmed),
+    ...draftChanges, ...planChanges.map(describeDelta),
+    'Changes since approval and baseline',
+    ...Object.entries(drift).filter(([, value]) => value !== undefined).map(([key, value]) => key + ' · ' + JSON.stringify(value)),
+    'Progress: ' + JSON.stringify(continuity.completed),
+    a.reason, value.staleRequest, ...assignments.map(t => [t.role, t.slot, t.id, t.state, t.evidence, t.error].filter(Boolean).join(' ')),
     delivery?.summary, 'Next: ' + value.next,
   ].filter(Boolean).join('\n'));
+}
+
+export function renderContinuityPanel(status: Status, liveRoles: string[]) {
+  const live = clean(['Live (Core)', ...liveRoles].join('\n'));
+  return {
+    summary: clean(['Persisted (offline) · ' + status.sessionId, summary(status), live].join('\n')),
+    details: renderStatus(status, true) + '\n' + live,
+  };
 }

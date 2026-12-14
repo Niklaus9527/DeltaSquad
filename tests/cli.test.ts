@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { DecisionMenu } from '../src/control/interaction.js';
-import { confirmApproval, planTemplate, type Context, type Gate, type Plan } from '../src/control/approvals.js';
+import { ContinuityMenu, DecisionMenu, MenuInput } from '../src/control/interaction.js';
+import { approvedPlan, confirmApproval, planTemplate, previewApproval, type Context, type Gate, type Plan } from '../src/control/approvals.js';
+import { nextAction, renderContinuityPanel } from '../src/control/commands.js';
+import { captureCandidate, ensureBaseline, recordChecks, sealReport } from '../src/control/evidence.js';
 
 function fixture(project = 'project') {
   const createdRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-cli-')));
@@ -34,6 +36,29 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.DSQ_TEST_CALLS, JSON.stringify(args) + '\\n');
 const file = process.env.DSQ_TEST_STATE;
 let terminals = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : [];
+const fault = process.env.DSQ_TEST_CORE_FAULT;
+const worker = terminals.find(t => t.labels.ds_role === 'builder');
+if (fault && (args[0] !== 'get' || args.at(-1) === worker?.address) && fs.existsSync(fault)) {
+  const { operation, mode, canary, skip } = JSON.parse(fs.readFileSync(fault));
+  if (args[0] === operation && skip) {
+    fs.writeFileSync(fault, JSON.stringify({ operation, mode, canary, skip: skip - 1 }));
+  } else if (args[0] === operation) {
+    fs.unlinkSync(fault);
+    const row = { ...worker, argv: [canary], foreground: { argv: [canary] } };
+    if (mode === 'malformed') {
+      console.log(JSON.stringify(row).slice(0, -1));
+      process.exit(0);
+    }
+    if (mode === 'echo-stdout' || mode === 'echo-stderr') {
+      console[mode === 'echo-stdout' ? 'log' : 'error']('cannot use ' + canary);
+      console[mode === 'echo-stdout' ? 'error' : 'log'](JSON.stringify(row));
+      process.exit(7);
+    }
+    console.log(JSON.stringify(row));
+    console.error(JSON.stringify({error: {kind: 'unavailable', message: mode === 'terminal' ? undefined : 'private ' + canary}}));
+    process.exit(7);
+  }
+}
 const save = () => fs.writeFileSync(file, JSON.stringify(terminals));
 const value = key => args[args.indexOf(key) + 1];
 const labels = {};
@@ -132,7 +157,7 @@ if (['models', 'debug models'].includes(args.join(' '))) {
     return { advisor, dir: String(advisor.env.DELTASQUAD_SESSION_DIR) };
   }
   function terminals(): { address: string; labels: Record<string, string> }[] { return JSON.parse(readFileSync(env.DSQ_TEST_STATE!, 'utf8')); }
-  return { root, env, cli, workspace, run, ok, calls, start, terminals, clean: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, env, cli, workspace, run, ok, calls, start, terminals, stub, clean: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 test('role names match across CLI help, session overrides, workers and the review plan', () => {
@@ -704,4 +729,590 @@ test('model preflight covers resume, prewarm and effective dispatch without prob
     assert.match(f.ok('dispatch', ...workerArgs, '--model', 'override-model').stderr, /override-model/);
     assert.equal(readFileSync(log, 'utf8'), queries + 'debug models\n');
   } finally { f.clean(); }
+});
+
+test('M1/M4/M5: only existing progress gets the offline and live Advisor brief on non-TTY attach and resume', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  assert.equal(f.ok('--version').stdout.trim(), '0.9.0');
+  assert.doesNotMatch(f.ok('start', 'task').stdout, /Persisted|Continue to Advisor/);
+  const dir = JSON.parse(readFileSync(f.env.DSQ_TEST_ADVISOR!, 'utf8')).env.DELTASQUAD_SESSION_DIR;
+  const control = approvalFixture(f, dir);
+  control.approve(1);
+  control.approve(2);
+  control.request(2);
+  writeFileSync(path.join(dir, '01-requirements.md'), 'Changed scope');
+  const saved = () => ['01-requirements.md', '02-design.md', 'plan.json', 'control/approvals.json',
+    ...readdirSync(path.join(dir, 'control')).filter(name => name.startsWith('request-')).map(name => 'control/' + name)]
+    .map(name => readFileSync(path.join(dir, name)));
+  const before = saved();
+  const offline = control.status();
+  assert.match(offline.next, /Gate 1.*Gate 2/);
+  assert.equal(offline.continuity.confirmed.decisions.gate1.active, false);
+  assert.doesNotMatch(f.ok('status', 'task', '--local').stdout, /Live \(Core\)/);
+  for (const args of [['attach', 'task'], ['attach', 'task', '--write'], ['resume', 'task'], ['start', '--last'], ['start', 'task']]) {
+    const output = f.ok(...args).stdout;
+    assert.match(output, /Persisted \(offline\)[\s\S]*Approved requirements[\s\S]*Live \(Core\)/);
+    assert.match(output, /Gate 1.*Gate 2/);
+    assert.doesNotMatch(output, /Continue to Advisor|Decision IDs|node --version/);
+  }
+  assert.deepEqual(saved(), before);
+});
+
+test('M1: read-only recovery guards queued input and split paste, pages, toggles and continues', () => {
+  const menu = new ContinuityMenu();
+  const now = Date.now() + 300;
+  assert.equal(menu.key('\r', now - 300), undefined);
+  for (const key of ['\x1b[20', '0~', '\r', '\x1b[B', '\x1b[20', '1~', '\r']) {
+    assert.equal(menu.key(key, now), undefined);
+  }
+  assert.equal(menu.selected, 0);
+  assert.equal(menu.key('\x1b[B', now + 300), 'render');
+  assert.equal(menu.key('\r', now + 310), 'render');
+  assert.equal(menu.details, true);
+  assert.equal(menu.key('\x1b[C', now + 320), 'render');
+  assert.equal(menu.page, 1);
+  assert.equal(menu.key('\x1b[A', now + 330), 'render');
+  assert.equal(menu.key('\r', now + 340), 'render');
+  assert.equal(menu.details, false);
+  assert.equal(menu.page, 0);
+  assert.equal(menu.key('\r', now + 350), 'continue');
+  assert.equal(new ContinuityMenu().key('\x1b', now + 500), 'continue');
+});
+
+test('M2: CLI explicit worker stop recovers the original no-wait receipt without another send', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const control = approvalFixture(f, dir);
+  control.approve('lightweight');
+  const id = randomUUID();
+  writeFileSync(path.join(dir, 'handoffs/b1.md'), 'assignment_id: ' + id + '\nrole: builder\nslot: 1\nfiles: ["change-1.ts"]\n');
+  f.ok('dispatch', '--session', 'task', '--role', 'builder', '--no-wait');
+  assert.equal(control.status().assignments[0].state, 'intent');
+  f.ok('worker', 'stop', '--session', 'task', '--role', 'builder', '--slot', '1');
+  assert.equal(JSON.parse(f.ok('dispatch', '--session', 'task', '--status', id).stdout).state, 'completed');
+  assert.equal(f.calls().filter(args => args[0] === 'send').length, 1);
+});
+
+test('session listings fingerprint command roles without changing saved commands or ordinary model IDs', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const command = 'node task.js ' + randomUUID();
+  const { dir } = f.start('task', '--builder-cli', 'custom', '--builder-model', command, '--reviewer-model', 'review-model');
+  const metadata = path.join(dir, 'session.json');
+  const saved = JSON.parse(readFileSync(metadata, 'utf8'));
+  const contents = JSON.stringify({ ...saved, argv: [command], env: { EXTRA: command }, futureField: command });
+  writeFileSync(metadata, contents);
+  const fingerprint = createHash('sha256').update(command).digest('hex').slice(0, 12);
+  for (const args of [['sessions'], ['ls', '--all']]) {
+    const result = f.ok(...args, '--json');
+    const [summary] = JSON.parse(result.stdout);
+    assert.ok(!result.stdout.includes(command) && !result.stderr.includes(command));
+    assert.equal(summary.roles.builder.model, 'sha256-' + fingerprint);
+    assert.equal(summary.roles.reviewer.model, 'review-model');
+  }
+  assert.equal(JSON.parse(f.ok('status', 'task', '--json').stdout).roles.builder.modelFingerprint, fingerprint);
+  assert.equal(readFileSync(metadata, 'utf8'), contents);
+});
+
+test('worker list, stop and live details expose only public terminal fields', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  f.start('task', '--with', 'builder=1');
+  const rows = f.terminals();
+  const worker = rows.find(row => row.labels.ds_role === 'builder')!;
+  const labels = { ...worker.labels };
+  const secret = randomUUID();
+  Object.assign(worker, { argv: [secret], foreground: { argv: [secret] }, env: { TOKEN: secret },
+    futureField: secret, status: { state: 'idle', command: secret } });
+  worker.labels.unrelated = secret;
+  rows.find(row => row.labels.ds_role === 'advisor')!.labels.ds_model = secret;
+  writeFileSync(f.env.DSQ_TEST_STATE!, JSON.stringify(rows));
+  const expected = { address: worker.address, state: 'running', status: 'idle', cwd: f.workspace, labels };
+  const details = f.ok('status', 'task', '--details');
+  assert.ok(!details.stdout.includes(secret) && !details.stderr.includes(secret));
+  for (const action of ['list', 'stop']) {
+    const result = f.ok('worker', action, '--session', 'task');
+    assert.deepEqual(JSON.parse(result.stdout), [expected]);
+    assert.ok(!result.stderr.includes(secret));
+  }
+  assert.deepEqual(f.terminals().map(t => t.labels.ds_role), ['advisor']);
+});
+
+test('SC-08/09: live status and Advisor panel distinguish moved and reused terminals without exposing argv', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start('task', '--with', 'builder=1');
+  const control = approvalFixture(f, dir);
+  const canary = 'private-argument-' + randomUUID();
+  const safe = (text: string) => assert.equal(text.includes(canary), false);
+  control.plan.roles.builder = { cli: 'custom', model: JSON.stringify(process.execPath) + ' ' + canary };
+  control.writePlan();
+  control.approve(1);
+  const request = control.request(2);
+  safe(JSON.stringify(request));
+  safe(previewApproval(control.ctx, request.id).summary);
+  const rows = f.terminals();
+  for (const row of rows) Object.assign(row, { argv: [canary], foreground: { argv: [canary] } });
+  const start = f.calls().length;
+  for (const [live, reason] of [['identity mismatch', 'identity_mismatch'], ['address reused', 'reused_address'], ['unavailable', 'gone']]) {
+    const current = structuredClone(rows);
+    const worker = current.find(row => row.labels.ds_role === 'builder')!;
+    if (reason === 'identity_mismatch') worker.address = 'moved';
+    else if (reason === 'reused_address') worker.labels = { ds_instance: randomUUID(), ds_session: 'other' };
+    else current.splice(current.indexOf(worker), 1);
+    writeFileSync(f.env.DSQ_TEST_STATE!, JSON.stringify(current));
+    const expected = 'β Builder 1 · task @ project · ' + live;
+    const detailed = f.ok('status', 'task', '--details').stdout;
+    safe(detailed);
+    assert.ok(detailed.includes(reason));
+    const status = control.status();
+    const brief = f.ok('status', 'task').stdout;
+    const panel = renderContinuityPanel(status, brief.split('Live (Core)\n')[1].trim().split('\n'));
+    for (const text of [brief, detailed, f.ok('attach', 'task').stdout, panel.summary, panel.details]) {
+      assert.ok(text.includes(expected));
+      safe(text);
+    }
+    safe(JSON.stringify(status));
+  }
+  assert.equal(f.calls().slice(start).some(args => ['send', 'read', 'kill', 'rm'].includes(args[0])), false);
+});
+
+for (const mode of ['malformed', 'nonzero', 'echo-stdout', 'echo-stderr']) {
+  test('SC-08: ' + mode + ' Core diagnostics with private arguments stay out of status and both panels', t => {
+    const f = fixture();
+    t.after(f.clean);
+    f.ok('setup', '--preset', 'agy-codex', '--yes');
+    const { dir } = f.start('task', '--with', 'builder=1');
+    const control = approvalFixture(f, dir);
+    control.approve(1);
+    const canary = 'argument-' + randomUUID();
+    const fault = f.env.DSQ_TEST_CORE_FAULT = path.join(f.root, 'core-fault.json');
+    const arm = (operation: string) => writeFileSync(fault, JSON.stringify({ operation, mode, canary }));
+    const safe = (text: string) => assert.equal(text.includes(canary), false);
+    const run = (...args: string[]) => {
+      const result = f.run(...args);
+      safe(result.stdout);
+      safe(result.stderr);
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    arm('get');
+    const status = JSON.parse(run('status', 'task', '--json'));
+    assert.ok(existsSync(fault), 'offline JSON must not contact Core');
+    const start = f.calls().length;
+    const details = run('status', 'task', '--details');
+    const calls = f.calls().slice(start);
+    const ls = calls.findIndex(row => row[0] === 'ls');
+    assert.ok(ls > 0 && calls.slice(ls + 1).some(row => row[0] === 'get'));
+    assert.equal(existsSync(fault), false);
+    const reason = mode === 'malformed' ? /invalid (JSON|Core response)/i : /hc get.*7/;
+    assert.match(details, reason);
+    arm('get');
+    const brief = run('status', 'task');
+    const panel = renderContinuityPanel(status, brief.split('Live (Core)\n')[1].trim().split('\n'));
+    arm('get');
+    for (const text of [panel.summary, panel.details, run('attach', 'task')]) {
+      safe(text);
+      assert.match(text, /Builder 1.*Core unavailable/);
+    }
+    for (const operation of ['ls', 'server']) {
+      arm(operation);
+      const text = run('status', 'task', '--details');
+      assert.match(text, mode === 'malformed' ? /invalid (JSON|Core response)/i : new RegExp('hc ' + operation + '.*7'));
+    }
+  });
+}
+
+test('next action prioritizes recovery and human input over verification and acceptance', () => {
+  const approvals = { gate1: true, gate2: true, gate3: false };
+  const delivery = { ready: false, candidateId: 'revision', issues: ['scope'], blocked: undefined };
+  const progress = { stopping: false, approvals, priorLightweight: false, delivery, missingCheck: 'build' };
+  const active = { id: 'work', role: 'builder', slot: 1, state: 'blocked' } as const;
+  const pending = { id: 'approval-id', gate: 3, digest: 'digest' } as const;
+  assert.deepEqual(nextAction(progress), { candidate: 'revision', check: 'build' });
+  assert.equal(nextAction({ ...progress, delivery: { ...delivery, blocked: 'scope' } }), 'Advisor: scope');
+  assert.equal(nextAction({ ...progress, approvals: { ...approvals, pending } }), 'Human: inspect request approval-id for 3');
+  assert.match(String(nextAction({ ...progress, active, staleRequest: 'changed' })), /resolve builder\/1.*replace the stale/);
+  assert.match(String(nextAction({ ...progress, active, stopping: true })), /incomplete stop/);
+  assert.match(String(nextAction({ ...progress, approvals: { ...approvals, gate3: true } })), /^Accepted/);
+});
+
+test('SC-10: stale Gate 3 under valid lightweight approval only needs renewed delivery evidence', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const control = approvalFixture(f, dir);
+  const { ctx } = control;
+  control.approve('lightweight');
+  const approval = approvedPlan(ctx);
+  ensureBaseline(ctx, approval);
+  const candidateId = captureCandidate(ctx, approval).id;
+  writeFileSync(path.join(dir, 'unit.log'), 'ok');
+  recordChecks(ctx, approval, { candidateId, checks: [{ ...control.plan.checks[0], source: 'independent',
+    cwd: f.workspace, exitCode: 0, output: 'unit.log' }] });
+  const id = randomUUID(), report = 'reports/round-1-r1.md';
+  const review = { candidateId, round: 1, slot: 1, lens: 'logic' };
+  writeFileSync(path.join(dir, report), 'DSQ_REVIEW ' + JSON.stringify({ ...review, assignment_id: id, findings: [] }));
+  sealReport(ctx, { ...review, id, report, approvalId: approval.id });
+  control.request(3);
+  writeFileSync(path.join(f.workspace, control.plan.files[0]), 'changed');
+  const file = path.join(dir, 'runtime.json');
+  const runtime = JSON.parse(readFileSync(file, 'utf8'));
+  for (const condition of ['idle', 'active', 'stopping']) {
+    runtime.stopping = condition === 'stopping';
+    const task = { id: randomUUID(), state: 'intent', role: 'builder', slot: 1 };
+    runtime.assignments = condition === 'active' ? { [task.id]: task } : {};
+    writeFileSync(file, JSON.stringify(runtime));
+    const status = control.status();
+    assert.equal(status.approvals.gate1, false);
+    assert.equal(status.approvals.gate2, true);
+    assert.ok(status.staleRequest);
+    assert.doesNotMatch(status.next, /Gate [12]/);
+    assert.match(status.next, /recheck the candidate and evidence.*request Gate 3/i);
+    if (condition === 'active') assert.match(status.next, /collect/);
+    if (condition === 'stopping') assert.match(status.next, /incomplete stop/);
+  }
+});
+
+test('SC-11: close markers inside a chunk discard trailing keys and rearm both menus', () => {
+  const now = Date.now() + 300;
+  const chunk = '\x1b[200~x\x1b[201~\r';
+  for (const key of ['\r', '\x1b']) {
+    const menu = new ContinuityMenu();
+    assert.equal(menu.key(chunk, now), undefined);
+    assert.equal(menu.key(key, now + 199), undefined);
+    assert.equal(menu.key(key, now + 200), 'continue');
+  }
+  const menu = new ContinuityMenu();
+  assert.equal(menu.key(chunk + '\x1b[200~', now), undefined);
+  assert.equal(menu.key('\r', now + 300), undefined);
+  assert.equal(menu.key('\x1b[20', now + 400), undefined);
+  assert.equal(menu.key('1~\r', now + 500), undefined);
+  assert.equal(menu.key('\r', now + 700), 'continue');
+  const decision = new DecisionMenu();
+  assert.equal(decision.key(chunk, now), undefined);
+  assert.equal(decision.key('\r', now + 200), undefined);
+  assert.equal(decision.key('\x1b[B', now + 300), 'render');
+  assert.equal(decision.key(chunk, now + 400), 'render');
+  assert.equal(decision.selected, -1);
+  assert.equal(decision.key('\r', now + 600), undefined);
+  assert.equal(decision.key('\x1b', now + 700), 'cancel');
+});
+
+test('SC-11: an arrow split after a paste cannot trap either menu or queue a choice', () => {
+  const now = Date.now() + 300;
+  const chunk = '\x1b[200~x\x1b[201~\x1b[';
+  const panel = new ContinuityMenu(), decision = new DecisionMenu();
+  for (const menu of [panel, decision]) {
+    assert.equal(menu.key(chunk, now), undefined);
+    assert.equal(menu.key('B', now + 1), undefined);
+    assert.equal(menu.key('\r', now + 200), undefined);
+    assert.equal(menu.details, false);
+  }
+  assert.equal(panel.selected, 0);
+  assert.equal(decision.selected, -1);
+  assert.equal(panel.key('\r', now + 300), 'continue');
+  assert.equal(decision.key('\r', now + 300), undefined);
+  assert.equal(panel.key('\x1b', now + 600), 'continue');
+  assert.equal(decision.key('\x1b', now + 600), 'cancel');
+  assert.equal(panel.key('\x03', now + 900), 'continue');
+  assert.equal(decision.key('\x03', now + 900), 'cancel');
+  assert.equal(decision.selected, -1);
+  assert.equal(decision.key('\x1b[B', now + 1000), 'render');
+  assert.equal(decision.key('\r', now + 1100), 'accept');
+});
+
+function diagnosticFixture(t: { after(fn: () => void): void }, mode = 'terminal') {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start('task', '--with', 'builder=1');
+  const control = approvalFixture(f, dir);
+  control.approve('lightweight');
+  const id = randomUUID(), canary = 'argument-' + randomUUID();
+  const runtime = path.join(dir, 'runtime.json'), events = path.join(dir, 'events.jsonl');
+  writeFileSync(path.join(dir, 'handoffs/b1.md'), `assignment_id: ${id}\nrole: builder\nslot: 1\nfiles: ["change-1.ts"]\n`);
+  const dispatch = ['dispatch', '--session', 'task', '--role', 'builder', '--no-wait'];
+  const arm = (skip = 0) => {
+    const fault = f.env.DSQ_TEST_CORE_FAULT = path.join(f.root, 'core-fault.json');
+    writeFileSync(fault, JSON.stringify({ operation: 'get', mode, canary, skip }));
+  };
+  const safe = (text: string) => assert.equal(text.includes(canary), false, 'private terminal argument leaked');
+  const checkStatus = () => {
+    const json = f.ok('status', 'task', '--json');
+    const details = f.ok('status', 'task', '--details');
+    const panel = renderContinuityPanel(JSON.parse(json.stdout), ['Advisor · live']);
+    for (const text of [json.stdout, json.stderr, details.stdout, details.stderr, panel.summary, panel.details]) safe(text);
+    return { status: JSON.parse(json.stdout), details: details.stdout, panel };
+  };
+  return { ...f, runtime, events, id, canary, arm, dispatch, safe, checkStatus };
+}
+
+for (const mode of ['terminal', 'echo-stdout', 'echo-stderr']) {
+  const reason = mode === 'terminal' ? /hc get failed \(7\).*unavailable/ : /hc get failed \(7\).*redacted/;
+  test('SC-08: ' + mode + ' a pre-intent Core error is safe in the failed assignment, events and later status', t => {
+    const f = diagnosticFixture(t, mode);
+    f.arm(1);
+    const result = f.run(...f.dispatch);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, reason);
+    f.safe(result.stdout);
+    f.safe(result.stderr);
+    assert.equal(f.calls().filter(args => args[0] === 'send').length, 0);
+    const runtime = readFileSync(f.runtime, 'utf8');
+    const task = JSON.parse(runtime).assignments[f.id];
+    assert.equal(task.state, 'failed');
+    assert.match(task.error, reason);
+    f.safe(runtime);
+    f.safe(readFileSync(f.events, 'utf8'));
+    const { status, details, panel } = f.checkStatus();
+    assert.equal(status.assignments[0].error, task.error);
+    for (const text of [details, panel.details]) assert.match(text, reason);
+  });
+
+  test('SC-08: ' + mode + ' a worker probe warning is safe before writing events and after Core recovery', t => {
+    const f = diagnosticFixture(t, mode);
+    f.ok(...f.dispatch);
+    f.stub('herdr', `console.log(JSON.stringify({result:{pane:{pane_id:'caller',workspace_id:'space',tab_id:'tab',terminal_id:'term'},
+      process_info:{foreground_processes:[{pid:process.ppid}]}}}))`);
+    Object.assign(f.env, { HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'space', HERDR_PANE_ID: 'caller',
+      HERDR_SOCKET_PATH: path.join(f.root, 'private.sock') });
+    f.arm();
+    const attached = f.ok('attach', 'task');
+    f.safe(attached.stdout);
+    f.safe(attached.stderr);
+    const events = readFileSync(f.events, 'utf8');
+    const warning = events.trim().split('\n').map(row => JSON.parse(row)).find(row => row.type === 'view_warning' && row.role === 'builder');
+    assert.match(warning.message, reason);
+    f.safe(events);
+    f.safe(readFileSync(f.runtime, 'utf8'));
+    const { status, details } = f.checkStatus();
+    assert.equal(status.assignments[0].state, 'intent');
+    assert.ok(details.split('\n').includes(JSON.stringify(warning)));
+  });
+
+  test('SC-08: ' + mode + ' a nonzero viewer poll aborts the viewer without printing private Core output', t => {
+    const f = diagnosticFixture(t, mode);
+    const runtime = JSON.parse(readFileSync(f.runtime, 'utf8'));
+    const { address, instance } = runtime.providers['builder/1'];
+    const target = { address, instance, core: runtime.core };
+    const module = new URL('../src/hc.js', import.meta.url).href;
+    f.arm(1);
+    const before = f.calls().length;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { startViewerReporting } from ${JSON.stringify(module)};
+      process.exitCode = await startViewerReporting(${JSON.stringify(target)}, undefined, async controller =>
+        new Promise(resolve => controller.signal.addEventListener('abort', () => resolve(0), { once: true })));`],
+    { cwd: f.workspace, env: f.env, encoding: 'utf8', shell: false, timeout: 15000 });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, 1);
+    assert.equal(f.calls().slice(before).filter(args => args[0] === 'get').length, 2);
+    assert.match(run.stderr, reason);
+    f.safe(run.stdout);
+    f.safe(run.stderr);
+  });
+}
+
+test('SC-08: legacy raw runtime and event diagnostics are redacted on display without rewriting history', t => {
+  const f = diagnosticFixture(t);
+  f.ok(...f.dispatch);
+  const runtime = JSON.parse(readFileSync(f.runtime, 'utf8'));
+  const errors = [
+    'Error: hc get failed (7): {"error":{"kind":"unavailable"}}\n' +
+      JSON.stringify({ argv: [f.canary], foreground: { argv: [f.canary] }, env: { SECRET: f.canary } }),
+    'Error: hc run failed (7): cannot use ' + f.canary,
+    'Error: hc run failed (7): ' + JSON.stringify({ error: { kind: 'unavailable', message: f.canary } }),
+    'Error: hc run returned invalid JSON: ' + f.canary,
+  ];
+  for (const error of errors) {
+    runtime.assignments[f.id].error = error;
+    runtime.providers['builder/1'].error = error;
+    writeFileSync(f.runtime, JSON.stringify(runtime));
+    writeFileSync(f.events, JSON.stringify({ type: 'view_warning', message: error }) + '\n');
+    const original = [f.runtime, f.events].map(file => readFileSync(file));
+    const { status, details, panel } = f.checkStatus();
+    const operation = error.split(': ')[1];
+    for (const text of [status.assignments[0].error, status.next, panel.summary, panel.details, details]) {
+      assert.ok(text.includes(operation), text);
+    }
+    if (error.includes('unavailable')) assert.match(status.assignments[0].error, /unavailable/);
+    f.safe(f.ok('status', 'task', '--local', '--details').stdout);
+    assert.match(details, /view_warning/);
+    assert.deepEqual([f.runtime, f.events].map(file => readFileSync(file)), original);
+  }
+});
+
+test('SC-08: partial or malformed events never become diagnostic text or hide valid neighbors', t => {
+  const f = diagnosticFixture(t);
+  const message = 'Error: hc run failed (7): cannot use ' + f.canary;
+  const event = JSON.stringify({ message, ts: '2026-01-02T00:00:00Z', type: 'failed', sessionId: 'task' });
+  const cuts = Array.from({ length: event.length - 1 }, (_, i) => event.slice(0, i + 1));
+  const history = [
+    JSON.stringify({ type: 'view_warning', message: 'Safe diagnostic' }),
+    ...cuts, JSON.stringify(f.canary), JSON.stringify([{ type: 'failed', message: f.canary }]),
+    JSON.stringify({ message: f.canary }), JSON.stringify({ type: 'failed', message: { text: f.canary } }),
+    event, event.slice(0, event.indexOf(',"ts"')),
+  ].join('\n');
+  writeFileSync(f.events, history);
+  const { details } = f.checkStatus();
+  assert.match(details, /Safe diagnostic/);
+  assert.match(details, /hc run failed \(7\): Worker launch failed/);
+  f.safe(f.ok('status', 'task', '--local', '--details').stdout);
+  assert.equal(readFileSync(f.events, 'utf8'), history);
+});
+
+test('SC-11: an expired tentative Escape never consumes the first deliberate dismissal or cancellation', () => {
+  const now = Date.now() + 300;
+  const queued = '\x1b[200~x\x1b[201~\x1b';
+  for (const key of ['\x1b', '\r', '\x03']) {
+    const panel = new ContinuityMenu(), decision = new DecisionMenu();
+    assert.equal(panel.key(queued, now), undefined);
+    assert.equal(decision.key(queued, now), undefined);
+    assert.equal(panel.key(key, now + 500), 'continue');
+    assert.equal(decision.key(key, now + 500), key === '\r' ? undefined : 'cancel');
+    assert.equal(decision.selected, -1);
+    if (key === '\r') assert.equal(decision.key('\x1b[B', now + 501), 'render');
+  }
+});
+
+test('SC-11: confirmed pastes outlive debounce and split markers still suppress queued input', () => {
+  const now = Date.now() + 300;
+  const panel = new ContinuityMenu(), decision = new DecisionMenu();
+  for (const menu of [panel, decision]) {
+    assert.equal(menu.key('\x1b[20', now), undefined);
+    assert.equal(menu.key('0~x\x1b[201~', now + 1), undefined);
+    assert.equal(menu.key('\r', now + 100), undefined);
+    assert.equal(menu.key('\x1b[200~', now + 400), undefined);
+    assert.equal(menu.key('\x1b[B', now + 700), undefined);
+    assert.equal(menu.key('\r', now + 1000), undefined);
+    assert.equal(menu.key('\x1b', now + 1400), undefined);
+    assert.equal(menu.key('[201~\r', now + 2000), undefined);
+    assert.equal(menu.key('\r', now + 2100), undefined);
+  }
+  assert.equal(panel.key('\r', now + 2200), 'continue');
+  assert.equal(decision.key('\r', now + 2200), undefined);
+  assert.equal(decision.key('\x1b', now + 2400), 'cancel');
+});
+
+const pasteOpen = '\x1b[200~', pasteClose = '\x1b[201~';
+test('SC-13: a paste split at Escape cannot make a choice even if attach reads part of the opener', () => {
+  for (const First of [ContinuityMenu, DecisionMenu]) for (let consumed = 1; consumed <= pasteOpen.length; consumed++) {
+    const input = new MenuInput();
+    let time = Date.now() + 300;
+    assert.equal(new First(input).key('\x1b', time), First === ContinuityMenu ? 'continue' : 'cancel');
+    const next = new DecisionMenu(input);
+    assert.equal(next.paused, true);
+    for (const key of [...pasteOpen.slice(consumed), '\x1b[B', '\r', '\x1b[A', '\r', ...pasteClose.slice(0, -1)]) {
+      assert.equal(next.key(key, time += 500), undefined);
+      assert.equal(next.selected, -1);
+    }
+    assert.equal(next.key('~', time += 500), 'render');
+    assert.equal(next.paused, false);
+    assert.equal(next.key('\x1b[B', time + 199), undefined);
+    assert.equal(next.key('\x1b[B', time + 200), 'render');
+    assert.equal(next.key('\r', time + 201), 'accept');
+    assert.equal(new DecisionMenu(input).selected, -1);
+  }
+});
+
+test('SC-13: a paste terminator must come entirely from the current reader', () => {
+  for (const First of [ContinuityMenu, DecisionMenu]) {
+    for (let split = 1; split < pasteClose.length; split++) {
+      const suffix = pasteClose.slice(split);
+      for (const chunks of [[suffix], [...suffix]]) {
+        const input = new MenuInput();
+        let time = Date.now() + 300;
+        new First(input).key(pasteClose.slice(0, split), time);
+        // Another process owns stdin between menus. The suffix is now literal text.
+        const next = new DecisionMenu(input);
+        for (const key of [...chunks, '\x1b[B', '\r', '\x1b[A', '\r']) {
+          assert.equal(next.key(key, time += 300), undefined);
+          assert.equal(next.paused, true);
+          assert.equal(next.selected, -1);
+        }
+        next.key(pasteClose.slice(0, split), time += 300);
+        assert.equal(next.key(suffix, time += 300), 'render');
+        assert.equal(next.paused, false);
+        assert.equal(next.key('\x1b[B', time + 200), 'render');
+        assert.equal(next.key('\r', time + 201), 'accept');
+      }
+    }
+  }
+});
+
+test('SC-13: an interrupted prompt stays paused across handoffs until a clean attachment', () => {
+  const input = new MenuInput(), time = Date.now() + 300;
+  new ContinuityMenu(input).key('\x1b', time);
+  assert.equal(new DecisionMenu(input).key('\x03', time + 500), 'cancel');
+  const retry = new DecisionMenu(input);
+  assert.equal(retry.paused, true);
+  assert.equal(retry.key('\x1b[B', time + 2000), undefined);
+  assert.equal(retry.key('\r', time + 3000), undefined);
+  assert.equal(retry.key(pasteClose + '\x1b[', time + 3100), undefined);
+  assert.equal(retry.key('\x1b[B', time + 3400), 'render');
+  assert.equal(retry.paused, false);
+  assert.equal(retry.selected, -1, 'resuming the prompt must not also select an option');
+  assert.equal(retry.key('\r', time + 3800), undefined);
+  const fresh = new MenuInput();
+  assert.equal(new ContinuityMenu(fresh).key('\r', time), 'continue');
+  assert.equal(new DecisionMenu(fresh).paused, false);
+});
+
+for (const delay of [1, 199, 200, 250, 1000]) {
+  test('SC-13: split paste markers protect both menus across a ' + delay + 'ms gap', () => {
+    for (let split = 2; split < pasteOpen.length; split++) {
+      const panel = new ContinuityMenu(), decision = new DecisionMenu();
+      const now = Date.now() + 300;
+      for (const menu of [panel, decision]) {
+        assert.equal(menu.key(pasteOpen.slice(0, split), now), undefined);
+        let time = now + delay;
+        assert.equal(menu.key(pasteOpen.slice(split), time), undefined);
+        for (const key of ['\x1b[B', '\r', '\x1b[A', '\r', '\x1b[C', '\x03']) {
+          assert.equal(menu.key(key, ++time), undefined, 'split after byte ' + split);
+        }
+        assert.equal(menu.key(pasteClose.slice(0, split), ++time), undefined);
+        time += delay;
+        assert.equal(menu.key(pasteClose.slice(split) + '\r', time), undefined);
+        assert.equal(menu.key('\x1b[B', time + 199), undefined);
+        assert.equal(menu.selected, menu === panel ? 0 : -1);
+        assert.equal(menu.details, false);
+        assert.equal(menu.page, 0);
+        assert.equal(menu.key('\x1b[B', time + 200), 'render');
+        assert.equal(menu.key('\r', time + 201), menu === panel ? 'render' : 'accept');
+      }
+      assert.equal(panel.details, true);
+    }
+  });
+}
+
+test('SC-13: a queued Escape can begin another paste one byte at a time', () => {
+  for (const menu of [new ContinuityMenu(), new DecisionMenu()]) {
+    let time = Date.now() + 300;
+    assert.equal(menu.key(pasteOpen + pasteClose + '\x1b', time), undefined);
+    for (const key of [...pasteOpen.slice(1), '\x1b[A', '\r', ...pasteClose]) {
+      time += 500;
+      assert.equal(menu.key(key, time), undefined);
+    }
+    assert.equal(menu.key('\x1b', time + 200), menu instanceof ContinuityMenu ? 'continue' : 'cancel');
+  }
+});
+
+test('SC-13: deliberate navigation disproves an old incomplete escape sequence', () => {
+  for (const fragment of ['\x1b[', '\x1b[2', '\x1b[20', '\x1b[200']) {
+    const menu = new DecisionMenu(), panel = new ContinuityMenu();
+    const time = Date.now() + 300;
+    for (const input of [menu, panel]) {
+      assert.equal(input.key(fragment, time), undefined);
+      assert.equal(input.key('\x1b[A', time + 200), 'render');
+      assert.equal(input.key('\r', time + 201), input === menu ? 'revise' : 'render');
+    }
+  }
 });
