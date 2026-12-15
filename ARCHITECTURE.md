@@ -184,6 +184,12 @@ path with different content fails. A compact message carries relative
 paths and identities to the worker. Its serialized size must be below
 900 UTF-8 bytes. Long instructions belong in the handoff.
 
+[`ROLE_DEFS`](src/config.ts) declares the mode and write scope for each role.
+The registry rejects inconsistent launch requests before invoking an adapter.
+Adapters select tool rules from the scope, supported options and target path.
+Model selection remains part of process identity. Neither a model name nor a
+role prompt can grant additional permissions.
+
 For [single-file submission](docs/adapters.md#when-can-a-reviewer-submit-without-a-prompt),
 the coordinator chooses the file at launch, before a round exists. The
 instance ID and tool arguments bind the choice to that process. A handoff

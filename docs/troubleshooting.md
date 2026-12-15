@@ -186,10 +186,11 @@ resolve outside the target worktree.
 ## The Reviewer finished but the result is unresolved
 
 Find the session directory with `dsq status feature-search --local`.
-For round 1 and slot 1, look for `reports/round-1-r1.md`. The report must contain the
-assignment UUID. Check that the Reviewer could write this file and emitted a
-matching `DSQ_RESULT` line. Have the Reviewer supply missing evidence, then
-query the original UUID. Keep the report and the reply for human review.
+For round 1 and slot 1, the published report is `reports/round-1-r1.md`.
+If the Reviewer was given a [submission file](adapters.md#when-can-a-reviewer-submit-without-a-prompt),
+check that file first. DeltaSquad publishes it after receiving a matching
+`DSQ_RESULT` and validating the report. Have the Reviewer correct missing
+evidence in its assigned file, then query the original UUID.
 
 A reply or a prose report alone cannot satisfy a required review. Check the
 single `DSQ_REVIEW` line against the assignment ID, candidate ID, round, slot,

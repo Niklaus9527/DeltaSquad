@@ -1,32 +1,25 @@
 import { binaryCheck, execSafe } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
 import { assertDraftTarget } from '../shared/assignment-paths.js';
+import { canTargetFile, literalToolPath } from './shared/permissions.js';
 
 const fileTools = 'Read,Glob,Grep,LS';
 const readTools = `${fileTools},Bash(git status),Bash(git diff),Bash(git diff --cached),Bash(git log)`;
 const policyPath = (value: string) => {
-  const normalized = value.replace(/\\/g, '/').replace(/\/$/, '');
-  if (/[(),*?\[\]\r\n]/.test(normalized)) throw new Error('Path cannot be represented safely in tool policy');
-  return normalized;
+  if (!literalToolPath(value)) throw new Error('Path cannot be represented safely in tool policy');
+  return value.replace(/\\/g, '/').replace(/\/$/, '');
 };
 function reviewerPolicy(reportDir: string, draft?: string) {
-  // Keep the original fingerprint for already running direct-write processes.
-  let target = policyPath(reportDir) + '/**';
-  if (draft) {
-    assertDraftTarget(reportDir, draft);
-    if (process.platform !== 'win32' && draft.includes('\\')) throw new Error('Invalid Reviewer draft path');
-    // Claude Code anchors / at the settings source and // at the filesystem root.
-    const absolute = policyPath(draft).replace(/^([a-z]):\//i, (_, drive: string) => '/' + drive.toLowerCase() + '/');
-    target = '/' + absolute;
-  }
-  return ['--disallowedTools', 'NotebookEdit', '--allowedTools', `${readTools},Write(${target}),Edit(${target})`];
+  const flags = ['--disallowedTools', 'NotebookEdit', '--allowedTools'];
+  if (!draft) return [...flags, readTools];
+  assertDraftTarget(reportDir, draft);
+  // Edit covers both edits and writes. A leading // anchors the rule at the filesystem root.
+  const absolute = policyPath(draft).replace(/^([a-z]):\//i, (_, drive: string) => '/' + drive.toLowerCase() + '/');
+  return [...flags, `${readTools},Edit(/${absolute})`];
 }
 export const claude: Adapter = {
   id: 'claude', displayName: 'Claude Code', familyHint: 'anthropic', isolation: 'tool-policy',
-  builtin: true, reviewerPolicy,
-  async canStageReview(dir) {
-    return process.platform === 'win32' ? /^[A-Z]:\\/i.test(dir) : !dir.includes('\\');
-  },
+  builtin: true, reviewerPolicy, canStageReview: canTargetFile,
   install: {
     kind: 'npm', package: '@anthropic-ai/claude-code', minimumNode: 22,
     hint: 'npm install -g @anthropic-ai/claude-code',

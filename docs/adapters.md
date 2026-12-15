@@ -31,16 +31,17 @@ with you. Discovery never sends a prompt or edits provider settings.
 
 ### What protects the review workspace?
 
-The [Reviewer contract](../assets/roles/reviewer.md) directs the agent to read
-the project and write only its assigned report. Each adapter requests
-different controls from the host CLI.
+Role instructions guide the agent. Editing a role's Markdown cannot grant
+permissions. DeltaSquad checks the role's scope before building the command.
+The Advisor coordinates session documents, the Builder works on assigned
+files and the Reviewer submits a report. The host CLI enforces its own rules.
 
 | Adapter | Declared isolation | Reviewer launch behavior |
 | --- | --- | --- |
-| `agy` | `soft-policy` | Requests plan mode. A verified combination can submit through one file. |
+| `agy` | `soft-policy` | Requires plan mode. Requests a session rule for one file when supported. |
 | `codex` | `os-sandbox` | Passes `-C` with the report directory, requests workspace writes and disables sandbox network access. |
-| `claude` | `tool-policy` | Requests reads, specific Git commands and Write/Edit for the instance's submission file on supported paths. Disallows NotebookEdit. |
-| `copilot` | `tool-policy` | Adds the report directory and a write rule for that directory. |
+| `claude` | `tool-policy` | Requests reads, specific Git commands and an [Edit rule](https://code.claude.com/docs/en/permissions#read-and-edit) for edits and writes to the submission file. Disallows NotebookEdit. |
+| `copilot` | `tool-policy` | Requests `write` for the instance's submission file without adding a trusted directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
 New Codex Builders and Reviewers use `-a never`. They should report a
@@ -59,12 +60,24 @@ Use the normal `reports/round-<N>-r<slot>.md` path in the handoff. If the
 launch contract specifies a submission file, the Reviewer writes only
 that file. DeltaSquad checks the receipt and report before publishing a
 separate copy. The next round reuses the same process and submission file.
+If a directory alias or special character prevents an exact rule, these
+adapters omit the file grant. They never substitute a directory wildcard.
+Copilot may still ask about paths outside the project. Its
+[`--add-dir` option](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+also trusts skills and agents, so DeltaSquad leaves it off.
 
-On macOS, `agy` 1.5.31 with `gemini-4-hydrogen-high` can use a session-only
-`write_file` rule. It replaces the CLI allow list for this Reviewer with
-one path. It grants no shell commands. Unverified combinations, explicit
-CLI `ask` rules, strict mode and unreadable settings keep interactive
-plan mode. DeltaSquad never saves settings in a provider directory.
+Changing the model or installing a CLI update does not by itself disable
+submission. For `agy`, a new Reviewer checks `--help` for plan mode and
+[`--settings`](https://antigravity.google/docs/settings/?tab=cli).
+The session rule replaces this process's allow list with one `write_file`
+target. It grants no shell commands. The CLI must support plan mode even
+when the optional session rule is unavailable.
+
+DeltaSquad omits the rule if it cannot verify support, read the policy
+or express one unambiguous path. This includes explicit CLI `ask` rules,
+strict mode and drive-qualified paths because
+[agy drops the drive letter](https://antigravity.google/docs/permissions/?tab=cli).
+DeltaSquad never saves settings in a provider directory.
 Project trust, account access and human approvals remain separate.
 
 These settings describe launch requests. The installed CLI, account,
@@ -154,8 +167,9 @@ returns arguments, a working directory and environment data. A built-in that
 launches a Reviewer in the report directory declares `reviewerCwd: 'report_dir'`.
 When adding Reviewer tool grants, reuse `reviewerPolicy(reportDir, draft)` in
 `build` so the same arguments identify which process can be reused.
-Implement `canStageReview` only for single-file submission. The coordinator
-checks it at launch and derives the path from the process instance.
+Implement `canStageReview(reportDir, env)` only for single-file submission.
+Check the path and any optional CLI capability at launch. The coordinator
+derives the file from the process instance and retains it across rounds.
 Use `modelCatalog` only for bounded discovery and return an unknown result
 when access cannot be determined. Leave process launch and orchestration
 to the coordinator.

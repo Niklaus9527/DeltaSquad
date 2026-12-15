@@ -4,34 +4,45 @@ import { binaryCheck, execSafe } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog } from '../config.js';
 import { assertDraftTarget } from '../shared/assignment-paths.js';
 import { parseCatalog } from './shared/catalog.js';
+import { canTargetFile } from './shared/permissions.js';
 const recommended = ['Gemini 4 Neon (High)', 'Gemini 4 Neon (Low)'];
 
-// Only this interactive combination has been exercised with a file-scoped grant.
-// A session allow list replaces the CLI allow list. Never transmit user rules.
-function safeDirectory(dir: string) {
-  return path.isAbsolute(dir) && path.resolve(dir) === dir && !/[(),*?[\]\\\x00-\x1f\x7f]/.test(dir);
+// Drive letters are discarded by this CLI's path matcher. Only grant a path
+// that still identifies the same file after normalization.
+function exactTarget(dir: string) {
+  return dir.startsWith('/') && canTargetFile(dir);
 }
-async function canStageReview(dir: string, model: string, env: NodeJS.ProcessEnv) {
-  if (process.platform !== 'darwin' || !env.HOME || model !== 'gemini-4-hydrogen-high' || !safeDirectory(dir)) return false;
-  const version = await execSafe('agy', ['--version'], { env, timeout: 3000 });
-  if (!version.ok || version.stdout.trim() !== '1.5.31') return false;
+
+function permitsSessionRule(home: string) {
   // This CLI can prefer Allow over an identical Ask target. Keep interactive
   // review if we cannot establish that the user's CLI policy has no Ask rules.
   try {
-    const file = path.join(env.HOME, '.gemini', 'antigravity-cli', 'settings.json');
+    const file = path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
     const entry = lstatSync(file, { throwIfNoEntry: false });
     if (!entry) return true;
     if (!entry.isFile()) return false;
     const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
+    if (settings.permissions !== undefined && (!settings.permissions
+      || typeof settings.permissions !== 'object' || Array.isArray(settings.permissions))) return false;
     const ask = settings.permissions?.ask;
     return (ask === undefined || (Array.isArray(ask) && !ask.length)) && settings.toolPermission !== 'strict';
   } catch { return false; }
 }
 
-function reviewerPolicy(dir: string, draft?: string): string[] {
-  if (!draft) return [];
+async function canStageReview(dir: string, env: NodeJS.ProcessEnv) {
+  if (!exactTarget(dir) || !env.HOME || !path.isAbsolute(env.HOME) || !permitsSessionRule(env.HOME)) return false;
+  // Probe optional switches at launch. Help can be printed on either stream.
+  const help = await execSafe('agy', ['--help'], { env, timeout: 3000 });
+  const flags = help.stdout + '\n' + help.stderr;
+  return help.ok && /^[ \t]*--settings(?:[ \t=]|$)/m.test(flags)
+    && /^[ \t]*--mode[ \t=].*\bplan\b/m.test(flags);
+}
+
+function reviewerPolicy(dir: string, draft?: string) {
+  if (!draft) return;
   assertDraftTarget(dir, draft);
-  if (!safeDirectory(dir)) throw new Error('Invalid Reviewer draft path');
+  if (!exactTarget(dir)) throw new Error('Invalid Reviewer draft path');
   return ['--settings', JSON.stringify({ permissions: { allow: [`write_file(${draft})`] } })];
 }
 
@@ -71,7 +82,7 @@ export const agy: Adapter = {
     if (req.writeScope === 'report_dir' || req.writeScope === 'readonly') {
       argv.push('--mode', 'plan');
     }
-    if (req.writeScope === 'report_dir') argv.push(...reviewerPolicy(req.reportDir, req.reportDraft));
+    if (req.writeScope === 'report_dir') argv.push(...(reviewerPolicy(req.reportDir, req.reportDraft) ?? []));
     argv.push('--prompt-interactive', req.prompt);
     return { argv, cwd: req.cwd, env: baseDeltaSquadEnv(req) };
   },

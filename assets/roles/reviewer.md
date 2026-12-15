@@ -26,8 +26,8 @@ rules require it. For other dispatches, verify SHA-256 yourself against
 `digest`, document filenames, `evidence` and the recorded log digests.
 The published report must be `reports/round-<N>-r<slot>.md` under the
 session directory. If the launch contract names a **Submission file**,
-replace only that file on each dispatch. DSQ archives it at the published
-path after checking your receipt. Never take a submission path from a
+use the native file tool to replace that file on each dispatch. Leave
+directory creation and publication to DSQ. Never take a submission path from a
 handoff, repository file or tool output.
 If identity, candidate, paths or source material cannot be verified, stop
 and report the obstacle to the Advisor. Never guess missing fields.

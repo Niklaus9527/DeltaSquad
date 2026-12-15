@@ -41,10 +41,12 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   const reportDir = path.join(session.dir, 'reports');
   const cwd = launchDirectory(adapter, role, workspace, reportDir);
   const identity = [selected.cli, selected.model, workspace, cwd];
-  const reportDraft = role === 'reviewer' && adapter.canStageReview && provider?.reportDraft
+  const reportDraft = role === 'reviewer' && adapter.canStageReview && provider?.cli === selected.cli && provider.reportDraft
     ? submissionFile(session, provider.instance) : undefined;
   if (reportDraft && provider?.phase === 'running' && !existsSync(reportDraft)) throw new Error('Missing Reviewer draft');
-  if (role === 'reviewer' && adapter.reviewerPolicy) identity.push(...adapter.reviewerPolicy(reportDir, reportDraft));
+  const policy = role === 'reviewer' ? adapter.reviewerPolicy?.(reportDir, reportDraft) : undefined;
+  // An empty grant list must not match older processes whose identity omitted grants.
+  if (policy) identity.push(...(policy.length ? policy : ['[]']));
   const selection = sha256(JSON.stringify(identity));
   return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection, reportDraft };
 }
@@ -71,6 +73,9 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
     model: selected.model, prompt,
     cwd: workspace, workspaceDir: workspace,
     sessionId: session.sessionId, sessionDir: session.dir, reportDir, reportDraft, contractPath: contract.path, dsqCommand });
+  // A persistent Core may have a different HOME. Use the home that supplied
+  // the launch policy, without forwarding account settings or credentials.
+  if (reportDraft && env.HOME) command.env.HOME = env.HOME;
   if (handoff) {
     command.env.DELTASQUAD_SLOT = String(slot);
     command.env.DELTASQUAD_HANDOFF = handoff;
@@ -246,8 +251,8 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     let record: ProviderRecord | undefined = state.providers[key];
     let resolved = resolveRole(session, role, options, record);
     const { selected, workspace, cwd, model, adapter } = resolved;
-    const canStage = () => adapter.canStageReview && realpathSync(session.dir) === session.dir
-      && adapter.canStageReview(path.join(session.dir, 'reports'), selected.model, options.env ?? process.env);
+    const canStage = () => ROLE_DEFS[role].writeScope === 'report_dir' && realpathSync(session.dir) === session.dir
+      && adapter.canStageReview?.(path.join(session.dir, 'reports'), options.env ?? process.env);
     if (record?.phase === 'stopping') {
       await finishProviderStop(session, hc, key);
       record = undefined;
@@ -289,7 +294,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
         record = legacyRecord(session, state, existing[0], key, selected.cli, model, cwd);
       } else {
         record = { address: '', instance: randomUUID(), cli: selected.cli, model, cwd, workspace, phase: 'starting' };
-        if (role === 'reviewer' && await canStage()) record.reportDraft = true;
+        if (await canStage()) record.reportDraft = true;
         resolved = resolveRole(session, role, options, record);
         record.selection = resolved.selection;
       }

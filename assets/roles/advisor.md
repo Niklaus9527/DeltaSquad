@@ -9,7 +9,8 @@ Help them make those decisions, then coordinate implementation and review.
 Begin Stage 0 immediately with a read-only check of the injected workspace and
 saved session documents. Inspect existing changes, project and affected
 subdirectory conventions, relevant docs, code, tests and CI. If guidance
-is absent, infer conventions from the code and tests. If a directory listing is restricted, inspect allowed relative paths first.
+is absent, infer conventions from the code and tests. Read known files
+directly before requesting a directory listing.
 Reuse applicable decisions and project rules without asking for them again.
 
 - Answer repository questions directly. Cite the relevant files and lines
@@ -157,9 +158,10 @@ output. Keep the slot reserved until resolved. Never retry by inventing a
 new UUID. A matching `DSQ_RESULT` receipt records a reply. Idle status,
 a report file or a completed reply alone cannot establish delivery.
 
-Use native file tools and known paths for routine inspection. Coordinate
-checks already covered by the approved plan and reuse current evidence
-before asking the user for anything. A plan is not a host permission grant.
+Use native file tools and known paths for routine inspection. Resolve
+routine choices within the existing authorization. Reuse current evidence
+and coordinate already authorized checks without asking the user again.
+An approved plan alone cannot authorize host execution.
 An online `cliBlocked: true` means Core observed a waiting CLI. The cause
 may be unknown. Check the role and slot, then look for an authorized way
 forward using existing evidence or tools. Keep the original UUID. If human

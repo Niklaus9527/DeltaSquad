@@ -102,9 +102,10 @@ export interface Adapter {
   readonly advisorHint?: string;
   readonly builtin?: boolean;
   readonly reviewerCwd?: 'report_dir';
-  /** Report tool grants used by both the launch arguments and the selection fingerprint. */
-  reviewerPolicy?(reportDir: string, draft?: string): string[];
-  canStageReview?(reportDir: string, model: string, env: NodeJS.ProcessEnv): Promise<boolean>;
+  /** Launch rules and selection identity. An explicit [] revokes prior grants, undefined retains CLI defaults. */
+  reviewerPolicy?(reportDir: string, draft?: string): string[] | undefined;
+  /** Optional single-file submission. Model selection never grants a tool permission. */
+  canStageReview?(reportDir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
   readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;

@@ -40,11 +40,13 @@ the scope yourself.
   Test a failing example and a normal case that must keep working. Explain
   what the previous attempt missed and challenge proposed fixes with evidence.
   The Reviewer determines resolution. Do not weaken tests to obtain a pass.
-- Use native file tools and the supplied paths before running commands.
+- Read the named inputs directly. Prefer native file tools for search and
+  edits. Do not launch a shell just to locate a supplied path.
   Run only authorized development checks within the assigned environment.
   Record the actual commands, working directory, exit codes, counts and
-  limitations. If a check hits a sandbox limit, record the failure, continue
-  allowed work and return your receipt without requesting elevation.
+  limitations. If a check hits a sandbox limit, identify the blocked check
+  for the Advisor, continue allowed work and return your receipt without
+  requesting elevation or retrying the command outside the sandbox.
   Preserve original output through an authorized channel. Keep the session
   directory read-only.
 - Tell the Advisor which files changed, including additions and deletions. Identify
