@@ -135,6 +135,7 @@ console.log(JSON.stringify(result));
   for (const name of ['agy', 'codex', 'claude', 'copilot']) stub(name, `
 const args = process.argv.slice(2);
 const fs = require('node:fs');
+if (args[0] === '--help') process.exit(0);
 if (['models', 'debug models'].includes(args.join(' '))) {
   if (process.env.DSQ_TEST_CATALOG_LOG) {
     fs.appendFileSync(process.env.DSQ_TEST_CATALOG_LOG, args.join(' ') + '\\n');

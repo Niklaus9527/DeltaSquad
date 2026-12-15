@@ -2,12 +2,13 @@ import { isUtf8 } from 'node:buffer';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteText, type WorkerRole } from './config.js';
-import { dispatchPath, documentPath, evidencePath, handoffPath, isReviewReport } from './shared/assignment-paths.js';
+import { builderInputPath, dispatchPath, documentPath, evidencePath, handoffPath, isReviewReport } from './shared/assignment-paths.js';
 import { approvedPlan, bindLightweight, type Context } from './control/approvals.js';
 import { reviewBasis, type captureCandidate } from './control/evidence.js';
 import { scopedFiles } from './scope.js';
 import { sha256 } from './shared/hash.js';
 import { isUuid } from './shared/validation.js';
+import type { Assignment } from './session/types.js';
 
 type Approval = ReturnType<typeof approvedPlan>;
 
@@ -69,16 +70,21 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
     design: documentPath('design', sha256(design)),
     evidence: evidence?.digest,
   };
-  const message = JSON.stringify({
+  const encode = (files?: string[]) => JSON.stringify({
     assignment_id: id, role, slot, handoff: dispatchPath(id), source, digest: hash,
-    ...documents, candidateId: candidate?.id, round, lens, report,
-    instruction: evidence
+    ...documents, files, candidateId: candidate?.id, round, lens, report,
+    instruction: evidence || files
       ? 'Paths from DELTASQUAD_SESSION_DIR. DSQ verifies SHA-256. Emit DSQ_RESULT JSON.'
       : 'Paths from DELTASQUAD_SESSION_DIR. Verify SHA-256. Emit DSQ_RESULT JSON.',
   });
+  // Bind the complete write scope before edits. A large assignment keeps the
+  // original pre-edit hash check rather than sending a partial file list.
+  const scoped = role === 'builder' ? encode(handoff.scope) : undefined;
+  const includeFiles = scoped !== undefined && Buffer.byteLength(scoped, 'utf8') < 900;
+  const message = includeFiles ? scoped : encode();
   if (Buffer.byteLength(message, 'utf8') >= 900) throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
 
-  function seal() {
+  function seal(builderInstance?: string) {
     // The session lock guards DSQ state, not edits to the drafts during a worktree scan.
     const current = approvedPlan(session, role === 'builder' ? id : undefined);
     if (current.id !== approval.id || realpathSync(file) !== file || !readFileSync(file).equals(Buffer.from(text))) {
@@ -92,7 +98,17 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
     snapshot(dir, dispatchPath(id), text);
     snapshot(dir, documents.requirements, requirements);
     snapshot(dir, documents.design, design);
+    // A prewarmed process knows its input path but never chooses its contents.
+    // The immutable snapshots remain the authority for recovery.
+    const bindings: NonNullable<Assignment['documents']> = { ...documents, verifyOnReceipt: true };
+    if (role === 'builder' && builderInstance) {
+      const input = includeFiles ? [`# ${dispatchPath(id)}`, text, `# ${documents.requirements}`, requirements,
+        `# ${documents.design}`, design, ''].join('\n\n') : '';
+      atomicWriteText(path.join(dir, builderInputPath(builderInstance)), input);
+      bindings.inputDigest = includeFiles ? sha256(input) : null;
+    }
     if (role === 'builder' && current.lightweight) bindLightweight(session, current.id, id);
+    return bindings;
   }
-  return { message, seal, documents: evidence ? { ...documents, verifyOnReceipt: true as const } : documents };
+  return { message, seal };
 }

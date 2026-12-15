@@ -29,12 +29,32 @@ If the Codex probe fails, the adapter can read `models_cache.json` under
 An [unknown model status](configuration.md#check-sign-in) leaves the choice
 with you. Discovery never sends a prompt or edits provider settings.
 
-### What protects the review workspace?
+### Which actions can run without an extra prompt?
 
-Role instructions guide the agent. Editing a role's Markdown cannot grant
-permissions. DeltaSquad checks the role's scope before building the command.
-The Advisor coordinates session documents, the Builder works on assigned
-files and the Reviewer submits a report. The host CLI enforces its own rules.
+DeltaSquad selects rules by role, target path and CLI capability. Changing
+the model needs no permission setup. A [role change after approval](configuration.md#override-one-session)
+still requires checking the plan. The CLI enforces access. Editing a role's
+Markdown cannot grant tools.
+
+| Role | Routine work | Optional file rules in agy, Claude Code and Copilot |
+| --- | --- | --- |
+| Advisor | Read supplied paths directly and reuse the current status | Write the three numbered drafts, `plan.json`, `handoffs/b1.md` and `handoffs/r1.md` |
+| Builder | Read one input per assignment and check the exact dispatched files before editing | Read only its instance's input file through the added rule |
+| Reviewer | Check named snapshots and report findings | Write one submission file per instance |
+
+The coordinator verifies the inputs when dispatching and collecting work.
+An oversized Builder file list keeps the original pre-edit hash check.
+Prewarming grants no extra source writes. A Builder may still need the
+CLI's permission for edits or commands. Additional slots use the CLI's
+defaults for their handoff drafts. No role can approve a human gate.
+
+For agy, the session option [overrides CLI settings](https://antigravity.google/docs/settings/?tab=cli).
+If you already have an allow list, Advisor and Builder keep it and omit
+the optional grants. A Builder can still read the combined input with
+its existing permissions. Custom tools receive the role guidance through
+`{PROMPT}` and use their own flags. DeltaSquad never guesses a permission mode.
+
+### What protects the review workspace?
 
 | Adapter | Declared isolation | Reviewer launch behavior |
 | --- | --- | --- |
@@ -44,7 +64,7 @@ files and the Reviewer submits a report. The host CLI enforces its own rules.
 | `copilot` | `tool-policy` | Requests `write` for the instance's submission file without adding a trusted directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
-New Codex Builders and Reviewers use `-a never`. They should report a
+New [Codex](https://developers.openai.com/codex/cli/reference/) Builders and Reviewers use `-a never`. They should report a
 sandbox restriction and continue the work they can perform. This grants
 no additional access. A Codex Advisor keeps `-a on-request`. Reusing an
 older process preserves its original policy.
@@ -71,7 +91,8 @@ submission. For `agy`, a new Reviewer checks `--help` for plan mode and
 [`--settings`](https://antigravity.google/docs/settings/?tab=cli).
 The session rule replaces this process's allow list with one `write_file`
 target. It grants no shell commands. The CLI must support plan mode even
-when the optional session rule is unavailable.
+when the optional session rule is unavailable. Advisor and Builder only
+need the settings switch for their optional rules.
 
 DeltaSquad omits the rule if it cannot verify support, read the policy
 or express one unambiguous path. This includes explicit CLI `ask` rules,
@@ -165,11 +186,11 @@ Implement it under `src/adapters/` and add it to the
 role combinations in [presets](../assets/presets/). The `build` method
 returns arguments, a working directory and environment data. A built-in that
 launches a Reviewer in the report directory declares `reviewerCwd: 'report_dir'`.
-When adding Reviewer tool grants, reuse `reviewerPolicy(reportDir, draft)` in
+When adding tool grants, reuse `toolPolicy(request)` in
 `build` so the same arguments identify which process can be reused.
-Implement `canStageReview(reportDir, env)` only for single-file submission.
-Check the path and any optional CLI capability at launch. The coordinator
-derives the file from the process instance and retains it across rounds.
+Implement `canUseRoleFiles(dir, env, role)` to check paths and optional
+CLI capabilities at launch. Translate the coordinator's [role files](../src/adapters/shared/permissions.ts)
+to exact rules. Omit the grant if the CLI cannot express its scope.
 Use `modelCatalog` only for bounded discovery and return an unknown result
 when access cannot be determined. Leave process launch and orchestration
 to the coordinator.

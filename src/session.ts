@@ -137,10 +137,9 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       const current = JSON.parse(readFileSync(path.join(session.dir, 'session.json'), 'utf8'));
       if (roleIds.some(key => current.roles[key].cli !== session.roles[key].cli
         || current.roles[key].model !== session.roles[key].model)) throw new Error('Session role defaults changed before dispatch');
-      task.seal();
+      assignment.documents = task.seal(record.sessionFiles ? record.instance : undefined);
       assignment.state = 'intent';
       assignment.provider = { ...record };
-      assignment.documents = task.documents;
       return assignment;
     });
     deadline = performance.now() + timeout;

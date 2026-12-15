@@ -49,6 +49,7 @@ export interface ProviderRecord {
   workspace?: string;
   selection?: string;
   reportDraft?: true;
+  sessionFiles?: 'rules' | 'input-only';
   approvalPolicy?: BuiltCommand['approvalPolicy'];
   phase: 'starting' | 'running' | 'stopping';
   legacy?: boolean;
@@ -69,7 +70,8 @@ export interface Assignment {
   candidateId?: string;
   lens?: string;
   round?: number;
-  documents?: { requirements: string; design: string; evidence?: string; verifyOnReceipt?: true };
+  documents?: { requirements: string; design: string; evidence?: string; verifyOnReceipt?: true; inputDigest?: string | null };
+  inputsRejected?: true;
   state: 'preparing' | 'intent' | 'dispatch_unknown' | 'completed' | 'failed' | 'blocked' | 'interrupted';
   provider?: ProviderRecord;
   error?: string;

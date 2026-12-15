@@ -44,18 +44,22 @@ export interface ModelCatalog {
   ids: string[];
   hidden?: string[];
 }
-export interface BuildRequest {
+export interface RolePolicy {
   role: RoleId;
-  mode: RoleMode;
   writeScope: WriteScope;
+  sessionDir: string;
+  reportDir: string;
+  reportDraft?: string;
+  /** Opt in to the fixed Advisor drafts or a Builder's own read-only input. */
+  fileRuleInstance?: string;
+}
+export interface BuildRequest extends RolePolicy {
+  mode: RoleMode;
   model: string;
   prompt: string;
   cwd: string;
   workspaceDir: string;
   sessionId: string;
-  sessionDir: string;
-  reportDir: string;
-  reportDraft?: string;
   contractPath: string;
   dsqCommand: string;
 }
@@ -103,9 +107,9 @@ export interface Adapter {
   readonly builtin?: boolean;
   readonly reviewerCwd?: 'report_dir';
   /** Launch rules and selection identity. An explicit [] revokes prior grants, undefined retains CLI defaults. */
-  reviewerPolicy?(reportDir: string, draft?: string): string[] | undefined;
-  /** Optional single-file submission. Model selection never grants a tool permission. */
-  canStageReview?(reportDir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
+  toolPolicy?(request: RolePolicy): string[] | undefined;
+  /** Optional process-local rules. Model selection never grants a tool permission. */
+  canUseRoleFiles?(dir: string, env: NodeJS.ProcessEnv, role: RoleId): boolean | Promise<boolean>;
   readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;

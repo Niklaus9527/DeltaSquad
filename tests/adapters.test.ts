@@ -208,9 +208,7 @@ for (const role of ['advisor', 'builder', 'reviewer'] as const) test(`claude ${r
   }
   if (role === 'advisor') {
     const tools = valueAfter(built.argv, '--allowedTools');
-    assert.ok(tools.includes('Bash(hc *)'));
-    assert.ok(tools.includes('Bash(dsq *)'));
-    assert.ok(tools.includes(`Write(${req().sessionDir}/**)`));
+    assert.doesNotMatch(tools, /\*|Bash\((?:hc|herdr|dsq|deltasquad)|Write\(|Edit\(/);
   }
   if (role === 'builder') assert.ok(!built.argv.includes('--allowedTools'));
 });
@@ -226,7 +224,7 @@ test('copilot never substitutes directory access for a missing single-file grant
   assert.ok(!built.argv.some(v => v.startsWith('--allow-tool') || v === '--add-dir'));
   assert.equal(valueAfter(built.argv, '-i'), req().prompt);
 });
-test('only Reviewer tool rules affect selections and staged grants bind the exact file', t => {
+test('tool policy is part of role selection and staged grants bind the exact file', t => {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq policy Δ-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const env = isolatedEnv(root), workspace = path.join(root, 'project');
@@ -241,17 +239,17 @@ test('only Reviewer tool rules affect selections and staged grants bind the exac
       const current = resolveRole(first, role, { cli, model, env });
       const original = [cli, model, current.workspace, current.cwd];
       const legacy = sha256(JSON.stringify(original));
-      if (role === 'reviewer' && ['claude', 'copilot'].includes(cli)) assert.notEqual(current.selection, legacy);
+      if ((role === 'reviewer' && ['claude', 'copilot'].includes(cli)) || (role === 'advisor' && cli === 'claude')) assert.notEqual(current.selection, legacy);
       else assert.equal(current.selection, legacy, cli + ' ' + role);
-      if (role === 'reviewer' && adapter.canStageReview && (cli !== 'agy' || path.sep === '/')) {
+      if (role === 'reviewer' && adapter.canUseRoleFiles && (cli !== 'agy' || path.sep === '/')) {
         const instance = randomUUID();
         const provider = { cli, model: current.model, instance, cwd: current.cwd, address: '',
           phase: 'starting' as const, reportDraft: true as const };
         const staged = resolveRole(first, role, { cli, model, env }, provider);
         const reportDir = path.join(first.dir, 'reports');
         const reportDraft = path.join(reportDir, '.incoming', instance + '.md');
-        const grants = adapter.reviewerPolicy!(reportDir, reportDraft)!;
         const request = req({ reportDir, reportDraft, sessionDir: first.dir, cwd: workspace, workspaceDir: workspace });
+        const grants = adapter.toolPolicy!(request)!;
         const { argv } = buildAdapterCommand(adapter, request);
         const from = argv.indexOf(grants[0]);
         assert.deepEqual(argv.slice(from, from + grants.length), grants);
@@ -345,6 +343,8 @@ test('role boundaries are checked before any adapter can request tools', () => {
       req({ role: 'reviewer', writeScope: 'workspace' }),
       req({ role: 'reviewer', mode: 'advisor' }),
       req({ writeScope: 'readonly', reportDraft: '/untrusted' }),
+      req({ fileRuleInstance: randomUUID() }),
+      req({ role: 'builder', writeScope: 'readonly', fileRuleInstance: randomUUID() }),
     ]) assert.throws(() => buildAdapterCommand(adapter, request), /permissions do not match/);
   }
 });
@@ -354,8 +354,10 @@ test('changing model or using the default never changes native role permissions'
   const reportDraft = path.join(reportDir, '.incoming', randomUUID() + '.md');
   for (const adapter of [adapters.agy, adapters.codex, adapters.claude, adapters.copilot]) {
     for (const role of roleIds) {
-      const draft = role === 'reviewer' && adapter.canStageReview && (adapter !== adapters.agy || path.sep === '/');
-      const request = req({ role, ...ROLE_DEFS[role], reportDir, reportDraft: draft ? reportDraft : undefined });
+      const files = adapter.canUseRoleFiles && (adapter !== adapters.agy || path.sep === '/');
+      const request = req({ role, ...ROLE_DEFS[role], reportDir, sessionDir: path.dirname(reportDir),
+        fileRuleInstance: files && role !== 'reviewer' ? randomUUID() : undefined,
+        reportDraft: files && role === 'reviewer' ? reportDraft : undefined });
       const baseline = adapter.build({ ...request, model: '' }).argv;
       for (const model of ['one-family', 'new-family']) {
         const { argv } = adapter.build({ ...request, model });
@@ -376,7 +378,7 @@ test('agy checks advertised capabilities and preserves interactive settings', as
   const env = isolatedEnv(root);
   executable(root, 'agy', "if (process.argv[2] !== '--help') process.exit(2); console.log(process.env.HELP); process.exitCode = Number(process.env.EXIT || 0);");
   const dir = path.join(root, 'reports');
-  const canStage = (target = dir) => adapters.agy.canStageReview!(target, env);
+  const canStage = (target = dir) => adapters.agy.canUseRoleFiles!(target, env, 'reviewer');
   const mode = '  --mode   Choose mode (plan, auto)', settingsFlag = '  --settings   JSON session settings';
   for (env.HELP of [mode, settingsFlag, mode + '\n  --settings-file', mode + '\n use --settings instead',
     settingsFlag + '\n  --mode auto', '1.5.31']) assert.equal(await canStage(), false);
@@ -399,6 +401,18 @@ test('agy checks advertised capabilities and preserves interactive settings', as
   }
   writeFileSync(settings, '{"permissions":{"ask":[],"deny":["command(*)"]}}');
   assert.equal(await canStage(), true);
+  env.HELP = settingsFlag;
+  for (const role of ['advisor', 'builder'] as const) {
+    const supports = () => adapters.agy.canUseRoleFiles!(root, env, role);
+    for (const [policy, expected] of [
+      [{ permissions: { ask: ['read_file(*)'] } }, false], [{ toolPermission: 'strict' }, false],
+      [{ permissions: { allow: ['command(my-tool)'] } }, false], [{ permissions: { allow: [] } }, true],
+    ] as const) {
+      writeFileSync(settings, JSON.stringify(policy));
+      assert.equal(await supports(), expected);
+      assert.equal(readFileSync(settings, 'utf8'), JSON.stringify(policy));
+    }
+  }
 });
 test('role validation rejects unsupported CLI and malformed custom commands before launch', () => {
   assert.throws(() => validateRoleConfig({ cli: 'missing', model: '' }), /Unsupported/);

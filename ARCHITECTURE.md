@@ -97,6 +97,7 @@ the first assignment.
 | `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
 | `handoffs/b1.md`, `handoffs/r1.md` | Advisor's editable instructions for slot 1 of each worker role |
 | `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
+| `handoffs/input-<instance>.md` | Builder's read-only view of the handoff and approved documents, refreshed by the coordinator |
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
 | `handoffs/evidence-<sha256>.json` | Candidate and mandatory check results supplied to the Reviewer |
 | `logs/<uuid>.log` | Output streamed by the coordinator for one check |
@@ -190,6 +191,13 @@ Adapters select tool rules from the scope, supported options and target path.
 Model selection remains part of process identity. Neither a model name nor a
 role prompt can grant additional permissions.
 
+A Builder can start before the scope is known. The coordinator supplies
+one input path per instance and refreshes it under the slot reservation.
+The dispatch includes the exact approved subset so the Builder can compare
+it before editing. If the full list would exceed the message limit, the
+Builder reads and hashes the original snapshots. The coordinator never
+truncates a scope. A combined input also works without native file rules.
+
 For [single-file submission](docs/adapters.md#when-can-a-reviewer-submit-without-a-prompt),
 the coordinator chooses the file at launch, before a round exists. The
 instance ID and tool arguments bind the choice to that process. A handoff
@@ -237,6 +245,10 @@ intent, uncertainty and a block.
   numeric slot and status. It prefers a definitive saved reply and otherwise
   inspects recent terminal output. It can remove a two-space continuation
   indent after a hyphen in the expected UUID. A reply can still scroll away.
+  For new Builder completions, the coordinator rechecks the sealed handoff,
+  the original approval snapshots and any combined input used. A mismatch
+  keeps the receipt and blocks the assignment until explicit stop. Restoring
+  the bytes cannot rehabilitate a rejected completion.
   A Reviewer completion also needs the expected report containing the UUID.
   For a submission file, the coordinator validates the structured record
   against the task, slot, round, lens and candidate. It publishes an independent

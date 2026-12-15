@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, symlinkSync, statSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -3106,3 +3106,175 @@ for (const proof of [true, false]) {
     assert.equal(state.stopping, true);
   });
 }
+
+for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
+  test(cli + ' scopes Advisor drafts and refreshes a prewarmed Builder input for each dispatch', async t => {
+    const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-role Δ-')));
+    const f = runtimeFixture(root);
+    t.after(f.cleanup);
+    if (cli === 'agy') {
+      writeFileSync(path.join(root, cli), '#!/usr/bin/env node\nconsole.log("  --settings JSON")\n', { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = f.options.env;
+      env.PATH = [root, path.dirname(process.execPath), env.PATH].join(path.delimiter);
+    }
+    const native = (argv: string[]) => cli === 'agy'
+      ? JSON.parse(argv[argv.indexOf('--settings') + 1]).permissions.allow as string[]
+      : cli === 'copilot' ? argv.filter(arg => arg.startsWith('--allow-tool=')).map(arg => arg.slice(13))
+      : argv[argv.indexOf('--allowedTools') + 1].split(',').filter(rule => /^(Read|Edit)\(/.test(rule));
+    const rule = (file: string, read = false) => {
+      const absolute = file.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, drive: string) => '/' + drive.toLowerCase());
+      return cli === 'claude' ? (read ? 'Read' : 'Edit') + '(/' + absolute + ')'
+        : (read ? 'read' : 'write') + (cli === 'agy' ? '_file' : '') + '(' + file + ')';
+    };
+    const options = { ...f.options, cli, model: 'family-one' };
+    await reconcileRole(f.session, 'advisor', 1, options, f.hc);
+    const sessionFile = (file: string) => path.join(f.session.dir, file);
+    const files = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json', 'handoffs/b1.md', 'handoffs/r1.md'];
+    assert.deepEqual(native(f.starts[0].input.argv), files.map(file => rule(sessionFile(file))));
+    const builder = await reconcileRole(f.session, 'builder', 1, { ...options, model: 'family-two' }, f.hc);
+    const input = sessionFile('handoffs/input-' + builder.labels.ds_instance + '.md');
+    assert.equal(readFileSync(input, 'utf8'), '');
+    assert.deepEqual(native(f.starts[1].input.argv), [rule(input, true)]);
+    assert.ok(f.starts[1].input.argv.some(arg => arg.includes('Assignment input: ' + input)));
+    f.plan.roles.builder = { cli, model: 'family-two' };
+    f.savePlan();
+    f.approve();
+    let previous = '';
+    for (const filename of f.plan.files.slice(0, 2)) {
+      const id = f.handoff(1, 'builder', { files: JSON.stringify([filename]) });
+      const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
+      const text = readFileSync(input, 'utf8');
+      assert.equal(task.provider?.instance, builder.labels.ds_instance);
+      assert.equal(task.documents?.inputDigest, createHash('sha256').update(text).digest('hex'));
+      for (const item of [id, filename, 'Keep concurrent workers', 'Assign one source file']) assert.ok(text.includes(item));
+      if (previous) {
+        assert.ok(!text.includes(previous));
+        writeFileSync(input, 'different assignment');
+      }
+      const result = await recoverAssignment(f.session, id, f.hc);
+      assert.equal(result.state, previous ? 'blocked' : 'completed');
+      if (previous) assert.match(result.error!, /assignment input changed/);
+      previous = id;
+    }
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.sends.length, 2);
+  });
+}
+
+test('Builder input is portable when a CLI has no file rules or preserves existing permissions', async t => {
+  const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-input-')));
+  const f = runtimeFixture(root);
+  t.after(f.cleanup);
+  const settings = path.join(root, '.gemini/antigravity-cli/settings.json');
+  mkdirSync(path.dirname(settings), { recursive: true });
+  const original = '{"permissions":{"allow":["command(existing-tool)"]}}';
+  writeFileSync(settings, original);
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  for (const [cli, model] of [['codex', ''], ['agy', 'another-family'], ['custom', 'third-party --prompt "{PROMPT}"']]) {
+    const worker = await reconcileRole(f.session, 'builder', 1, { ...f.options, cli, model }, f.hc);
+    const { argv } = f.starts.at(-1)!.input;
+    const file = path.join(f.session.dir, 'handoffs', 'input-' + worker.labels.ds_instance + '.md');
+    const promptFile = cli === 'codex' ? JSON.stringify(file).slice(1, -1) : file;
+    assert.ok(argv.some(arg => arg.includes('Assignment input: ' + promptFile)));
+    assert.ok(!argv.some(arg => /--settings|--allow-tool|--add-dir|existing-tool/.test(arg)));
+    assert.equal(readFileSync(file, 'utf8'), '');
+  }
+  assert.equal(readFileSync(settings, 'utf8'), original);
+});
+
+test('Advisor policy drift and aliased drafts cannot silently reuse or kill a live Advisor', async t => {
+  const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-advisor-'))));
+  t.after(f.cleanup);
+  const options = { ...f.options, cli: 'claude', model: '' };
+  const start = () => reconcileRole(f.session, 'advisor', 1, options, f.hc);
+  const live = await start();
+  const target = path.join(f.session.dir, 'handoffs/b1.md');
+  linkSync(path.join(f.session.dir, 'session.json'), target);
+  await assert.rejects(start, /Invalid role file/);
+  rmSync(target);
+  const runtime = (await listRuntime(f.session, f.hc))!;
+  const advisor = runtime.providers['advisor/1'];
+  for (const legacy of [undefined, createHash('sha256').update(JSON.stringify([options.cli, '', advisor.workspace, advisor.cwd])).digest('hex')]) {
+    delete advisor.sessionFiles;
+    advisor.selection = legacy;
+    writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
+    await assert.rejects(start, /Advisor permissions changed/);
+    assert.ok(f.rows.has(live.address));
+    assert.equal(f.starts.length, 1);
+  }
+});
+
+test('Builder receives its exact files and completes against the original approval after re-planning', async t => {
+  const f = await pendingWorker(t);
+  const message = f.sends[0].message;
+  assert.deepEqual(message.files, ['src/slot1.ts']);
+  assert.match(String(message.instruction), /DSQ verifies SHA-256/);
+  assert.equal(f.task.documents?.verifyOnReceipt, true);
+  writeFileSync(path.join(f.session.dir, '02-design.md'), 'Updated design for the next assignment');
+  f.decide(2);
+  assert.notEqual(approvedPlan(f.session).id, f.task.approvalId);
+  assert.equal((await f.recover()).state, 'completed');
+  assert.equal(f.sends.length, 1);
+});
+
+test('large UTF-8 Builder scopes keep pre-edit hashing and receipt verification without a partial file list', async t => {
+  const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-large-'))));
+  t.after(f.cleanup);
+  f.plan.roles.builder = { cli: 'copilot', model: '' };
+  f.plan.files = Array.from({ length: 18 }, (_, i) => `src/数据处理组件测试${i}.ts`);
+  f.savePlan();
+  f.decide('lightweight');
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const id = f.handoff(1, 'builder', { files: JSON.stringify(f.plan.files) });
+  const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, ...f.plan.roles.builder, noWait: true }, f.hc);
+  assert.equal(task.documents?.inputDigest, null);
+  writeFileSync(path.join(f.session.dir, 'handoffs', 'input-' + task.provider!.instance + '.md'), 'ignored');
+  const message = f.sends[0].message;
+  assert.ok(Buffer.byteLength(JSON.stringify(message)) < 900);
+  assert.ok(!('files' in message));
+  assert.match(String(message.instruction), /Verify SHA-256/);
+  writeFileSync(path.join(f.session.dir, String(message.design)), 'changed');
+  const recovered = await recoverAssignment(f.session, id, f.hc);
+  assert.equal(recovered.state, 'blocked');
+  assert.match(recovered.error!, /design changed/);
+});
+
+for (const field of ['handoff', 'requirements', 'design']) {
+  test('a changed Builder ' + field + ' blocks capture until explicit stop even after restoration', async t => {
+    const f = await pendingWorker(t);
+    const file = path.join(f.session.dir, String(f.sends[0].message[field]));
+    const original = readFileSync(file);
+    writeFileSync(file, 'changed');
+    const task = await f.recover();
+    assert.equal(task.state, 'blocked');
+    assert.match(task.error ?? '', /Builder inputs rejected/);
+    assert.equal(JSON.parse(readFileSync(f.receipt, 'utf8')).status, 'completed');
+    writeFileSync(file, original);
+    assert.deepEqual(await f.recover(), task);
+    assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /Builder still active/);
+    assert.equal(localStatus(f.session).delivery!.ready, false);
+    await f.stop();
+    assert.equal((await f.state()).assignments[f.id].state, 'interrupted');
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test('Builder recovery requires valid document bindings and preserves pre-v0.10 dispatches', async t => {
+  for (const mode of ['absent', 'invalid', 'legacy']) {
+    const f = await pendingWorker(t);
+    const file = path.join(f.session.dir, 'runtime.json');
+    const runtime = JSON.parse(readFileSync(file, 'utf8'));
+    const task = runtime.assignments[f.id];
+    if (mode === 'absent') delete task.documents;
+    if (mode === 'invalid') task.documents.verifyOnReceipt = false;
+    if (mode === 'legacy') {
+      delete task.documents.verifyOnReceipt;
+      delete task.documents.inputDigest;
+      delete task.provider.sessionFiles;
+    }
+    writeFileSync(file, JSON.stringify(runtime));
+    const received = await f.recover();
+    assert.equal(received.state, mode === 'legacy' ? 'completed' : 'blocked');
+    if (mode !== 'legacy') assert.match(received.error ?? '', /invalid document binding/);
+  }
+});

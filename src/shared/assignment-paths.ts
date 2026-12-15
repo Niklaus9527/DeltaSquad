@@ -12,6 +12,14 @@ export const dispatchPath = (id: string) => `handoffs/dispatch-${id}.md`;
 export const documentPath = (kind: 'requirements' | 'design', digest: string) => `handoffs/${kind}-${digest}.md`;
 export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.json`;
 
+export const advisorDrafts = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
+  handoffPath('builder', 1), handoffPath('reviewer', 1)] as const;
+
+export function builderInputPath(instance: string): string {
+  if (!isUuid(instance)) throw new Error('Invalid Builder instance');
+  return `handoffs/input-${instance}.md`;
+}
+
 export function draftPath(instance: string): string {
   if (!isUuid(instance)) throw new Error('Invalid Reviewer instance');
   return `reports/.incoming/${instance}.md`;

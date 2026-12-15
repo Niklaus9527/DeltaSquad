@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
-import { dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
+import { builderInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
 import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
@@ -357,25 +357,38 @@ function stillCurrent(state: Ledger, candidate: Candidate): boolean {
   catch { return false; } // Preserve the receipt and findings, never assume a missing worktree is current.
 }
 
-function reviewInputError(ctx: Context, task: ReviewTask, state: Ledger, candidate: Candidate, evidence?: string) {
+export function assignmentInputError(ctx: Context, task: Pick<Assignment, 'id' | 'approvalId' | 'documents' | 'provider'> & { digest?: string }) {
   const { documents, digest } = task;
   // Older dispatches also pinned both documents. Only the verification
   // marker and (before mandatory evidence) the check digest were optional.
   if (('documents' in task || digest !== undefined) && (!documents?.requirements || !documents.design ||
     (documents.verifyOnReceipt !== undefined && documents.verifyOnReceipt !== true))) return 'invalid document binding';
-  if (documents?.verifyOnReceipt) {
-    if (!digest || !matches(ctx, dispatchPath(task.id), digest)) return 'dispatch changed';
-    let originals;
-    try { originals = approvedDocuments(ctx, task.approvalId); }
-    catch { return 'approval snapshot unavailable'; }
-    for (const kind of ['requirements', 'design'] as const) {
-      const expected = sha256(originals[kind]);
-      if (documents[kind] !== documentPath(kind, expected) || !matches(ctx, documents[kind], expected)) {
-        return kind + ' changed';
-      }
+  if (task.provider?.sessionFiles) {
+    if (!documents?.verifyOnReceipt || documents.inputDigest === undefined) return 'invalid document binding';
+    // Oversized dispatches explicitly select the three original snapshots.
+    if (documents.inputDigest !== null && !matches(ctx, builderInputPath(task.provider.instance), documents.inputDigest)) {
+      return 'assignment input changed';
     }
-    if (!evidence || documents.evidence !== evidence) return 'missing evidence binding';
   }
+  if (!documents?.verifyOnReceipt) return;
+  if (!digest || !matches(ctx, dispatchPath(task.id), digest)) return 'dispatch changed';
+  if (!task.approvalId) return 'approval snapshot unavailable';
+  let originals;
+  try { originals = approvedDocuments(ctx, task.approvalId); }
+  catch { return 'approval snapshot unavailable'; }
+  for (const kind of ['requirements', 'design'] as const) {
+    const expected = sha256(originals[kind]);
+    if (documents[kind] !== documentPath(kind, expected) || !matches(ctx, documents[kind], expected)) {
+      return kind + ' changed';
+    }
+  }
+}
+
+function reviewInputError(ctx: Context, task: ReviewTask, state: Ledger, candidate: Candidate, evidence?: string) {
+  const error = assignmentInputError(ctx, task);
+  if (error) return error;
+  const { documents } = task;
+  if (documents?.verifyOnReceipt && (!evidence || documents.evidence !== evidence)) return 'missing evidence binding';
   if (evidence && !basisMatches(ctx, evidence, basis(candidate, checkResults(ctx, state, candidate, candidate.id)).digest)) {
     return documents?.verifyOnReceipt ? 'evidence changed on receipt' : 'stale on receipt';
   }

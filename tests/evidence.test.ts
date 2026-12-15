@@ -1189,14 +1189,17 @@ function preparedReview(t: Parameters<typeof fixture>[0]) {
     `round: ${task.round}`, `report: ${task.report}`].join('\n'));
   const handoff = readHandoff(f.ctx, 'reviewer', 1);
   const approval = approvedPlan(f.ctx);
-  const { message, documents, seal } = prepareDispatch(f.ctx, handoff, approval, candidate);
+  const prepared = prepareDispatch(f.ctx, handoff, approval, candidate);
+  let documents: ReturnType<typeof prepared.seal>;
+  const seal = () => { documents = prepared.seal(); };
+  const { message } = prepared;
   const wire = JSON.parse(message);
   const files = {
     dispatch: wire.handoff, requirements: wire.requirements, design: wire.design,
     evidence: 'handoffs/evidence-' + wire.evidence + '.json', log: f.check.output,
   };
   const receive = () => sealReport(f.ctx, { ...task, documents, digest: handoff.hash, evidence: wire.evidence });
-  return { ...f, files, seal, receive, draft, handoff, documents, approval };
+  return { ...f, files, seal, receive, draft, handoff, get documents() { return documents; }, approval };
 }
 
 test('review requires the approved candidate and intact inputs before sending intent', t => {

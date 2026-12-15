@@ -144,6 +144,13 @@ the [handoff requirements](workflow.md) before starting more workers.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
   still apply.
+- **Builder inputs rejected.** The coordinator saved the receipt but could
+  not verify the dispatched inputs. Compare the actual work with the original
+  approval and handoff. Restoring a file cannot clear this block. After
+  inspecting the changes, explicitly stop that slot before assigning new work.
+- **Advisor permissions changed.** Attach to the existing process to recover
+  work. To use the new rules, finish or recover outstanding assignments
+  before explicitly stopping and restarting the session.
 - **Cannot archive Reviewer draft.** Check the submission file named at
   startup and the assigned round path. Keep both in place. A stale or invalid
   submission cannot complete a new review. The original Reviewer can correct

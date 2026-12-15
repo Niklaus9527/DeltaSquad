@@ -1,18 +1,17 @@
 import { binaryCheck } from '../hc.js';
-import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
-import { assertDraftTarget } from '../shared/assignment-paths.js';
-import { canTargetFile } from './shared/permissions.js';
+import { baseDeltaSquadEnv, modelOptions, type Adapter, type RolePolicy } from '../config.js';
+import { canTargetFile, roleFiles } from './shared/permissions.js';
 
-function reviewerPolicy(reportDir: string, draft?: string) {
-  if (!draft) return [];
-  assertDraftTarget(reportDir, draft);
-  if (!canTargetFile(reportDir)) throw new Error('Invalid Reviewer draft path');
+function toolPolicy(req: RolePolicy) {
+  const files = roleFiles(req);
+  if (!files.length && req.role !== 'reviewer') return;
   // --add-dir also trusts skills and agents in that directory.
-  return [`--allow-tool=write(${draft})`];
+  const tool = req.role === 'builder' ? 'read' : 'write';
+  return files.map(file => `--allow-tool=${tool}(${file})`);
 }
 export const copilot: Adapter = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',
-  builtin: true, reviewerPolicy, canStageReview: canTargetFile,
+  builtin: true, toolPolicy, canUseRoleFiles: canTargetFile,
   install: {
     kind: 'npm', package: '@github/copilot', minimumNode: 22,
     hint: 'npm install -g @github/copilot',
@@ -24,7 +23,7 @@ export const copilot: Adapter = {
   async listModels() { return modelOptions(['claude-sonnet-4.5', 'gpt-5', 'gemini-2.5-pro']); },
   build(req) {
     const argv = ['copilot', ...(req.model ? ['--model', req.model] : []), '--mode', 'interactive'];
-    if (req.writeScope === 'report_dir') argv.push(...reviewerPolicy(req.reportDir, req.reportDraft));
+    argv.push(...(toolPolicy(req) ?? []));
     argv.push('-i', req.prompt);
     return { argv, cwd: req.cwd, env: baseDeltaSquadEnv(req) };
   },
