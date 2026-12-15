@@ -93,7 +93,7 @@ the first assignment.
 | `session.json` | Workspace, session ID, timestamps and saved role choices |
 | `01-requirements.md`, `02-design.md`, `03-review.md` | Advisor's requirements, design and test matrix, and consolidated review |
 | `plan.json` | Exact worktree and files, allowed Builder and Reviewer configurations, required checks and review policy |
-| `control/request-<id>.json`, `control/approvals.json` | Frozen requests and decisions, including the UUID bound to a lightweight approval |
+| `control/request-<id>.json`, `control/approvals.json` | Frozen requests and decisions, including the repair policy and initial lightweight assignment |
 | `control/preflight.json`, `control/verification.json` | Execution requests and their current status |
 | `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
 | `handoffs/b1.md`, `handoffs/r1.md` | Advisor's editable instructions for slot 1 of each worker role |
@@ -204,9 +204,12 @@ resume by ID or use [independent approval](docs/cli.md#review-a-pending-decision
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
 document contents. Gate 1 resets prior design and lightweight approval.
-Gate 2 requires the current Gate 1. Lightweight approval replaces both
-decisions for one Builder assignment UUID. It still requires independent
-review. Only a standard plan can explicitly waive review at Gate 2.
+Gate 2 requires the current Gate 1. Lightweight approval combines both
+decisions for one initial Builder assignment and serial repairs within its
+scope. A repair needs a failed mandatory check or an open Blocker or Major
+from a verified review of the current candidate. Older single-assignment
+approvals retain their UUID limit. Only a standard plan can explicitly
+waive review at Gate 2.
 
 The coordinator checks the slot and declared file scope before startup.
 After selecting an instance it verifies identity, rechecks the approval,
@@ -399,13 +402,13 @@ do not isolate code from files or networks accessible to the user.
    Replacing required evidence requires a new review. The digest excludes
    report text and editable summaries. A second review of unchanged code
    does not add a repair round.
-4. [Review policy](src/control/decisions.ts) tracks findings by stable ID
-   and defect category. A repair followed by review counts once. A second
-   confirmed recurrence requires an invariant audit. Three unsuccessful
-   repair rounds with unresolved Blocker or Major findings require a design
-   and root-cause retrospective. A human must acknowledge the review before
-   automatic repairs resume. Separately, the last three reviewed revisions
-   of this worktree must be distinct and agree on an open severe ID for a
+4. [Decision rules](src/control/decisions.ts) track findings by stable ID
+   and defect category. Mandatory check failures and unresolved Blocker or
+   Major findings share a limit of three automatic repair rounds. A failure
+   after the third repair requires a design and root-cause retrospective.
+   A second confirmed recurrence requires an invariant audit. Both pauses
+   require human acknowledgment to resume. Separately, the last three
+   reviewed revisions must be distinct and agree on an open severe ID for a
    persistence hint. Same-revision lenses count together. Conflicting or
    missing evidence breaks agreement. Acknowledging a retrospective restarts
    observation. Hints stay outside the retrospective and Gate 3 digests.

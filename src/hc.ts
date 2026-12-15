@@ -8,7 +8,7 @@ import path from 'node:path';
 export interface ProcessOptions {
   cwd?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; timeout?: number; signal?: AbortSignal;
 }
-export interface ExecResult { ok: boolean; code: number; stdout: string; stderr: string }
+export interface ExecResult { ok: boolean; code: number; stdout: string; stderr: string; spawnCode?: string }
 export interface CoreIdentity { id: string; pid: number }
 export const formatCoreIdentity = (core: CoreIdentity) => `${core.id}/pid-${core.pid}`;
 export interface Terminal {
@@ -85,6 +85,11 @@ export function resolveCommand(bin: string, args: string[], opts: ProcessOptions
   if (/\.(?:cmd|bat)$/i.test(runtime)) throw new Error(`Unsupported Node runtime wrapper: ${runtime}`);
   return /\.[cm]?js$/i.test(target) ? { bin: runtime, args: [target, ...args] } : { bin: target, args };
 }
+// Distinguish an OS launch error from a command's exit code or diagnostic text.
+function spawnCode(error: unknown) {
+  const e = error as NodeJS.ErrnoException | null;
+  if (typeof e?.code === 'string' && /^spawn(?: |$)/.test(e.syscall ?? '')) return e.code;
+}
 export async function execSafe(bin: string, args: string[], opts: ProcessOptions = {}): Promise<ExecResult> {
   let command;
   try { command = resolveCommand(bin, args, opts); }
@@ -98,11 +103,11 @@ export async function execSafe(bin: string, args: string[], opts: ProcessOptions
         // Node builds error.message from the entire command, including argv.
         // Only the actual streams and a process error code are diagnostics.
         resolve({ ok: !error, code: error ? typeof error.code === 'number' ? error.code : 1 : 0,
-          stdout, stderr: stderr || (typeof error?.code === 'string' ? error.code : '') });
+          stdout, stderr: stderr || (typeof error?.code === 'string' ? error.code : ''), spawnCode: spawnCode(error) });
       });
     });
-  } catch {
-    return { ok: false, code: 1, stdout: '', stderr: 'Failed to start process' };
+  } catch (error) {
+    return { ok: false, code: 1, stdout: '', stderr: 'Failed to start process', spawnCode: spawnCode(error) };
   }
 }
 // An abort emits "error" before the process has released the TTY. Never let

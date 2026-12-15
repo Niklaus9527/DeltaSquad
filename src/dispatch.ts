@@ -51,8 +51,16 @@ export function readHandoff(session: { dir: string; workspace: string }, role: W
   return { id, dir, source, file, scope, text, report, round, lens, role, slot, hash: sha256(text) };
 }
 
-export function dispatchScope(approval: Approval, handoff: ReturnType<typeof readHandoff>) {
+export function dispatchScope(approval: Approval, handoff: ReturnType<typeof readHandoff>, assignments?: Record<string, Assignment>) {
   const scope = scopedFiles(approval.plan.workspace, handoff.scope);
+  if (handoff.role === 'builder' && approval.lightweight && approval.assignmentId) {
+    const first = assignments?.[approval.assignmentId];
+    if (!approval.repairs || handoff.id === approval.assignmentId || first?.id !== approval.assignmentId || first.approvalId !== approval.id
+      || first.workspace !== approval.plan.workspace || first.role !== 'builder' || first.state !== 'completed'
+      || scope.some(file => !first.scope.includes(file))) {
+      throw new Error('Lightweight approval already used. Repairs must stay within the first completed Builder assignment.');
+    }
+  }
   const allowed = new Set(approval.scope);
   if (scope.some(file => !allowed.has(file))) throw new Error('Handoff requires distinct files within the approved scope');
   return scope;
@@ -119,13 +127,15 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
   const message = includeFiles ? scoped : encode();
   if (Buffer.byteLength(message, 'utf8') >= 900) throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
 
-  function seal(workerInstance?: string) {
+  function seal(workerInstance?: string, assignments?: Record<string, Assignment>) {
     // The session lock guards DSQ state, not edits to the drafts during a worktree scan.
-    const current = approvedPlan(session, role === 'builder' ? id : undefined);
-    if (current.id !== approval.id || realpathSync(file) !== file || !readFileSync(file).equals(Buffer.from(text))) {
+    const repairOf = assignments?.[id]?.repairOf;
+    const current = approvedPlan(session, role === 'builder' && !repairOf ? id : undefined);
+    if (current.id !== approval.id || (role === 'builder' && current.assignmentId !== approval.assignmentId)
+      || realpathSync(file) !== file || !readFileSync(file).equals(Buffer.from(text))) {
       throw new Error('Approval or handoff changed during startup');
     }
-    dispatchScope(current, handoff);
+    dispatchScope(current, handoff, assignments);
     const snapshots = [[dispatchPath(id), text], [documents.requirements, requirements], [documents.design, design]];
     if (candidate && evidence) {
       if (reviewBasis(session, candidate).digest !== evidence.digest) throw new Error('Evidence changed before review dispatch');
@@ -142,7 +152,7 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
       atomicWriteText(path.join(dir, workerInputPath(workerInstance)), input);
       bindings.inputDigest = input ? sha256(input) : null;
     }
-    if (role === 'builder' && current.lightweight) bindLightweight(session, current.id, id);
+    if (role === 'builder' && current.lightweight && !current.assignmentId) bindLightweight(session, current.id, id);
     return bindings;
   }
   return { message, seal };

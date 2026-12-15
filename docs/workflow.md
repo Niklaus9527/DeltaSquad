@@ -21,8 +21,11 @@ Tell the **α Advisor** what you need.
 | Gate 2 · Is this a sound plan? | The Advisor proposes files, role choices, checks and review criteria. |
 | Gate 3 · Can I accept the result? | The Advisor presents the β Builder's changes, the checks and the γ Reviewer's independent assessment of the same revision. |
 
-You decide at each gate. The Advisor handles dispatch, verification and
-review. Expand the examples below to inspect the underlying protocol.
+Discuss the requirements and plan for as long as you need. Once you approve
+the plan, the Advisor coordinates implementation, verification, review and
+[in-scope repairs](#resolve-findings). Keep the writable Advisor view open.
+You can step away if the checks run in isolation and your tools need no
+additional permissions.
 
 ## Approve the requirements
 
@@ -127,10 +130,10 @@ Gate 2. Even formatting edits change document digests.
 
 For a small, reversible task with clear boundaries, the Advisor can use
 [`--lightweight`](cli.md#record-decisions-and-dispatch-work) to request
-**one decision in place of Gates 1 and 2**. This permits one Builder
-assignment, recovery of that same assignment and independent review.
-Checks, review and Gate 3 still apply. A second Builder task or a changed
-plan requires a new lightweight decision or both standard gates.
+**one decision in place of Gates 1 and 2**. It covers one initial Builder
+assignment and [repairs](#resolve-findings) within that scope, one at a
+time. Checks, independent review and Gate 3 still apply. Older approvals
+limited to one assignment keep that limit after an update.
 
 ## Change an existing task
 
@@ -260,10 +263,12 @@ required action in the plan's `checks` array.
 { "id": "unit", "action": "node-test", "command": "node --test --test-reporter=tap" }
 ```
 
-This fixed action uses a read-only copy and allows writes only to temporary
-storage. It has no installed dependencies, network or socket access. If the
-isolation probe fails, DeltaSquad stops. It never switches to trusted local
-execution automatically.
+This fixed action runs automatically for each candidate. It uses a read-only
+copy, allows writes only to temporary storage and has no installed dependencies,
+network or socket access. On the first run for a candidate, if the isolation
+probe fails to start with `EAGAIN`, DeltaSquad retries the probe once before
+running project code. Isolation must succeed. DeltaSquad never falls back
+to host execution.
 
 ### Reported checks
 
@@ -402,9 +407,13 @@ but cannot establish that the Reviewer examined later results.
 
 ### Resolve findings
 
-The Builder investigates each finding and the Reviewer rechecks it after
-a fix. Keep IDs, categories and severity stable. Omitting a finding leaves
-it open. Unresolved Blocker or Major findings prevent acceptance.
+If a mandatory check fails or a verified review leaves a Blocker or Major
+open, the Advisor can send the failure back to the Builder without another
+plan decision. Each repair stays within the approved scope. The Advisor
+captures the changed code, repeats the checks and requests fresh review.
+[Local batches](#trusted-local-checks) still need your permission for each
+candidate. The Reviewer rechecks each finding under its original ID,
+category and severity. Omitting a finding leaves it open.
 
 For example, a filter might clear correctly in the form but survive in a
 saved search. On the first serious finding, the Reviewer checks related
@@ -417,10 +426,14 @@ the Advisor records the failed assumption and what to test next in
 `03-review.md`. The hint can include manual edits and adds no repair round.
 It clears after the issue closes or a retrospective is acknowledged.
 
-On the second recurrence of a defect class, stop for an invariant audit.
-After three automatic fix rounds with unresolved Blocker or Major findings,
-stop for a Design & Root-Cause Retrospective. A second opinion on the same
-revision does not count as another fix round. Read the Advisor's
+Check failures and serious review findings share **three automatic repair
+rounds** in a session. Start a new session for a separate task after acceptance.
+The initial implementation and additional opinions on unchanged
+code do not count. For example, if two repairs get the tests passing, one
+round remains for a defect found in review. If a required check still fails
+or a Blocker or Major remains open after the third repair, the squad stops
+for a Design & Root-Cause Retrospective. A second confirmed recurrence of
+the same defect class triggers an earlier invariant audit. Read the Advisor's
 `retrospective.md`. If you want to authorize further repairs, follow
 the [decision prompt](cli.md#review-a-pending-decision) shown by the
 Advisor or `dsq status feature-search`. The Reviewer still needs to
@@ -432,7 +445,7 @@ When `delivery.ready` is true in `dsq status feature-search --json`, the
 Advisor can request **Gate 3**. Check the actual changes, original reports,
 test outputs and limitations before accepting. The Advisor's `03-review.md`
 is a summary. The decision binds the code and evidence. A current acceptance
-sets `approvals.gate3` to true.
+sets `approvals.gate3` to true. Further Builder work needs a new plan decision.
 
 If the code changes after review, earlier assignments can still show
 `completed` while their evidence becomes stale. For an in-scope edit, capture

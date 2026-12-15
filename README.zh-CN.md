@@ -60,7 +60,8 @@ dsq
 若当前窗口无法安全接收选择，可在[独立终端审批](docs/cli.md#review-a-pending-decision)。
 [小而可逆的改动](docs/workflow.md#lightweight-alternative)可以合并需求和方案两次确认，仍需检查、独立审查和最终验收。
 
-例如，清空筛选条件后结果有误，小队会一起检查重置表单、恢复已保存搜索等相关路径。同一严重问题在连续三个不同的审查版本中仍未解决时，DSQ 会提醒 Advisor [重新检查修复方案的前提](docs/workflow.md#resolve-findings)。
+例如，Reviewer 发现恢复已保存的搜索时，清空的分类又出现了。Advisor 会在已批准的范围内协调修复和复审，无需你再次确认方案。
+保持可写窗口打开，小队最多可[自动修复三轮](docs/workflow.md#resolve-findings)。如果要用你的系统权限[在本机执行一批命令](docs/workflow.md#trusted-local-checks)，每个候选版本仍需单独授权。
 
 ## 随时回来继续
 
@@ -75,7 +76,7 @@ dsq
 
 通过 npm 全局安装后，可在小队工作时用 [`dsq update`](docs/cli.md#check-or-install-an-update) 升级到兼容版本。进行中的会话继续使用原版本，新会话使用新版本。
 
-中途改需求时，先[核对需要重新审批的内容](docs/workflow.md#change-an-existing-task)。若派工后没收到回执，请 Advisor [补查原任务](docs/troubleshooting.md#an-assignment-timed-out)。
+中途改需求时，先[核对需要重新审批的内容](docs/workflow.md#change-an-existing-task)。若派工后没收到回执，Advisor 可[补查原任务](docs/troubleshooting.md#an-assignment-timed-out)。
 
 关闭视图后，会话仍在运行。记录保存在仓库之外，实际写入权限取决于所选工具和环境。
 验收前请核对代码差异和原始输出。提交、推送、发布都需要另行授权。

@@ -102,7 +102,7 @@ approval, request another lightweight decision or restart at Gate 1.
 
 ## An assignment timed out
 
-**Ask the Advisor to recover the original assignment before sending another.**
+**The Advisor checks the original assignment before sending another.**
 If the Advisor exited while a worker was still running, use
 `dsq resume feature-search`. The Advisor can check the
 [original UUID](cli.md#record-decisions-and-dispatch-work), even if the
@@ -162,6 +162,11 @@ the [handoff requirements](workflow.md) before starting more workers.
   whether it needs input. **Blocked** alone cannot identify a permission
   request. New [Codex workers](adapters.md#what-protects-the-review-workspace)
   cannot request sandbox escalation. An older live worker keeps its launch policy.
+- **The Advisor asks to run a dispatch after plan approval.** The CLI
+  evaluates the command separately. For example, Antigravity may ask when
+  the repository has no commits and edits could be hard to undo. Inspect
+  the command and workspace in the Advisor tab. If you allow it, let the
+  original dispatch finish before considering another attempt.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
   still apply.
@@ -211,10 +216,11 @@ resolve outside the target worktree.
 - **Timeout or disconnect during execution.** Repeat `dsq verify --session feature-search --candidate <id>`
   to inspect the original request. If its outcome is unknown, establish
   whether the process is still active before requesting another run.
-- **Failed.** Inspect the first failing log and counts. Once the cause is
-  resolved, `--retry` requests confirmation to run again. A local batch
-  restarts from the first step in a fresh copy. A changed candidate needs
-  fresh verification.
+- **Failed.** Inspect the first failing log and counts. For a code defect,
+  the Advisor can [coordinate a repair](workflow.md#resolve-findings) and
+  verify the new candidate. If the execution environment changed but the
+  code did not, `--retry` requests confirmation to run again. A local batch
+  restarts from the first step in a fresh copy.
 
 ## The Reviewer finished but the result is unresolved
 
@@ -248,11 +254,9 @@ including any Git HEAD or index changes. Preserve the user's existing work.
    ask for a follow-up on the current results. Inspect the diff and original
    outputs before accepting Gate 3.
 
-If a defect class recurs a second time, pause for an invariant audit. After
-three repair rounds with serious findings still open, conduct a Design &
-Root-Cause Retrospective. Review the analysis in the session's
-`retrospective.md`. To authorize further repairs, [review the pending
-decision](cli.md#review-a-pending-decision). Outstanding findings still require resolution.
+If the squad [pauses repairs](workflow.md#resolve-findings), read
+`retrospective.md` before [authorizing further work](cli.md#review-a-pending-decision).
+Outstanding findings still require resolution.
 
 ## A session is missing or the view is read-only
 

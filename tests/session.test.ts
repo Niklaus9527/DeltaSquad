@@ -441,14 +441,15 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
     decide(1);
     decide(2);
   }
-  function verifyCandidate() {
+  function verifyCandidate(outcome: 'passed' | 'failed' = 'passed') {
     const approval = approvedPlan(session);
     ensureBaseline(session, approval);
     const candidateId = captureCandidate(session, approval).id;
     mkdirSync(path.join(session.dir, 'logs'), { recursive: true });
-    writeFileSync(path.join(session.dir, 'logs/unit.log'), '1 passed');
+    writeFileSync(path.join(session.dir, 'logs/unit.log'), '1 ' + outcome);
+    const failed = outcome === 'failed' ? 1 : 0;
     recordChecks(session, approval, { candidateId, checks: [{ ...plan.checks[0], cwd: plan.workspace,
-      source: 'independent', exitCode: 0, passed: 1, failed: 0, skipped: 0, output: 'logs/unit.log' }] });
+      source: 'independent', exitCode: failed, passed: 1 - failed, failed, skipped: 0, output: 'logs/unit.log' }] });
     return candidateId;
   }
   function handoff(slot = 1, role = 'builder', fields: Record<string, string> = {}) {
@@ -2050,7 +2051,7 @@ test('Gate 2 requires the current Gate 1 and a fresh Gate 1 revokes previous con
   } finally { f.cleanup(); }
 });
 
-test('lightweight approval binds both revisions and allows just one new assignment', async () => {
+test('lightweight approval binds both revisions and allows just one assignment without failure evidence', async () => {
   const f = runtimeFixture();
   try {
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
@@ -2071,6 +2072,61 @@ test('lightweight approval binds both revisions and allows just one new assignme
     assert.equal(f.sends.length, 2);
   } finally { f.cleanup(); }
 });
+
+test('lightweight repairs serialize disjoint slots, preserve the original scope and pin the failed candidate', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  f.decide('lightweight');
+  const send = (slot: number) => dispatchAssignment(f.session, 'builder', slot, f.options, f.hc);
+  const id = f.handoff(1, 'builder', { files: '["src/slot1.ts","src/slot2.ts"]' });
+  assert.equal((await send(1)).state, 'completed');
+  const candidate = f.verifyCandidate('failed');
+  f.handoff(3);
+  await assert.rejects(send(3), /Lightweight approval already used/);
+  f.handoff(1);
+  f.handoff(2);
+  const attempts = await Promise.allSettled([send(1), send(2)]);
+  assert.equal(attempts.filter(row => row.status === 'fulfilled').length, 1);
+  const repair = attempts.find(row => row.status === 'fulfilled')!.value;
+  assert.equal(repair.state, 'completed');
+  assert.equal(repair.repairOf, candidate);
+  assert.equal(approvalStatus(f.session).assignmentId, id);
+  assert.equal((await send(repair.slot)).id, repair.id, 'collect a completed repair without dispatching again');
+  f.handoff(repair.slot);
+  await assert.rejects(send(repair.slot), /Repair already dispatched/);
+  assert.equal(f.sends.length, 2);
+  mkdirSync(path.join(f.session.workspace, 'src'));
+  writeFileSync(path.join(f.session.workspace, 'src', 'slot' + repair.slot + '.ts'), 'fixed');
+  assert.equal(captureCandidate(f.session, approvedPlan(f.session)).repairOf, candidate);
+});
+
+for (const gate of [2, 'lightweight'] as const) {
+  test(gate + ' rejects a repair if the current failure evidence changes during worker startup', async t => {
+    const f = runtimeFixture();
+    t.after(f.cleanup);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    if (gate === 2) f.decide(1);
+    f.decide(gate);
+    const send = (slot: number) => dispatchAssignment(f.session, 'builder', slot, f.options, f.hc);
+    const first = f.handoff(1, 'builder', { files: '["src/slot1.ts","src/slot2.ts"]' });
+    assert.equal((await send(1)).state, 'completed');
+    const candidate = f.verifyCandidate('failed');
+    const repair = f.handoff(2);
+    const launch = f.hc.runRole;
+    f.hc.runRole = async (...args) => {
+      const terminal = await launch(...args);
+      writeFileSync(path.join(f.session.dir, 'logs/unit.log'), 'replaced');
+      return terminal;
+    };
+    await assert.rejects(send(2), /Repair candidate changed|requires current failure evidence/);
+    const failed = await recoverAssignment(f.session, repair, f.hc);
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.repairOf, candidate);
+    assert.equal(f.sends.length, 1);
+    if (gate === 'lightweight') assert.equal(approvalStatus(f.session).assignmentId, first);
+  });
+}
 
 test('dispatch rechecks consent after worker startup and pins the approved documents', async () => {
   const f = runtimeFixture();

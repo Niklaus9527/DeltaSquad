@@ -67,6 +67,7 @@ export interface Assignment {
   workspace?: string;
   approvalId?: string;
   builderProvider?: string;
+  repairOf?: string;
   candidateId?: string;
   lens?: string;
   round?: number;

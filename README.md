@@ -74,10 +74,11 @@ or **Return to discussion**. If the window cannot take a decision, use the
 you can approve requirements and design together. Checks, review and final
 acceptance still apply.
 
-If a filter fails after you clear it, the squad checks related paths such
-as resetting the form and restoring a saved search. When a serious finding
-stays open across three reviewed revisions, the Advisor [revisits the
-assumption behind the fix](docs/workflow.md#resolve-findings).
+If the Reviewer finds that a saved search restores a cleared filter, the
+Advisor coordinates the fix and recheck without another plan decision.
+Keep the writable view open for [up to three repair rounds](docs/workflow.md#resolve-findings).
+[Local batches](docs/workflow.md#trusted-local-checks) still need your
+permission for each revision.
 
 ## Pick up where you left off
 
@@ -96,7 +97,7 @@ can install a compatible release while the squad works. Active sessions
 keep their original build. New sessions use the update.
 
 If the scope changes, [check which decisions need renewal](docs/workflow.md#change-an-existing-task).
-For a missing reply, ask the Advisor to [recover the original assignment](docs/troubleshooting.md#an-assignment-timed-out).
+If a reply is late, the Advisor can [recover the original assignment](docs/troubleshooting.md#an-assignment-timed-out).
 
 Closing a view leaves the session running. Records live outside your repository.
 Write access depends on the tools and environment. Inspect the diff and original

@@ -43,14 +43,21 @@ const probe = `
   }`;
 
 // Do not run any project input until the host has actually enforced the policy.
-async function inSandbox<T>(workspace: string, sessionDir: string, fn: (box: ReturnType<typeof isolated>) => Promise<T>) {
+async function inSandbox<T>(workspace: string, sessionDir: string, fn: (box: ReturnType<typeof isolated>) => Promise<T>,
+  retryProbe?: () => Promise<void>) {
   const box = isolated(workspace, sessionDir);
   try {
     mkdirSync(box.cwd);
     mkdirSync(box.home);
     writeFileSync(path.join(box.root, 'private'), 'probe');
-    const result = await execSafe(launcher, [...box.args, '-e', probe], { env: box.env, cwd: box.cwd, timeout: 10000 });
-    if (!result.ok) throw new Error('Isolation probe failed: ' + result.stderr.slice(0, 300));
+    const launch = () => execSafe(launcher, [...box.args, '-e', probe], { env: box.env, cwd: box.cwd, timeout: 10000 });
+    let result = await launch();
+    // Only this fixed probe can retry. No project inputs have been copied.
+    if (result.spawnCode === 'EAGAIN' && retryProbe) {
+      await retryProbe();
+      result = await launch();
+    }
+    if (!result.ok) throw new Error('Isolation probe failed: ' + (result.spawnCode ?? result.stderr.slice(0, 300)));
     return await fn(box);
   } finally { rmSync(box.root, { recursive: true, force: true }); }
 }
@@ -63,11 +70,13 @@ export function preflight(plan: Plan, sessionDir: string) {
   });
 }
 
-export function runNodeTests(ctx: Context, candidate: Input, check: CheckSpec, signal: AbortSignal) {
+export function runNodeTests(ctx: Context, candidate: Input, check: CheckSpec, signal: AbortSignal,
+  recheck: () => Promise<void>, retryProbe?: () => Promise<void>) {
   return inSandbox(candidate.workspace, ctx.dir, async box => {
+    await recheck();
     const { cwd, env } = box;
     copyInputs(candidate, cwd);
     const command = resolveCommand(launcher, [...box.args, ...nodeTest.args], { cwd, env });
     return executeCheck(ctx, candidate, check, { ...command, cwd, env }, signal);
-  });
+  }, retryProbe);
 }

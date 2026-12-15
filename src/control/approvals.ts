@@ -6,6 +6,7 @@ import { atomicWriteJson, atomicWriteText, canonicalWorkspace, roleIds, workerRo
 import { scopedFiles, worktreeRoot } from '../scope.js';
 import { modelFingerprint, sha256 as hash } from '../shared/hash.js';
 import { escapeTerminalText, isAdapterId, isSingleLineText as text, isUuid } from '../shared/validation.js';
+import { repairLimit } from './decisions.js';
 
 export type Context = { dir: string; workspace: string; sessionId: string; roles: Record<RoleId, RoleConfig> };
 export type Gate = 1 | 2 | 3 | 'lightweight';
@@ -15,6 +16,7 @@ export const nodeTest = {
   action: 'node-test', args: testArgs, command: ['node', ...testArgs].join(' '),
   scope: 'Isolated read-only copy · temporary writes only · no network, sockets or installed dependencies',
 } as const;
+export const localCheckScope = 'Trusted local code • runs as your account without a sandbox. Scripts can access files, credentials and the network.';
 export interface CheckSpec {
   id: string; command: string; optional?: boolean; counts?: boolean;
   action?: typeof nodeTest.action | 'local'; argv?: string[];
@@ -138,6 +140,7 @@ interface Snapshot {
   sessionId: string;
   requestedAt: string;
   parent?: string;
+  repairLimit?: number;
   inputs: Record<string, string>;
   changes: string[];
 }
@@ -188,6 +191,9 @@ function snapshot(ctx: Context, ref: Reference, load = read): Snapshot {
   if (ref.digest !== hash(value) || saved.id !== ref.id || saved.gate !== ref.gate
     || saved.workspace !== ctx.workspace || saved.sessionId !== ctx.sessionId) {
     throw new Error('Approval snapshot changed or belongs to another session');
+  }
+  if (saved.repairLimit !== undefined && (saved.repairLimit !== repairLimit || (saved.gate !== 2 && saved.gate !== 'lightweight'))) {
+    throw new Error('Unsupported repair authorization. Use a compatible version or a new session.');
   }
   return saved;
 }
@@ -258,6 +264,7 @@ function currentPlan(ctx: Context, state: Ledger, assignmentId?: string, require
     throw new Error('Lightweight approval already used for another assignment');
   }
   return { id: saved.id, ...validatedPlan(saved.inputs[manifest]), lightweight, assignmentId: state.assignmentId,
+    repairs: saved.repairLimit === repairLimit ? true as const : undefined, accepted: state.gate3 ? true as const : undefined,
     requirements: saved.inputs[req], design: saved.inputs[design] };
 }
 
@@ -363,6 +370,7 @@ function structuredChanges(name: string, previous: string, value: string): Chang
 function describeChanges(inputs: Record<string, string>, old?: Snapshot): string[] {
   if (!old) return ['First request for this gate'];
   const changes: string[] = [];
+  if (inputs[manifest] && old.inputs[manifest] && !old.repairLimit) changes.push('New authorization for in-scope repairs.');
   for (const [name, value] of Object.entries(inputs)) {
     const previous = old.inputs[name];
     if (previous === value) continue;
@@ -382,17 +390,31 @@ function recorded(view: View, approvedAt: string): View {
 function displayModel(key: string, item: unknown) {
   return key === 'model' && typeof item === 'string' ? 'sha256-' + modelFingerprint(item) : item;
 }
+function executionTerms(saved: Snapshot, plan: Plan) {
+  const lines: string[] = [];
+  if (saved.gate === 'lightweight') lines.push(saved.repairLimit
+    ? 'One small Builder assignment. Repairs run one at a time within its files.'
+    : 'One small, reversible Builder assignment only.');
+  if (saved.repairLimit) lines.push(`Up to ${saved.repairLimit} in-scope repair rounds for failed checks or review findings before a human decision.`);
+  const action = plan.checks.find(check => check.action)?.action;
+  if (action === 'local') lines.push('Local batch · confirm each candidate separately.', localCheckScope);
+  if (action === nodeTest.action) lines.push(`Automatic · macOS · ${nodeTest.command}`, nodeTest.scope);
+  const reports = plan.checks.filter(check => !check.action && !check.optional);
+  if (reports.length) lines.push('Required reports · ' + reports.map(check => check.id).join(', '));
+  return lines;
+}
 function preview(ref: Reference, saved: Snapshot): View {
+  const plan: Plan | undefined = saved.inputs[manifest] && JSON.parse(saved.inputs[manifest]);
   const lines = [
     `Session ${saved.sessionId} in ${saved.workspace}`,
-    saved.gate === 'lightweight' ? 'Lightweight: one small, reversible Builder assignment only' : `Gate ${saved.gate}`,
+    saved.gate === 'lightweight' ? 'Lightweight approval' : `Gate ${saved.gate}`,
+    ...(plan ? executionTerms(saved, plan) : []),
     `Request ${saved.id} · ${saved.requestedAt}`, ...(saved.parent ? [`Depends on ${saved.parent}`] : []),
     ...saved.changes,
   ];
   for (const [name, value] of Object.entries(saved.inputs)) {
     lines.push(`--- ${name} · SHA-256 ${hash(value)} ---`);
-    if (name === manifest) {
-      const plan: Plan = JSON.parse(value);
+    if (name === manifest && plan) {
       lines.push(`Independent review: ${plan.review.required ? 'required' : 'NOT required'}`,
         'Model providers are user declarations. Verify their source independently.', JSON.stringify(plan, displayModel, 2));
     } else if (name === defaults) {
@@ -421,6 +443,7 @@ export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, u
   }
   const id = randomUUID();
   const saved: Snapshot = { id, gate, requestedAt: new Date().toISOString(), workspace: ctx.workspace,
+    repairLimit: gate === 2 || gate === 'lightweight' ? repairLimit : undefined,
     sessionId: ctx.sessionId, parent, inputs, changes: describeChanges(inputs, previous) };
   const file = control(ctx, `request-${id}.json`);
   const bytes = JSON.stringify(saved, null, 2) + '\n';
@@ -457,19 +480,17 @@ function excerpt(value: string) {
 // Build the short view from exactly what was shown for approval. Keep display
 // text out of the frozen inputs so changing this layout cannot stale a plan.
 export function planSummary(ctx: Context, ref: Reference): string {
-  const { inputs, changes } = snapshot(ctx, ref);
+  const saved = snapshot(ctx, ref);
+  const { inputs, changes } = saved;
   const lines = [`Gate ${ref.gate} · ${ctx.sessionId} · ${ctx.workspace}`];
-  if (ref.gate === 'lightweight') lines.push('One small, reversible Builder assignment only.');
   if (ref.gate !== 2) lines.push(excerpt(inputs[req]));
   if (inputs[manifest]) {
     const plan: Plan = JSON.parse(inputs[manifest]);
-    const automatic = plan.checks.filter(item => item.action);
     lines.push(excerpt(inputs[design]), `${plan.files.length} files in ${plan.workspace} · ${excerpt(plan.files.join(', '))}`,
+      workerRoleIds.map(role => `${role} · ${plan.roles[role].cli} · ${modelFingerprint(plan.roles[role].model)}`).join(' / '),
       `Checks · ${excerpt(plan.checks.map(c => c.id + (c.optional ? ' (optional)' : '')).join(', '))}`,
-      automatic[0]?.action === 'local'
-        ? 'Local · separate trust decision for this candidate (user account and network access)\n' +
-          automatic.map(c => JSON.stringify(c.argv)).join('\n')
-        : automatic.length ? `Automatic · ${nodeTest.command}\n${nodeTest.scope}` : 'Checks require reported evidence.',
+      ...executionTerms(saved, plan),
+      ...plan.checks.filter(check => check.action === 'local').map(check => JSON.stringify(check.argv)),
       'Independent review · ' + (plan.review.required ? 'required' : 'NOT required'));
   }
   if (changes[0] !== 'First request for this gate') lines.push(excerpt(changes.join(' ')));
