@@ -156,7 +156,9 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   // Keep the blocked signal visible. A wrapped receipt must take precedence.
   writeFileSync(join(scratch, 'continue'), '');
   const deadline = Date.now() + 10000;
-  while (!(await client.readOutput(drifted.address)).includes('DSQ_RESULT')) {
+  // The terminal echoes "Emit DSQ_RESULT JSON." before the worker replies.
+  // Wait for the end of the fixture's JSON, even if the terminal wraps it.
+  while (!(await client.readOutput(drifted.address)).replace(/[\r\n]/g, '').includes('"status":"completed"}')) {
     assert.ok(Date.now() < deadline, 'Fixture did not publish the wrapped reply');
     await delay(50);
   }
