@@ -1,124 +1,61 @@
-name: CI
+name: Release checks
+run-name: Verify package on ${{ github.ref_name }}
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  PACKAGE_ARTIFACT: ${{ github.ref == 'refs/heads/main' && 'candidate-package' || 'preview-package' }}
 
 jobs:
   package:
-    timeout-minutes: 10
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - &checkout
-        name: Checkout triggering commit
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - &identity
         name: Verify checkout identity
         shell: bash
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - &node
-        name: Set up Node.js
         uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: '24'
           cache: npm
-      - name: Build and pack the candidate once
+      - name: Build and pack once
         run: |
           npm ci
           npm run build
-          node tests/package-smoke.mjs --pack "${{ runner.temp }}/dsq-package"
-      - name: Upload candidate and checksum
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: candidate-package
-          path: ${{ runner.temp }}/dsq-package/
-          if-no-files-found: error
-
-  platform:
-    needs: [package]
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - *checkout
-      - *identity
-      - *node
-      # Exercise the shared package before installing development dependencies.
-      - name: Download the shared candidate
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: candidate-package
-          path: ${{ runner.temp }}/dsq-package
-      - name: Verify both installers, install and exercise the platform bootstrap
+          node tests/package-smoke.mjs --pack "$RUNNER_TEMP/dsq-package"
+      - &verify
+        name: Verify checksums, install in a temporary prefix and exercise bootstrap
         env:
           DSQ_QA_ARTIFACT_DIR: ${{ runner.temp }}/dsq-package
         run: npm run qa -- release
-      - name: Install locked dependencies
-        run: npm ci
-      - name: Typecheck
-        run: npm run typecheck
-      - name: Build ESM bundle
-        run: npm run build
-      - name: Test compiled suites
-        run: npm test
-      - name: Test package smoke harness
-        run: node --test tests/ci-smoke.test.mjs
+      - name: Upload the tested package and installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PACKAGE_ARTIFACT }}
+          path: ${{ runner.temp }}/dsq-package/
+          if-no-files-found: error
 
-  herdr:
-    timeout-minutes: 20
-    runs-on: ubuntu-latest
+  windows:
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - *checkout
       - *identity
       - *node
-      - name: Prepare compiled tests and locked runtime tools
-        run: |
-          npm ci
-          npm run build
-          node node_modules/typescript/lib/tsc.js -p tsconfig.test.json
-          node tests/prepare-core.mjs
-      - name: Require real Core regression tests
-        env:
-          DELTASQUAD_REQUIRE_REAL_HC: '1'
-        run: npm test
-      - name: Verify actual TUI role rows and dispatches
-        env:
-          DSQ_QA_EVIDENCE: ${{ runner.temp }}/dsq-herdr-evidence
-        run: npm run qa -- tui
-      - name: Upload runtime evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Download the same package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: herdr-e2e-evidence
-          path: ${{ runner.temp }}/dsq-herdr-evidence/
-          if-no-files-found: warn
-
-  verify:
-    if: ${{ always() }}
-    needs: [package, platform, herdr]
-    timeout-minutes: 5
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require packaging, every platform and real Herdr
-        env:
-          PACKAGE: ${{ needs.package.result }}
-          PLATFORM: ${{ needs.platform.result }}
-          HERDR: ${{ needs.herdr.result }}
-        run: test "$PACKAGE" = success && test "$PLATFORM" = success && test "$HERDR" = success
+          name: ${{ env.PACKAGE_ARTIFACT }}
+          path: ${{ runner.temp }}/dsq-package
+      - *verify

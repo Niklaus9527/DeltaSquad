@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/pr.yml"><img alt="Pull request checks" src="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/pr.yml/badge.svg?event=pull_request"></a>
   <a href="https://github.com/Niklaus9527/DeltaSquad/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Niklaus9527/DeltaSquad?color=0e9271"></a>
 </p>
 

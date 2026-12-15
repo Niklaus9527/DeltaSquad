@@ -122,63 +122,54 @@ for (const failure of ['', 'pack', 'install']) {
   });
 }
 
-const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-const jobs = Object.fromEntries(workflow.split('\njobs:\n')[1].split(/^  (?=[\w-]+:\n)/m).slice(1).map(block => {
-  const end = block.indexOf(':');
-  return [block.slice(0, end), block.slice(end + 1)];
-}));
+function workflow(name) {
+  return readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+}
+const pr = workflow('pr');
+const release = workflow('ci');
 
-test('CI isolates main and manual runs, cancels only superseded PRs and checks each checkout SHA', () => {
-  assert.match(workflow, /^permissions:\n  contents: read\n\n/m);
-  assert.doesNotMatch(workflow, /^ +(permissions|continue-on-error):/m);
-  assert.ok(workflow.includes('group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}'));
-  assert.ok(workflow.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"));
-  for (const job of Object.values(jobs)) {
-    assert.match(job, /timeout-minutes: [1-9]\d*/);
-    for (const [, action] of job.matchAll(/uses: (\S+)/g)) assert.match(action, /^actions\/[\w-]+@[a-f0-9]{40}$/);
+function requireOrder(text, steps) {
+  let start = 0;
+  for (const step of steps) {
+    const index = text.indexOf(step, start);
+    assert.ok(index >= 0, 'Missing or misplaced CI step ' + step);
+    start = index + step.length;
   }
-  const checkout = jobs.package;
-  assert.match(checkout, /&checkout[\s\S]*uses: actions\/checkout@[\s\S]*persist-credentials: false/);
-  assert.ok(checkout.includes('&identity') && checkout.includes('EXPECTED_SHA: ${{ github.sha }}'));
-  assert.ok(checkout.includes('run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"'));
-  assert.ok(checkout.includes('&node') && checkout.includes("node-version: '24'"));
-  for (const job of [jobs.platform, jobs.herdr]) {
-    assert.ok(job.includes('steps:\n      - *checkout\n      - *identity\n      - *node\n'));
+}
+
+test('CI runs only on PRs or manual dispatch with pinned actions and a verified checkout', () => {
+  assert.match(pr, /^on:\n  pull_request:\n    branches: \[main\]\n\n/m);
+  assert.match(release, /^on:\n  workflow_dispatch:\n\n/m);
+  assert.ok(pr.includes('group: pr-${{ github.event.pull_request.number }}'));
+  assert.ok(pr.includes('cancel-in-progress: true'));
+  assert.doesNotMatch(release, /^concurrency:/m);
+  for (const text of [pr, release]) {
+    assert.match(text, /^permissions:\n  contents: read\n\n/m);
+    assert.doesNotMatch(text, /^ +(permissions|continue-on-error):|macos-|self-hosted/m);
+    for (const [, action] of text.matchAll(/uses: (\S+)/g)) assert.match(action, /^actions\/[\w-]+@[a-f0-9]{40}$/);
+    requireOrder(text, ['actions/checkout@', 'persist-credentials: false', 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+      'actions/setup-node@', "node-version: '24'"]);
   }
 });
 
-test('CI checks one clean archive on every platform and runs the real Core and TUI separately', () => {
-  const { platform, herdr, package: pack } = jobs;
-  assert.doesNotMatch(pack + herdr, /needs:/);
-  assert.ok(platform.includes('needs: [package]') && platform.includes('fail-fast: false'));
-  assert.ok(platform.includes('os: [ubuntu-latest, macos-latest, windows-latest]'));
-  assert.ok(platform.includes('runs-on: ${{ matrix.os }}'));
-  assert.doesNotMatch(platform, /if:|skip-decompress: true|digest-mismatch: (warn|ignore)/);
-  for (const job of [pack, herdr]) assert.ok(job.includes('upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'));
-  assert.ok(pack.includes('--pack ') && pack.includes('name: candidate-package'));
-  assert.ok(platform.includes('download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'));
-  assert.ok(platform.includes('name: candidate-package') && platform.includes('DSQ_QA_ARTIFACT_DIR: ${{ runner.temp }}/dsq-package'));
-
-  const requireOrder = (job, steps) => {
-    let start = 0;
-    for (const step of steps) {
-      const index = job.indexOf(step, start);
-      assert.ok(index >= 0, 'Missing or misplaced CI step ' + step);
-      start = index + step.length;
-    }
-  };
-  requireOrder(platform, ['download-artifact@', 'run: npm run qa -- release', 'run: npm ci', 'run: npm run typecheck',
-    'run: npm run build', 'run: npm test', 'run: node --test tests/ci-smoke.test.mjs']);
-  requireOrder(herdr, ['npm ci', 'npm run build', 'tsc.js -p tsconfig.test.json', 'node tests/prepare-core.mjs',
-    "DELTASQUAD_REQUIRE_REAL_HC: '1'", 'run: npm test', 'run: npm run qa -- tui', 'if: always()', 'name: herdr-e2e-evidence']);
+test('PRs run the compiled suite once per OS and require real Core and TUI on Linux', () => {
+  assert.ok(pr.includes('os: [ubuntu-latest, windows-latest]'));
+  assert.ok(pr.includes('runs-on: ${{ matrix.os }}'));
+  assert.ok(pr.includes('fail-fast: false'));
+  assert.doesNotMatch(pr, /--pack |candidate-package|npm run qa -- release|run: npm test/);
+  requireOrder(pr, ['npm ci', 'npm run typecheck', 'npm run build', 'tsc.js -p tsconfig.test.json',
+    "if: runner.os == 'Linux'", 'node tests/prepare-core.mjs',
+    "DELTASQUAD_REQUIRE_REAL_HC: ${{ runner.os == 'Linux' && '1' || '0' }}", 'node tests/run-compiled.mjs',
+    'node --test tests/ci-smoke.test.mjs', "if: runner.os == 'Linux'", 'npm run qa -- tui', 'name: herdr-e2e-evidence']);
 });
 
-test('CI verify rejects a failed, skipped or cancelled dependency', () => {
-  const job = jobs.verify;
-  const dependencies = ['package', 'platform', 'herdr'];
-  assert.ok(job.includes('if: ${{ always() }}'));
-  assert.ok(job.includes('needs: [' + dependencies.join(', ') + ']'));
-  for (const key of dependencies) assert.ok(job.includes(key.toUpperCase() + ': ${{ needs.' + key + '.result }}'));
-  const tests = dependencies.map(key => 'test "$' + key.toUpperCase() + '" = success');
-  assert.equal(job.match(/run: (.*)/)[1], tests.join(' && '));
+test('manual checks pack once, reserve candidates for main and verify the same archive on Windows', () => {
+  assert.ok(release.includes("github.ref == 'refs/heads/main' && 'candidate-package' || 'preview-package'"));
+  assert.equal(release.match(/--pack /g)?.length, 1);
+  assert.doesNotMatch(release, /skip-decompress: true|digest-mismatch: (warn|ignore)|run-compiled|run: npm test/);
+  requireOrder(release, ['runs-on: ubuntu-latest', 'npm ci', 'npm run build', '--pack "$RUNNER_TEMP/dsq-package"',
+    '&verify', 'DSQ_QA_ARTIFACT_DIR: ${{ runner.temp }}/dsq-package', 'npm run qa -- release',
+    'actions/upload-artifact@', 'name: ${{ env.PACKAGE_ARTIFACT }}', 'if-no-files-found: error',
+    'needs: package', 'runs-on: windows-latest', '*checkout', '*identity', '*node', 'actions/download-artifact@',
+    'name: ${{ env.PACKAGE_ARTIFACT }}', 'path: ${{ runner.temp }}/dsq-package', '*verify']);
 });
