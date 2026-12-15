@@ -104,6 +104,17 @@ async function runInPane(pane) {
   assert.ok(windowsShell || ['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'].includes(shell), `Unsupported QA shell ${shell}`);
   tui(['pane', 'run', pane, windowsShell ? '& $env:DSQ_QA_NODE $env:DSQ_QA_START' : '"$DSQ_QA_NODE" "$DSQ_QA_START"']);
 }
+async function attachTui(target, write) {
+  const label = write ? 'write-transfer' : 'reopen';
+  const starter = path.join(scratch, label + '.mjs');
+  const args = [cli, 'attach', 'login', ...(write ? ['--write'] : []), '--dir', project];
+  writeFileSync(starter, `import{spawnSync}from'node:child_process';const r=spawnSync(process.execPath,${JSON.stringify(args)},{stdio:'inherit',shell:false});process.exit(r.status??1);`);
+  const tab = tui(['tab', 'create', '--workspace', target.workspace, '--label', label, '--no-focus',
+    '--env', `DSQ_QA_NODE=${process.execPath}`, '--env', `DSQ_QA_START=${starter}`]);
+  const pane = tab.result.root_pane.pane_id;
+  await runInPane(pane);
+  return pane;
+}
 function agentRows(workspace) { return tui(['agent', 'list']).result.agents.filter(row => row.workspace_id === workspace); }
 function guiRows(space) {
   return app(['ls']).spaces.find(value => value.id === space)?.tabs.flatMap(tab =>
@@ -362,17 +373,15 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (gui) {
     dsq(project, ['attach', 'login', '--write'], { HC_TERMINAL_ID: target.launcher });
   } else {
-    const starter = path.join(scratch, 'write-transfer.mjs');
-    writeFileSync(starter, `import{spawnSync}from'node:child_process';const r=spawnSync(process.execPath,${JSON.stringify([cli, 'attach', 'login', '--write', '--dir', project])},{stdio:'inherit',shell:false});process.exit(r.status??1);`);
-    const tab = tui(['tab', 'create', '--workspace', target.workspace, '--label', 'writer transfer', '--no-focus',
-      '--env', `DSQ_QA_NODE=${process.execPath}`, '--env', `DSQ_QA_START=${starter}`]);
-    writePane = tab.result.root_pane.pane_id;
-    await runInPane(writePane);
+    writePane = await attachTui(target, true);
   }
   await waitUntil(() => {
-    const state = runtime(project);
-    return state.writer && !state.writer.revoked && state.writer.pid !== oldWriter.pid
-      && state.views[state.writer.id]?.target.observe === false;
+    const { writer, views } = runtime(project);
+    const binding = writer && views[writer.id];
+    // A takeover can claim the previous binding before publishing the new pane.
+    return writer && !writer.pending && !writer.revoked && writer.pid !== oldWriter.pid
+      && binding?.view && !binding.closed && binding.target.observe === false
+      && (gui ? binding.frontend.kind === 'gui' : binding.view.pane === writePane);
   }, 'Explicit write transfer');
   const newState = runtime(project);
   const writerView = newState.views[newState.writer.id];
@@ -385,7 +394,16 @@ createInterface({ input: process.stdin }).on('line', line => {
     // Observe the real writable frontend without sending any approval input.
     const screen = () => gui ? execute('hc', ['read', writerView.view.terminal])
       : execute('herdr', ['--session', name, 'pane', 'read', writePane, '--source', 'visible', '--raw']);
+    await waitUntil(() => screen().includes('Continue to Advisor'), 'Recovery panel before attaching');
+    await new Promise(resolve => setTimeout(resolve, gui ? 350 : 12000));
+    assert.deepEqual(runtime(project).writer, newState.writer);
+    const panel = screen();
+    for (const label of ['Persisted (offline)', 'Live (Core)', 'View details']) assert.ok(panel.includes(label), panel);
+    assert.doesNotMatch(panel, /Approve and continue/);
+    if (gui) execute('hc', ['keys', writerView.view.terminal, 'enter']);
+    else tui(['pane', 'send-keys', writePane, 'enter']);
     await waitUntil(() => screen().includes('READY advisor/1'), 'Attached Advisor before approval');
+    passed('writer-continuity-panel', { frontend: writerView.frontend.kind });
     const request = spawn(process.execPath, [cli, 'request-approval', '--session', 'login', '--dir', project,
       '--gate', '3', '--wait', '--timeout', '5', '--json'], {
       env: { ...env, DELTASQUAD_ROLE: 'advisor' }, shell: false, stdio: ['ignore', 'pipe', 'pipe'],
@@ -420,6 +438,36 @@ createInterface({ input: process.stdin }).on('line', line => {
   save('writer-transfer.json', { oldWriter, writer: newState.writer, viewer: writerView.view,
     provider: newState.providers['advisor/1'], originalPane: former, probe });
   passed('real-write-transfer', { from: 'tui', to: gui ? 'gui' : 'tui', provider: advisor.address, probe });
+  if (!gui && process.platform !== 'win32') {
+    // Reopen the closed binding normally so the parent waits for a managed
+    // pane's readiness while the new writer is reading the recovery panel.
+    tui(['pane', 'close', writePane]);
+    await waitUntil(() => {
+      const writer = runtime(project).writer;
+      if (!writer) return true;
+      try { process.kill(writer.pid, 0); return false; }
+      catch (error) { return error.code === 'ESRCH'; }
+    }, 'Closed caller releases the writer');
+    await attachTui(target, false);
+    await waitUntil(() => {
+      const { writer, views } = runtime(project);
+      const binding = writer && views[writer.id];
+      return writer && !writer.pending && !writer.revoked && binding?.view?.managed
+        && !binding.closed && binding.role === 'advisor' && !binding.target.observe;
+    }, 'Managed TUI writer ready before panel dismissal');
+    const reopened = runtime(project);
+    const pane = reopened.views[reopened.writer.id].view.pane;
+    const screen = () => execute('herdr', ['--session', name, 'pane', 'read', pane, '--source', 'visible', '--raw']);
+    await waitUntil(() => screen().includes('Continue to Advisor'), 'Managed recovery panel');
+    await new Promise(resolve => setTimeout(resolve, 12000));
+    assert.match(screen(), /Continue to Advisor/);
+    assert.deepEqual(runtime(project).writer, reopened.writer);
+    tui(['pane', 'send-keys', pane, 'enter']);
+    await waitUntil(() => screen().includes('READY advisor/1'), 'Managed view attaches after a long read');
+    assert.deepEqual(runtime(project).writer, reopened.writer);
+    assert.equal(JSON.parse(execute('hc', ['get', '--json', advisor.address])).pid, advisorBefore.pid);
+    passed('managed-writer-long-continuity-panel', { pane, pid: advisorBefore.pid });
+  }
   const otherAdvisor = runtime(secondProject).providers['advisor/1'];
   const otherBefore = JSON.parse(execute('hc', ['get', '--json', otherAdvisor.address]));
   const b2Before = JSON.parse(execute('hc', ['get', '--json', runtime(project).providers['builder/2'].address]));

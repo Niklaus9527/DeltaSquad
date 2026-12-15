@@ -4,14 +4,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { roleIds, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
 import { HcClient, HcError, isTerminalNotFound, type Terminal } from './hc.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
-import { assertCanBuild, captureCandidate, ensureBaseline, sealReport } from './control/evidence.js';
+import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
 import { dispatchScope, prepareDispatch, readHandoff } from './dispatch.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
-import { escapeTerminalText } from './shared/validation.js';
-import { collectReceipt, reportMatches } from './receipts.js';
 import { appendEvent, isLive } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider } from './session/runtime.js';
-import { reconcileRole, resolveRole } from './session/providers.js';
+import { collectTaskReceipt, reconcileRole, resolveRole } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
 import type { Assignment, AttachOptions, ProviderRecord, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
 
@@ -180,8 +178,9 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
     const final = performance.now() >= deadline;
     let task: Assignment | undefined;
     try {
-      task = await readAssignment(session, id, hc, final);
-      if (final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
+      const result = await readAssignment(session, id, hc, final);
+      task = result.task;
+      if (result.stopWaiting || final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
     } catch (error) {
       if (final || !(error instanceof HcError) || isTerminalNotFound(error)) throw error;
     }
@@ -201,46 +200,10 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
   }
 }
 
-async function readAssignment(session: Session, id: string, hc: RuntimeHc, final: boolean): Promise<Assignment> {
+async function readAssignment(session: Session, id: string, hc: RuntimeHc, final: boolean) {
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');
-  if (prior.state === 'preparing' || !pending(prior)) return prior;
-  const provider = prior.provider;
-  if (!provider) throw new Error('Assignment has no attested provider');
-  // Readers of one receipt may serialize. A slow terminal must not hold up a
-  // different assignment, a stop operation or a human decision.
-  const reply = await withStateLock(path.join(session.dir, '.receipt-' + id + '.lock'), () =>
-    collectReceipt(session.dir, prior, async () => {
-      const key = providerKey(prior.role, prior.slot);
-      await verifyProvider(session, hc, snapshot, key, provider, true);
-      const output = await hc.readOutput(provider.address);
-      await verifyProvider(session, hc, snapshot, key, provider, true);
-      return output;
-    }));
-  if (!reply && !final) return prior;
-  return updateRuntime(session, hc, async runtime => {
-    const task = runtime.assignments[id];
-    if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
-      || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
-    if (!pending(task)) return task;
-    const previous = task.state;
-    if (reply?.status === 'completed' && task.role === 'reviewer' && !reportMatches(session.dir, task)) {
-      task.state = 'dispatch_unknown';
-      task.error = 'Reviewer completion requires the exact report with matching assignment identity';
-    } else if (reply) {
-      const { report, candidateId, approvalId, round, lens } = task;
-      if (reply.status === 'completed' && task.role === 'reviewer' && report && candidateId && approvalId && round && lens) {
-        sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens, evidence: task.documents?.evidence });
-      }
-      task.state = reply.status;
-      if (reply.status !== 'completed' && typeof reply.summary === 'string') {
-        task.error = escapeTerminalText(reply.summary.replace(/\s+/g, ' ').trim().slice(0, 400));
-      } else delete task.error;
-    } else if (task.state === 'intent') {
-      task.state = 'dispatch_unknown';
-    }
-    if (previous !== task.state) appendEvent(session, 'dispatch_result', { assignment_id: id, role: task.role, slot: task.slot, state: task.state });
-    return task;
-  });
+  if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true };
+  return collectTaskReceipt(session, snapshot, prior, hc, final);
 }

@@ -29,25 +29,71 @@ function screenLines(value: string, columns: number) {
   return rows;
 }
 
+// A paste belongs to the attachment's input stream, not the menu currently
+// reading it. An Escape can dismiss one menu and still start a paste.
+export class MenuInput {
+  private inPaste = false;
+  private prefix = '';
+  armed = 0;
+
+  arm(now = Date.now()) { this.armed = now + 200; }
+  get incomplete() { return this.inPaste || !!this.prefix; }
+
+  startMenu() {
+    // Another reader may have consumed bytes between menus. Carry the pause
+    // across that gap, but only join marker fragments read by the same menu.
+    this.arm();
+    this.inPaste = this.incomplete;
+    this.prefix = '';
+    return this.inPaste;
+  }
+
+  pasted(key: string, now: number) {
+    const open = '\x1b[200~', close = '\x1b[201~';
+    // Debounce applies to keys, not to framing bytes. Only a non-continuation
+    // can disprove a partial marker, however long the terminal took to send it.
+    if (!this.inPaste && this.prefix && now >= this.armed) {
+      const next = this.prefix + key;
+      if (![open, close].some(marker => marker.startsWith(next) || next.startsWith(marker))) this.prefix = '';
+    }
+    const pending = this.incomplete;
+    const chunk = this.prefix + key;
+    const start = chunk.lastIndexOf(open), end = chunk.lastIndexOf(close);
+    if (start >= 0 || end >= 0) this.inPaste = start > end;
+    // Retain only a possible marker suffix. An isolated, armed Escape still
+    // dismisses the menu immediately. Queued Escapes cannot act as keys.
+    const escape = chunk.lastIndexOf('\x1b');
+    const tail = escape < 0 ? '' : chunk.slice(escape);
+    this.prefix = tail.length < open.length && (open.startsWith(tail) || close.startsWith(tail)) ? tail : '';
+    if (!pending && key === '\x1b') return now < this.armed;
+    if (!pending && !this.prefix && start < 0 && end < 0) return false;
+    this.arm(now);
+    return true;
+  }
+}
+
 // No text entry, default selection or key forwarding. Ignore bracketed paste
 // across reads, queued keys at handoff and any batch containing a Return.
 export class DecisionMenu {
   selected = -1;
   details = false;
   page = 0;
-  private paste?: string;
-  private armed = Date.now() + 200;
+  paused: boolean;
+  constructor(private readonly input = new MenuInput()) { this.paused = input.startMenu(); }
 
   key(key: string, now = Date.now()): Choice | 'render' | undefined {
-    // A partial opening marker disarms the menu. Retain just enough to
-    // recognize a closing marker split across two reads.
-    if (this.paste !== undefined || /\x1b\[(?:20[01]~|(?:2(?:0[01]?)?)?$)/.test(key)) {
-      const tail = (this.paste ?? '') + key;
-      this.paste = tail.endsWith('\x1b[201~') ? undefined : tail.slice(-5);
-      this.armed = now + 200;
+    if (this.paused) {
+      if (key === '\x03') return 'cancel';
+      this.input.pasted(key, now);
+      if (this.input.incomplete) return;
+      this.paused = false;
+      this.input.arm(now);
+      return 'render';
+    }
+    if (this.input.pasted(key, now)) {
       if (this.selected === -1) return;
     } else if (key === '\x03' || key === '\x1b') return 'cancel';
-    else if (now < this.armed) return;
+    else if (now < this.input.armed) return;
     else if (key === '\x1b[B' || key === '\x1b[A') {
       this.selected = key === '\x1b[B' ? (this.selected + 1) % 3 : this.selected < 1 ? 2 : this.selected - 1;
       return 'render';
@@ -63,33 +109,69 @@ export class DecisionMenu {
   }
 }
 
-async function select(panel: Panel, signal: AbortSignal, valid: () => boolean): Promise<Choice> {
+// This menu can only dismiss a read-only view. Keep its default selection
+// independent of DecisionMenu, which must always start with no selection.
+export class ContinuityMenu {
+  selected = 0;
+  details = false;
+  page = 0;
+  constructor(private readonly input = new MenuInput()) { input.startMenu(); }
+
+  key(key: string, now = Date.now()): 'continue' | 'render' | undefined {
+    if (this.input.pasted(key, now) || now < this.input.armed) return;
+    if (key === '\x1b' || key === '\x03' || (key === '\r' && !this.selected)) return 'continue';
+    if (key === '\x1b[B' || key === '\x1b[A') this.selected = 1 - this.selected;
+    else if (key === '\x1b[C' || key === '\x1b[D') this.page += key === '\x1b[C' ? 1 : -1;
+    else if (key === '\r') {
+      this.details = !this.details;
+      this.selected = this.page = 0;
+    } else return;
+    return 'render';
+  }
+}
+
+export async function showContinuityPanel(input: MenuInput, panel: { summary: string; details: string }, signal: AbortSignal,
+  valid: () => boolean = () => true): Promise<void> {
+  await showMenu(panel, signal, valid, new ContinuityMenu(input));
+}
+
+async function showMenu(panel: Panel, signal: AbortSignal, valid: () => boolean, menu: DecisionMenu | ContinuityMenu) {
   const input = process.stdin, output = process.stdout;
   if (signal.aborted || !valid() || input.isRaw || input.readableEnded || input.listenerCount('data')) return 'cancel';
-  const menu = new DecisionMenu();
+  const readOnly = menu instanceof ContinuityMenu;
   const render = () => {
+    if (menu instanceof DecisionMenu && menu.paused) {
+      output.write('\x1b[2J\x1b[HDecision paused. A paste may still be in progress.\r\n' +
+        'If this persists, press Ctrl+C to leave the request undecided.\r\n' +
+        'In another terminal run dsq attach --write, then press Enter to continue.\r\n' +
+        'Ask the Advisor to reopen the request or retry the checks.\r\n');
+      return;
+    }
     const { details, selected } = menu;
-    const options = [panel.accept ?? 'Approve and continue', details ? 'Show summary' : 'View details', panel.decline ?? 'Return to discussion'];
+    const toggle = details ? 'Show summary' : 'View details';
+    const options = readOnly ? ['Continue to Advisor', toggle]
+      : [panel.accept ?? 'Approve and continue', toggle, panel.decline ?? 'Return to discussion'];
     const lines = screenLines(details ? panel.details : panel.summary, (output.columns || 80) - 1);
-    const size = Math.max(1, (output.rows || 24) - 8);
+    const size = Math.max(1, (output.rows || 24) - (readOnly ? 6 : 8));
     const pages = Math.ceil(lines.length / size);
     const page = menu.page = Math.max(0, Math.min(menu.page, pages - 1));
     output.write('\x1b[2J\x1b[H' + lines.slice(page * size, (page + 1) * size).join('\r\n') +
       (pages > 1 ? `\r\n← → page ${page + 1}/${pages}` : '') +
       '\r\n\r\n' + options.map((label, index) => (selected === index ? '▸ ' : '  ') + clean(label)).join('\r\n') +
-      '\r\n↑ ↓ select · Enter confirm · Esc cancel\r\n');
+      (readOnly ? '\r\n↑ ↓ select · Enter open · Esc continue' : '\r\n↑ ↓ select · Enter confirm · Esc cancel\r\n'));
   };
   input.setRawMode(true);
   try {
     output.write('\x1b[?1049h\x1b[?2004h');
-    return await new Promise<Choice>(resolve => {
+    return await new Promise<Choice | 'continue'>(resolve => {
       const cancel = () => finish('cancel');
       const timer = setInterval(() => {
         try { if (!valid()) cancel(); }
         catch { cancel(); }
       }, 250);
-      function finish(choice: Choice) {
+      function finish(choice: Choice | 'continue') {
         clearInterval(timer);
+        output.off('resize', render);
         signal.removeEventListener('abort', cancel);
         input.off('end', cancel).off('data', onKey).pause();
         resolve(choice);
@@ -99,6 +181,7 @@ async function select(panel: Panel, signal: AbortSignal, valid: () => boolean): 
         if (choice === 'render') render();
         else if (choice) finish(choice);
       }
+      output.on('resize', render);
       input.once('end', cancel).on('data', onKey).resume();
       signal.addEventListener('abort', cancel, { once: true });
       render();
@@ -112,7 +195,7 @@ async function select(panel: Panel, signal: AbortSignal, valid: () => boolean): 
 // Only the local attach client is suspended. Keep the Advisor process and
 // writer lease, then reconnect before releasing the waiting tool invocation.
 export async function interactiveAttachment(
-  controller: AbortController, run: (signal: AbortSignal) => Promise<number>,
+  input: MenuInput, controller: AbortController, run: (signal: AbortSignal) => Promise<number>,
   verify: () => Promise<boolean>, service: (ask: Ask) => Promise<void>,
 ): Promise<number> {
   const { signal } = controller;
@@ -139,13 +222,13 @@ export async function interactiveAttachment(
     active.client.abort('handoff');
     const code = await active.closed;
     if (!await stillAttached()) return 'cancel';
-    let choice: Choice = 'cancel';
+    let choice: Choice | 'continue' = 'cancel';
     try {
-      if (code === 0) choice = await select(panel, signal, valid);
+      if (code === 0) choice = await showMenu(panel, signal, valid, new DecisionMenu(input));
     } finally {
       if (await stillAttached()) active = attach();
     }
-    return signal.aborted || !valid() ? 'cancel' : choice;
+    return signal.aborted || !valid() || choice === 'continue' ? 'cancel' : choice;
   };
   try {
     while (!signal.aborted) {

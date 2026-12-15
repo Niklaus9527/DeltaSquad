@@ -3,7 +3,7 @@ import path from 'node:path';
 import { atomicWriteJson, canonicalWorkspace, withStateLock, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
 import { getAdapter, validateRoleConfig } from '../adapters/index.js';
 import { planTemplate, sessionDocumentTemplates } from '../control/approvals.js';
-import { sha256 } from '../shared/hash.js';
+import { modelFingerprint, sha256 } from '../shared/hash.js';
 import { isSlotText, isWorkspaceHash } from '../shared/validation.js';
 import type { Terminal } from '../hc.js';
 import type { Session, SessionRoles, RoleOverrides, RuntimeHc } from './types.js';
@@ -96,7 +96,17 @@ export function withCurrentSession<T>(session: Session, action: (current: Sessio
 export interface SessionSummary extends Session {
   live: boolean;
   liveRoles: string[];
-  corrupted?: boolean;
+}
+// Keep the original configuration for resume. A command-backed role stores
+// its entire command in model, while other adapters use a displayable ID.
+export function publicSessionSummary(summary: SessionSummary) {
+  const { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, live, liveRoles } = summary;
+  const entries = roleIds.map(name => {
+    const { cli, model, isolation } = summary.roles[name];
+    const visible = getAdapter(cli).commandModel ? 'sha256-' + modelFingerprint(model) : model;
+    return [name, { cli, model: visible, isolation }] as const;
+  });
+  return { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, live, liveRoles, roles: Object.fromEntries(entries) };
 }
 const newestFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId);
 export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: 'latest' | 'batch' } = {}): Session[] {

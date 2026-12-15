@@ -17,7 +17,7 @@ and approvals stay on disk and require their original version.
 
 ## Choose one installation path
 
-DeltaSquad v0.8.0 requires Node.js 24 or newer to run. If your project
+DeltaSquad v0.9.0 requires Node.js 24 or newer to run. If your project
 uses an older version, the platform installers can download a separate
 runtime for DeltaSquad. Check `node --version` in the terminal where you
 start `dsq` if you use a version manager.
@@ -80,7 +80,7 @@ node dist/cli.js setup --ui plain
 node dist/cli.js doctor
 ```
 
-This checkout builds v0.8.0. Check for `--wait` in the help output.
+This checkout builds v0.9.0. Check for `--wait` in the help output.
 The role keys are `advisor`, `builder` and `reviewer`. Start a fresh session.
 See [approval recovery](troubleshooting.md#an-approval-is-missing-or-stale)
 for v0.6.0 sessions with default drafts.
@@ -129,7 +129,7 @@ In a project with a product list, ask the Advisor to
 on demand. Review the requirements first, then the design and test plan.
 Finally check the proposed change against the test outputs and review report.
 
-With v0.8.0, stay in the writable Advisor view on macOS or Linux. When
+Since v0.8.0, stay in the writable Advisor view on macOS or Linux. When
 a decision appears, use ↑ or ↓ to choose **Approve and continue**,
 **View details** or **Return to discussion**, then press Enter. Nothing
 is selected by default. Approval returns the decision to the waiting
@@ -143,6 +143,21 @@ Approval never authorizes commits, pushes or releases.
 | I want another view of the same live task | `dsq attach feature-search` |
 | I want to continue the saved task | `dsq resume feature-search` |
 | Work is finished and I want to stop all roles in this session | `dsq stop feature-search --include-advisor` |
+
+### Return to a task
+
+With v0.9.0, existing progress appears before the Advisor takes over your
+terminal. This includes sessions created with v0.8.0. Compare **Persisted
+(offline)** with **Live (Core)** to see what was decided, what finished,
+what changed and who acts next. Use ↑ or ↓ and Enter for **View details**,
+then ← or → to page. Press Enter on **Continue to Advisor** to attach.
+This screen grants no approval. New empty sessions open directly.
+Windows and non-interactive terminals print the brief without waiting.
+
+Use `dsq status feature-search --local --details` while Core is offline.
+[Recover pending assignments](troubleshooting.md#an-assignment-timed-out)
+before starting replacements. If the goal changed, ask the Advisor to
+[compare the new scope](workflow.md#change-an-existing-task).
 
 For the TUI, launch `herdr` in the project and start or attach inside a pane.
 For the GUI, open a terminal in the project's space in the Herdr desktop app.

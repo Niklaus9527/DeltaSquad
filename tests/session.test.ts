@@ -11,8 +11,10 @@ import { reserveWorkspace } from '../src/scope.js';
 import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, watchSessionViews, claimSessionWriter, releaseSessionWriter, type RuntimeHc } from '../src/session.js';
 import { approvalStatus, approvedPlan, requestApproval, confirmApproval, planTemplate, type Gate } from '../src/control/approvals.js';
 import { captureCandidate, ensureBaseline, recordChecks } from '../src/control/evidence.js';
-import { localStatus } from '../src/control/commands.js';
-import { HcClient, HcError, modelFingerprint, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
+import { localStatus, renderContinuityPanel } from '../src/control/commands.js';
+import { inspectProvider, matchesProvider } from '../src/session/runtime.js';
+import { HcClient, HcError, HcTargetError, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
+import { modelFingerprint } from '../src/shared/hash.js';
 
 const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
 function fixture() {
@@ -152,8 +154,8 @@ test('M8: role precedence, fail-closed CLI changes and explicit empty model', ()
   } finally { f.cleanup(); }
 });
 
-interface HcFixtureState { serial: number; terminals: Terminal[]; failRun: boolean }
-function externalHc(f: ReturnType<typeof fixture>) {
+interface HcFixtureState { serial: number; terminals: Terminal[]; failRun: boolean | 'plain' | 'structured' }
+function externalHc(f: { root: string; env: NodeJS.ProcessEnv }) {
   const bin = path.join(f.root, 'bin'), stateFile = path.join(f.root, 'hc-state.json'), callsFile = path.join(f.root, 'hc-calls.jsonl');
   mkdirSync(bin);
   writeFileSync(stateFile, JSON.stringify({ serial: 0, terminals: [], failRun: false }));
@@ -176,7 +178,11 @@ try{
   }else if(command==='get'){
     result=state.terminals.find(t=>t.address===args[args.length-1]);if(!result)absent();
   }else if(command==='run'){
-    if(state.failRun){console.error('external launch failed: actionable stderr');process.exitCode=7;result=undefined}
+    if(state.failRun){
+      const message=state.failRun===true?'external launch failed: actionable stderr':'cannot use '+args.at(-1);
+      console.error(state.failRun==='structured'?JSON.stringify({error:{kind:'unavailable',message}}):message);
+      process.exitCode=7;result=undefined;
+    }
     else{
       const labels={};
       for(let i=1;i<args.indexOf('--');i++)if(args[i]==='--label'){const pair=args[++i],at=pair.indexOf('=');labels[pair.slice(0,at)]=pair.slice(at+1)}
@@ -347,7 +353,11 @@ test('M9: concurrent reconciliation launches once, stale finished worker cleans 
     await reconcileRole(s, 'builder', 1, options, hc); assert.ok(external.killed().includes(a.address));
     const before = readFileSync(path.join(s.dir, 'session.json'), 'utf8');
     external.mutate(state => { state.terminals = state.terminals.filter(t => t.address === advisor.address); state.failRun = true; });
-    await assert.rejects(reconcileRole(s, 'builder', 1, options, hc), /actionable stderr/);
+    await assert.rejects(reconcileRole(s, 'builder', 1, options, hc), error => {
+      assert.match(String(error), /hc run failed \(7\).*executable.*permissions.*working directory/i);
+      assert.doesNotMatch(String(error), /actionable stderr/);
+      return true;
+    });
     assert.equal(readFileSync(path.join(s.dir, 'session.json'), 'utf8'), before);
   } finally { f.cleanup(); }
 });
@@ -449,6 +459,35 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
   return { session, options, hc, rows, output, sends, starts, approve, verifyCandidate, handoff, decide, plan, savePlan,
     setCore(value: string) { const parsed = /^(.*)\/pid-(\d+)$/.exec(value); core = { id: parsed?.[1] ?? value, pid: Number(parsed?.[2] ?? 1) }; }, setBehavior(value: string) { behavior = value; },
     cleanup() { rmSync(root, { recursive: true, force: true }); } };
+}
+
+for (const format of ['plain', 'structured'] as const) {
+  test(`SC-08: cold Builder launch keeps a ${format} argument echo out of saved diagnostics`, async t => {
+    const f = runtimeFixture();
+    t.after(f.cleanup);
+    const external = externalHc({ root: path.dirname(f.session.workspace), env: f.options.env });
+    const secret = 'private-' + randomUUID();
+    const model = 'node -e "0" ' + secret;
+    f.plan.roles.builder.model = model;
+    f.savePlan();
+    f.approve();
+    const id = f.handoff();
+    await reconcileRole(f.session, 'advisor', 1, f.options, external.hc);
+    external.mutate(state => { state.failRun = format; });
+    await assert.rejects(dispatchAssignment(f.session, 'builder', 1, { ...f.options, model }, external.hc), /hc run failed \(7\)/);
+    assert.equal(external.commands().at(-1)!.argv.at(-1), secret);
+    assert.ok(!external.calls().some(([op]) => op === 'send'));
+    const status = localStatus(f.session);
+    const failed = status.assignments.find(task => task.id === id);
+    assert.equal(failed?.state, 'failed');
+    if (format === 'structured') assert.match(failed.error!, /unavailable/);
+    for (const name of ['runtime.json', 'events.jsonl']) {
+      const raw = readFileSync(path.join(f.session.dir, name), 'utf8');
+      assert.match(raw, /hc run failed \(7\)/);
+      assert.ok(!raw.includes(secret), name);
+    }
+    assert.ok(!JSON.stringify([status, renderContinuityPanel(status, [])]).includes(secret));
+  });
 }
 
 test('managed Advisor is unique under concurrent start and workers use its parent address', async () => {
@@ -1235,6 +1274,31 @@ test('dispatch replaces an owned view when a missing provider gets a new generat
     assert.equal(after.closed, false);
     assert.ok(gui.snapshot().closed.includes(before.view!.pane));
   } finally { f.cleanup(); }
+});
+
+test('restart propagates failed probes without discarding providers or relying on error text', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  const advisor = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const worker = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
+  f.rows.get(worker.address)!.state = 'finished';
+  const saved = () => ['runtime.json', 'events.jsonl'].map(name => readFileSync(path.join(f.session.dir, name)));
+  const before = saved();
+  f.setCore('isolated-core-A/pid-2');
+  const transport = new HcError('get', { ok: false, code: 7, stdout: '', stderr: 'Provider ownership or liveness mismatch: advisor/1' });
+  for (const failure of [transport, new HcTargetError()]) {
+    const offline = { ...f.hc, getTerminal: async () => { throw failure; } };
+    await assert.rejects(listRuntime(f.session, offline), error => error === failure);
+    assert.deepEqual(saved(), before);
+  }
+  const missing = new HcError('get', { ok: false, code: 3, stdout: '', stderr: '{"error":{"kind":"not_found"}}' });
+  const invalidList = { ...f.hc, getTerminal: async () => { throw missing; }, listTerminals: async () => { throw new HcTargetError(); } };
+  await assert.rejects(listRuntime(f.session, invalidList), HcTargetError);
+  assert.deepEqual(saved(), before);
+  const retried = (await listRuntime(f.session, f.hc))!;
+  assert.equal(retried.corePid, 2);
+  assert.equal(retried.providers['advisor/1'].address, advisor.address);
+  assert.equal(retried.providers['builder/1'], undefined);
 });
 
 test('same-core restart preserves unresolved ownership until explicit stop', async () => {
@@ -2111,3 +2175,569 @@ test('a damaged restored session still guards a legacy Builder cwd and an approv
     await assert.rejects(reserve(), /Cannot verify workspace assignments.*legacy/);
   } finally { f.cleanup(); }
 });
+
+async function pendingWorker(t: { after(fn: () => void): void }, timestamps: boolean | Record<string, unknown> = false, reviewer = false) {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  f.approve();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  if (timestamps) {
+    const launch = f.hc.runRole;
+    f.hc.runRole = async (input, parent) => {
+      const row = await launch(input, parent);
+      Object.assign(row, timestamps === true ? { created_ms: 123 } : timestamps);
+      Object.assign(f.rows.get(row.address)!, row);
+      return row;
+    };
+  }
+  if (reviewer) f.verifyCandidate();
+  const role = reviewer ? 'reviewer' : 'builder';
+  const report = 'reports/round-1-r1.md';
+  const id = f.handoff(1, role, reviewer ? { round: '1', lens: 'logic', report } : {});
+  const task = await dispatchAssignment(f.session, role, 1, { ...f.options, noWait: true }, f.hc);
+  const address = task.provider!.address;
+  const row = f.rows.get(address)!;
+  const receipt = path.join(f.session.dir, 'handoffs', 'result-' + id + '.json');
+  const save = (status: string) => writeFileSync(receipt, JSON.stringify({ assignment_id: id, role, slot: 1, status }));
+  const recover = (timeout = 0) => recoverAssignment(f.session, id, f.hc, timeout);
+  const stop = () => stopManagedRoles(f.session, f.hc);
+  const state = async () => (await listRuntime(f.session, f.hc))!;
+  const remove = (reuse: boolean) => {
+    if (!reuse) f.rows.delete(address);
+    else row.labels = { ds_instance: randomUUID(), ds_session: 'other' };
+    f.hc.readOutput = async () => assert.fail('read foreign terminal');
+    f.hc.waitForOutput = async () => assert.fail('waited on absent provider');
+    f.hc.killAndRemove = async () => assert.fail('killed foreign terminal');
+  };
+  return { ...f, task, id, address, row, receipt, save, recover, stop, state, remove, report };
+}
+
+// Run the production decoder and both ownership probes against scripted Core
+// replies. Only the external command is simulated. Null means structured loss.
+function probeClient(f: Awaited<ReturnType<typeof pendingWorker>>, primary: unknown[], listed: unknown[] = [], secondary?: unknown) {
+  const bin = mkdtempSync(path.join(path.dirname(f.session.workspace), 'probe-bin-'));
+  const calls = path.join(bin, 'calls.json');
+  writeFileSync(calls, '[]');
+  const script = `const fs = require('node:fs'), file = require('node:path').join(__dirname, 'calls.json');
+    const calls = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const [op, ...args] = process.argv.slice(2);
+    const target = args.at(-1);
+    const index = calls.filter(([command, address]) => command === 'get' && address === target).length;
+    calls.push([op, target]);
+    fs.writeFileSync(file, JSON.stringify(calls));
+    const replies = ${JSON.stringify(primary)};
+    const output = value => console.log(JSON.stringify(value));
+    if (op === 'server') output({core:{id:'isolated-core-A'},pid:1});
+    else if (op === 'ls') output(${JSON.stringify(listed)});
+    else if (op === 'get') {
+      const row = target === ${JSON.stringify(f.address)} ? replies[Math.min(index, replies.length - 1)] : ${JSON.stringify(secondary)};
+      if (row === null || row?.error) { console.error(JSON.stringify(row ?? {error:{kind:'not_found'}})); process.exitCode = 3; }
+      else output(row);
+    } else if (!['read','kill','rm'].includes(op)) throw Error('Unexpected command ' + op);`;
+  writeFileSync(path.join(bin, 'hc'), '#!/usr/bin/env node\n' + script, { mode: 0o755 });
+  writeFileSync(path.join(bin, 'hc.cjs'), script);
+  writeFileSync(path.join(bin, 'hc.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0hc.cjs" %*\r\n`);
+  const hc = new HcClient({ ...f.options.env, PATH: [bin, path.dirname(process.execPath)].join(path.delimiter) });
+  const operations = () => (JSON.parse(readFileSync(calls, 'utf8')) as string[][])
+    .map(([command]) => command).filter(command => ['read', 'kill', 'rm'].includes(command));
+  return { hc, operations };
+}
+
+async function expectProtected(f: Awaited<ReturnType<typeof pendingWorker>>, probe: ReturnType<typeof probeClient>,
+  stage: 'initial' | 'after read' | 'before kill' = 'initial') {
+  const before = await f.state(), key = 'builder/1';
+  if (stage === 'initial') {
+    const outcome = await inspectProvider(f.session, probe.hc, before, key, before.providers[key]);
+    assert.equal(outcome.kind, 'identity_mismatch');
+    await assert.rejects(recoverAssignment(f.session, f.id, probe.hc), /ownership/);
+  }
+  await assert.rejects(stopManagedRoles(f.session, probe.hc), /ownership/);
+  assert.deepEqual(probe.operations(), stage === 'initial' ? [] : ['read']);
+  assert.equal(existsSync(f.receipt), false);
+  const after = await f.state();
+  // A verified read with no receipt moves intent to unknown before the last probe.
+  assert.deepEqual(after.assignments[f.id], { ...before.assignments[f.id], state: stage === 'before kill' ? 'dispatch_unknown' : 'intent' });
+  assert.equal(after.providers[key].instance, before.providers[key].instance);
+  assert.equal(after.providers[key].phase, 'stopping');
+  assert.equal(after.stopping, true);
+}
+
+for (const proof of [true, false]) {
+  test(`SC-12: consistent envelopes allow reads and explicit cleanup, proof=${proof}`, async t => {
+    const f = await pendingWorker(t, proof);
+    const probe = probeClient(f, [{ address: f.address, terminal: f.row }]);
+    assert.equal((await recoverAssignment(f.session, f.id, probe.hc)).state, 'dispatch_unknown');
+    assert.equal(await stopManagedRoles(f.session, probe.hc), 1);
+    assert.deepEqual(probe.operations(), ['read', 'read', 'kill', 'rm']);
+    assert.equal((await f.state()).assignments[f.id].state, 'interrupted');
+  });
+  for (const wrong of ['outer', 'inner']) {
+    for (const stage of ['initial', 'after read', 'before kill'] as const) {
+      test(`SC-12: conflicting ${wrong} address, ${stage}, proof=${proof}`, async t => {
+        const f = await pendingWorker(t, proof);
+        const bad = { address: wrong === 'outer' ? 'other' : f.address,
+          terminal: { ...f.row, address: wrong === 'inner' ? 'other' : f.address } };
+        const good = { address: f.address, terminal: f.row };
+        const replies = stage === 'initial' ? [bad] : stage === 'after read' ? [good, bad] : [good, good, bad];
+        await expectProtected(f, probeClient(f, replies), stage);
+      });
+    }
+  }
+
+  test(`SC-12: not_found for another target cannot confirm loss, proof=${proof}`, async t => {
+    const f = await pendingWorker(t, proof);
+    await expectProtected(f, probeClient(f, [{ address: 'other', error: { kind: 'not_found' } }]));
+  });
+  test(`SC-12: conflicting not_found envelope before cleanup retains the worker, proof=${proof}`, async t => {
+    const f = await pendingWorker(t, proof);
+    const bad = { address: f.address, terminal: { address: 'other' }, error: { kind: 'not_found' } };
+    await expectProtected(f, probeClient(f, [f.row, f.row, bad]), 'before kill');
+  });
+  test(`SC-12: same slot reappears during final loss confirmation, proof=${proof}`, async t => {
+    const creation = { pid: 44, created_ms: 123, created_at: new Date(123).toISOString() };
+    const f = await pendingWorker(t, proof ? creation : false);
+    const worker = { ...f.row, ...creation };
+    const missing = { address: f.address, error: { kind: 'not_found' } };
+    const conflict = { ...worker, labels: { ...worker.labels, ds_instance: randomUUID() } };
+    const probe = probeClient(f, [worker, worker, missing, conflict], [{ address: f.address }]);
+    await expectProtected(f, probe, 'before kill');
+
+    const retry = probeClient(f, [missing]);
+    assert.equal(await stopManagedRoles(f.session, retry.hc), 1);
+    assert.deepEqual(retry.operations(), []);
+    const after = await f.state();
+    assert.equal(after.assignments[f.id].state, 'interrupted');
+    assert.equal(after.providers['builder/1'], undefined);
+    assert.equal(after.stopping, false);
+  });
+
+  for (const reuse of [false, true]) {
+    for (const conflict of ['listed envelope', 'listed labels', 'wrong get', 'nested get', 'nested labels', 'missing address', 'missing labels', 'same slot', 'none']) {
+      test(`SC-12: secondary lookup with ${conflict}, reuse=${reuse}, proof=${proof}`, async t => {
+        const f = await pendingWorker(t, proof);
+        const foreign = { ...f.row, labels: { ds_instance: randomUUID(), ds_session: 'other' }, created_ms: 456 };
+        const moved = { ...f.row, address: 'moved' };
+        const other = { ...foreign, address: moved.address };
+        const conflictingLabels = { address: moved.address, labels: moved.labels, terminal: other };
+        const listing = conflict === 'listed envelope' ? [{ address: f.address, terminal: moved }]
+          : conflict === 'listed labels' ? [conflictingLabels] : [{ address: moved.address }];
+        const secondary = conflict === 'wrong get' ? foreign
+          : conflict === 'nested get' ? { address: moved.address, terminal: foreign }
+          : conflict === 'nested labels' ? conflictingLabels
+          : conflict === 'missing address' ? { labels: other.labels }
+          : conflict === 'missing labels' ? { address: moved.address }
+          : conflict === 'same slot' ? { ...moved, labels: { ...moved.labels, ds_instance: randomUUID() } } : other;
+        const probe = probeClient(f, [reuse ? foreign : null], listing, secondary);
+        if (conflict !== 'none') return expectProtected(f, probe);
+        const result = await recoverAssignment(f.session, f.id, probe.hc);
+        assert.equal(result.state, 'dispatch_unknown');
+        assert.match(result.error!, reuse ? /reused_address/ : /gone/);
+        await stopManagedRoles(f.session, probe.hc);
+        assert.deepEqual(probe.operations(), []);
+        const after = await f.state();
+        assert.equal(after.assignments[f.id].state, 'interrupted');
+        assert.equal(after.stopping, false);
+      });
+    }
+  }
+}
+
+for (const reuse of [false, true]) {
+  const outcome = reuse ? 'reused_address' : 'gone';
+  test('M2/M3: ' + outcome + ' ends a timed wait immediately without releasing reservations', async t => {
+    const f = await pendingWorker(t);
+    f.remove(reuse);
+    const task = await f.recover(60_000);
+    assert.equal(task.state, 'dispatch_unknown');
+    assert.match(task.error!, new RegExp(outcome));
+    assert.match(localStatus(f.session).next, new RegExp(outcome));
+    f.handoff();
+    await assert.rejects(dispatchAssignment(f.session, 'builder', 1, f.options, f.hc), /busy|ownership/);
+    assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /active/);
+    assert.equal(f.sends.length, 1);
+    f.save('blocked');
+    assert.equal((await f.recover(60_000)).state, 'blocked');
+    await f.stop();
+    assert.equal((await f.state()).assignments[f.id].state, 'interrupted');
+  });
+
+  test('M2: explicit stop applies disk receipts before handling a ' + outcome + ' terminal', async t => {
+    for (const status of ['completed', 'failed']) {
+      const f = await pendingWorker(t);
+      f.save(status);
+      f.remove(reuse);
+      await f.stop();
+      assert.equal((await f.state()).assignments[f.id].state, status);
+    }
+    const r = await pendingWorker(t, false, true);
+    r.save('completed');
+    r.remove(reuse);
+    const waiting = await r.recover(60_000);
+    assert.equal(waiting.state, 'dispatch_unknown');
+    assert.match(waiting.error!, /exact report/);
+    writeFileSync(path.join(r.session.dir, r.report), 'Review for ' + r.id);
+    await r.stop();
+    assert.equal((await r.state()).assignments[r.id].state, 'completed');
+    assert.equal(localStatus(r.session).delivery?.reports[0].assignmentId, r.id);
+  });
+}
+
+test('M2: explicit stop collects late terminal output and refuses a change during collection', async t => {
+  const good = await pendingWorker(t);
+  await good.stop();
+  assert.equal((await good.state()).assignments[good.id].state, 'completed');
+  const f = await pendingWorker(t);
+  f.hc.readOutput = async address => {
+    f.rows.delete(address);
+    return f.output.get(address)!;
+  };
+  await assert.rejects(f.stop(), /ownership/);
+  assert.equal(existsSync(f.receipt), false);
+  assert.equal((await f.state()).assignments[f.id].state, 'intent');
+  assert.equal((await f.state()).stopping, true);
+});
+
+test('M3/M5: v0.8.0 runtime without proof fails closed on lost labels, tampering or a moved instance', async t => {
+  const f = await pendingWorker(t);
+  assert.equal('proof' in (await f.state()).providers['builder/1'], false);
+  const original = structuredClone(f.row);
+  const resumed = loadSession(f.session.workspace, f.session.sessionId, f.options.env);
+  assert.equal(localStatus(resumed).assignments[0].state, 'intent');
+  const altered: Record<string, string>[] = [{}, { ds_instance: randomUUID() }, { ...original.labels, ds_model: 'changed' },
+    { ...original.labels, ds_instance: randomUUID() }];
+  for (const labels of altered) {
+    f.row.labels = labels;
+    await assert.rejects(f.recover(), /ownership/);
+  }
+  f.rows.set('moved', { ...original, address: 'moved', labels: { ...original.labels, ds_cli: 'other' } });
+  f.row.labels = { ds_instance: randomUUID(), ds_session: 'other' };
+  await assert.rejects(f.recover(), /ownership/);
+  f.rows.delete(f.address);
+  await assert.rejects(f.stop(), /ownership/);
+  assert.equal((await f.state()).assignments[f.id].state, 'intent');
+  f.rows.delete('moved');
+  f.rows.set(f.address, original);
+  assert.equal((await recoverAssignment(resumed, f.id, f.hc)).state, 'completed');
+  await f.stop();
+  assert.equal((await f.state()).stopping, false);
+});
+
+test('M3: creation proof is mandatory once recorded and distinguishes a replacement from lost labels', async t => {
+  const f = await pendingWorker(t, true);
+  assert.ok(f.task.provider!.proof);
+  f.row.created_ms = 456;
+  await assert.rejects(f.recover(), /ownership/);
+  f.row.labels = { ds_instance: randomUUID(), ds_session: 'other' };
+  delete f.row.created_ms;
+  await assert.rejects(f.recover(), /ownership/);
+  f.row.labels = {};
+  f.row.created_ms = 123;
+  await assert.rejects(f.recover(), /ownership/);
+  f.row.created_ms = 456;
+  assert.match((await f.recover()).error!, /reused_address/);
+  await f.stop();
+  assert.ok(f.rows.has(f.address));
+});
+
+test('M3: transient Core errors and a last-moment mismatch keep the stop guard and allow retry', async t => {
+  const f = await pendingWorker(t);
+  const get = f.hc.getTerminal, list = f.hc.listTerminals;
+  const offline = async () => { throw new HcError('get', { ok: false, code: 1, stdout: '', stderr: 'offline' }); };
+  f.hc.getTerminal = offline;
+  await assert.rejects(f.recover(), /offline/);
+  f.hc.getTerminal = get;
+  f.rows.delete(f.address);
+  f.hc.listTerminals = offline;
+  await assert.rejects(f.stop(), /offline/);
+  f.hc.listTerminals = list;
+  f.rows.set(f.address, f.row);
+  f.output.clear();
+  let probes = 0;
+  f.hc.getTerminal = async address => {
+    const row = await get(address);
+    if (address === f.address && ++probes === 3) row.labels.ds_slot = '9';
+    return row;
+  };
+  await assert.rejects(f.stop(), /ownership/);
+  assert.ok(f.rows.has(f.address));
+  assert.equal((await f.state()).stopping, true);
+  assert.match(localStatus(f.session).next, /stop/i);
+  assert.equal((await f.state()).assignments[f.id].state, 'dispatch_unknown');
+  f.hc.getTerminal = get;
+  await f.stop();
+  assert.equal((await f.state()).assignments[f.id].state, 'interrupted');
+  assert.equal((await f.state()).stopping, false);
+});
+
+test('M3: a failed second stop keeps pending work reserved across an unrelated scoped stop', async t => {
+  const f = await pendingWorker(t);
+  f.setBehavior('idle');
+  const id = f.handoff(2);
+  const task = await dispatchAssignment(f.session, 'builder', 2, { ...f.options, noWait: true }, f.hc);
+  const stop = f.hc.killAndRemove;
+  f.hc.killAndRemove = async address => {
+    if (address === task.provider!.address) throw new Error('cannot stop second');
+    return stop(address);
+  };
+  await assert.rejects(f.stop(), /cannot stop second/);
+  const partial = await f.state();
+  assert.equal(partial.assignments[f.id].state, 'completed');
+  assert.equal(partial.assignments[id].state, 'dispatch_unknown');
+  assert.equal(partial.providers['builder/2'].phase, 'stopping');
+  await stopManagedRoles(f.session, f.hc, false, { role: 'builder', slot: 1 });
+  assert.equal((await f.state()).stopping, true);
+  assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /active/);
+  f.hc.killAndRemove = stop;
+  await f.stop();
+  assert.equal((await f.state()).assignments[id].state, 'interrupted');
+  assert.equal((await f.state()).stopping, false);
+});
+
+for (const omitted of ['created_at', 'pid', 'hash-only']) {
+  test('SC-01: lost labels plus partial identity are ambiguous: ' + omitted, async t => {
+    const f = await pendingWorker(t, { id: 't2', pid: 44, created_ms: 123,
+      ...(omitted === 'created_at' ? { created_at: new Date(123).toISOString() } : {}) });
+    if (omitted === 'hash-only') {
+      const runtime = await f.state();
+      delete runtime.providers['builder/1'].identity;
+      delete runtime.assignments[f.id].provider!.identity;
+      writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
+      f.row.created_ms = 999;
+    } else delete f.row[omitted];
+    const labels = f.row.labels;
+    f.row.labels = {};
+    let reads = 0, kills = 0;
+    f.hc.readOutput = async () => { reads++; return ''; };
+    f.hc.killAndRemove = async () => { kills++; };
+    await assert.rejects(f.recover(), /ownership/);
+    await assert.rejects(f.stop(), /ownership/);
+    const state = await f.state();
+    assert.equal(state.assignments[f.id].state, 'intent');
+    assert.equal(state.providers['builder/1'].phase, 'stopping');
+    assert.equal(state.stopping, true);
+    assert.deepEqual([reads, kills], [0, 0]);
+    if (omitted !== 'hash-only') {
+      f.row.labels = labels;
+      assert.equal((await f.recover()).state, 'dispatch_unknown');
+      assert.equal(reads, 1);
+    }
+  });
+}
+
+for (const change of ['created_ms', 'created_at', 'started_at', 'conflict with foreign labels', 'whole-second ISO']) {
+  test('SC-01: ambiguous creation metadata protects the pending worker: ' + change, async t => {
+    const f = await pendingWorker(t, { pid: 44, created_ms: 123,
+      ...(change === 'whole-second ISO' ? {} : { created_at: new Date(123).toISOString() }) });
+    if (change === 'whole-second ISO') {
+      delete f.row.created_ms;
+      f.row.created_at = '1970-01-01T00:00:00Z';
+      f.row.labels = {};
+    } else if (change === 'conflict with foreign labels') {
+      f.row.labels = { ds_instance: randomUUID(), ds_session: 'other' };
+      f.row.pid = 99;
+      f.row.created_ms = 456;
+    } else f.row[change] = change === 'created_ms' ? 456 : new Date(456).toISOString();
+    let reads = 0, kills = 0;
+    f.hc.readOutput = async () => { reads++; return ''; };
+    f.hc.killAndRemove = async () => { kills++; };
+    const before = await f.state();
+    const key = 'builder/1';
+    const result = await inspectProvider(f.session, f.hc, before, key, before.providers[key]);
+    assert.equal(result.kind, 'identity_mismatch');
+    await assert.rejects(f.recover(), /ownership/);
+    await assert.rejects(f.stop(), /ownership/);
+    const after = await f.state();
+    assert.deepEqual([reads, kills], [0, 0]);
+    assert.deepEqual(after.assignments[f.id], before.assignments[f.id]);
+    assert.equal(after.assignments[f.id].state, 'intent');
+    assert.equal(after.providers[key].instance, f.task.provider!.instance);
+    assert.equal(after.providers[key].phase, 'stopping');
+    assert.equal(after.stopping, true);
+    assert.equal(existsSync(f.receipt), false);
+  });
+}
+
+test('SC-01: creation timestamps compare across representations and numeric IDs match their string form', async t => {
+  const f = await pendingWorker(t, { id: 7, created_ms: 123 });
+  assert.deepEqual(f.task.provider!.identity, { id: 7, created_ms: 123 });
+  f.row.id = '7';
+  delete f.row.created_ms;
+  f.row.started_at = new Date(123).toISOString();
+  f.row.labels = {};
+  await assert.rejects(f.recover(), /ownership/);
+  f.row.started_at = new Date(456).toISOString();
+  assert.match((await f.recover()).error!, /reused_address/);
+  await f.stop();
+  assert.ok(f.rows.has(f.address));
+  assert.equal(existsSync(f.receipt), false);
+});
+
+function latch() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
+for (const concurrent of [false, true]) {
+  test('SC-02: stop protects unvisited slots across a ' + (concurrent ? 'concurrent' : 'later') + ' narrower stop', async t => {
+    const f = await pendingWorker(t);
+    f.handoff(2);
+    await dispatchAssignment(f.session, 'builder', 2, { ...f.options, noWait: true }, f.hc);
+    const core = f.hc.coreIdentity;
+    const between = latch(), resume = latch();
+    f.hc.coreIdentity = async () => {
+      const runtime = JSON.parse(readFileSync(path.join(f.session.dir, 'runtime.json'), 'utf8'));
+      if (runtime.providers['builder/1']) return core();
+      f.hc.coreIdentity = core;
+      between.release();
+      await resume.wait;
+      throw new Error('Core failed before second slot');
+    };
+    const failed = assert.rejects(f.stop(), /before second slot/);
+    await between.wait;
+    const narrow = () => stopManagedRoles(f.session, f.hc, false, { role: 'builder', slot: 1 });
+    try { if (concurrent) await narrow(); } finally { resume.release(); }
+    await failed;
+    if (!concurrent) await narrow();
+    const state = await f.state();
+    assert.equal(state.stopping, true);
+    assert.equal(state.providers['builder/2'].phase, 'stopping');
+    await stopManagedRoles(f.session, f.hc, false, { role: 'builder', slot: 2 });
+    assert.equal((await f.state()).stopping, false);
+  });
+}
+
+for (const [role, status] of [['builder', 'completed'], ['builder', 'failed'], ['reviewer', 'completed']]) {
+  test('SC-03: stop adopts a concurrent ' + role + ' ' + status + ' receipt exactly once', async t => {
+    const f = await pendingWorker(t, false, role === 'reviewer');
+    f.output.clear();
+    if (role === 'reviewer') writeFileSync(path.join(f.session.dir, f.report), 'DSQ_REVIEW ' + JSON.stringify({
+      assignment_id: f.id, candidateId: f.task.candidateId, round: 1, slot: 1, lens: 'logic', findings: [] }));
+    const inspected = latch(), resumeStop = latch(), saved = latch(), resumeRecovery = latch();
+    const get = f.hc.getTerminal, core = f.hc.coreIdentity;
+    let probes = 0;
+    f.hc.getTerminal = async address => {
+      if (address === f.address && ++probes === 3) {
+        inspected.release();
+        await resumeStop.wait;
+      }
+      return get(address);
+    };
+    const stopping = f.stop();
+    await inspected.wait;
+    f.output.set(f.address, 'DSQ_RESULT ' + JSON.stringify({ assignment_id: f.id, role, slot: 1, status }));
+    f.hc.coreIdentity = async () => {
+      if (existsSync(f.receipt)) {
+        f.hc.coreIdentity = core;
+        saved.release();
+        await resumeRecovery.wait;
+      }
+      return core();
+    };
+    const recovery = f.recover();
+    await saved.wait;
+    resumeStop.release();
+    try { await stopping; } finally { resumeRecovery.release(); }
+    assert.equal((await recovery).state, status);
+    assert.equal((await f.state()).assignments[f.id].state, status);
+    const events = readFileSync(path.join(f.session.dir, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(events.filter(e => e.type === 'dispatch_result' && e.assignment_id === f.id && e.state === status).length, 1);
+    if (role === 'reviewer') {
+      const reports = localStatus(f.session).delivery!.reports;
+      assert.deepEqual(reports.map(r => [r.assignmentId, r.status]), [[f.id, 'verified']]);
+    }
+  });
+}
+
+for (const condition of ['missing', 'finished', 'mismatched']) {
+  test('SC-07: TUI Advisor reattaches after Core restart with a ' + condition + ' pending worker', async t => {
+    const f = await pendingWorker(t);
+    const bin = path.join(path.dirname(f.session.workspace), 'tui-bin');
+    mkdirSync(bin);
+    const script = `console.log(JSON.stringify({result:{pane:{pane_id:'caller',workspace_id:'space',tab_id:'tab',terminal_id:'term'},
+      process_info:{foreground_processes:[{pid:${process.pid}}]}}}))`;
+    writeFileSync(path.join(bin, 'herdr'), '#!/usr/bin/env node\n' + script, { mode: 0o755 });
+    writeFileSync(path.join(bin, 'herdr.cjs'), script);
+    writeFileSync(path.join(bin, 'herdr.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0herdr.cjs" %*\r\n`);
+    const env = { ...f.options.env, HERDR_ENV: '1', HERDR_SOCKET_PATH: path.join(bin, 'socket'),
+      HERDR_WORKSPACE_ID: 'space', HERDR_PANE_ID: 'caller', PATH: [bin, path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
+    if (condition === 'missing') f.rows.delete(f.address);
+    if (condition === 'finished') f.row.state = 'finished';
+    if (condition === 'mismatched') f.row.labels.ds_model = 'foreign';
+    let reads = 0, kills = 0;
+    f.hc.readOutput = async () => { reads++; return ''; };
+    f.hc.killAndRemove = async () => { kills++; };
+    f.setCore('isolated-core-A/pid-2');
+    const attached = await attachSession(f.session, { ...f.options, env, viewerArgv: () => [process.execPath, 'view'] }, f.hc);
+    const runtime = await f.state();
+    assert.equal(attached?.target?.address, runtime.providers['advisor/1'].address);
+    assert.equal(runtime.providers['builder/1'].instance, f.task.provider!.instance);
+    assert.equal(runtime.assignments[f.id].state, 'intent');
+    assert.deepEqual(Object.values(runtime.views).map(view => view.role), ['advisor']);
+    assert.deepEqual([reads, kills, f.sends.length], [0, 0, 1]);
+    const events = readFileSync(path.join(f.session.dir, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(events.some(e => e.type === 'view_warning' && e.role === 'builder' && e.slot === 1));
+  });
+}
+
+for (const proof of [true, false]) {
+  for (const fault of ['wrong address', 'foreign row at another address', 'omitted', 'null', 'empty', 'relative']) {
+    test('SC-12: ' + (proof ? 'attested' : 'v0.8.0') + ' worker refuses ' + fault + ' target metadata', async t => {
+      const f = await pendingWorker(t, proof ? { pid: 44, created_ms: 123 } : false);
+      const key = 'builder/1';
+      const before = await f.state();
+      const record = before.providers[key];
+      assert.equal(!!record.proof, proof);
+      const response = structuredClone(f.row);
+      if (fault === 'wrong address' || fault === 'foreign row at another address') {
+        response.address = 'different-terminal';
+        if (fault === 'foreign row at another address') {
+          f.rows.delete(f.address);
+          response.labels = { ds_instance: randomUUID(), ds_session: 'other' };
+          response.created_ms = 456;
+        }
+      } else if (fault === 'omitted') Reflect.deleteProperty(response, 'cwd');
+      else Object.assign(response, { cwd: fault === 'null' ? null : fault === 'empty' ? '' : '.' });
+      const get = f.hc.getTerminal;
+      f.hc.getTerminal = async address => address === f.address ? response : get(address);
+      const operations: string[] = [];
+      f.hc.readOutput = async () => { operations.push('read'); return ''; };
+      f.hc.killAndRemove = async () => { operations.push('kill', 'rm'); };
+      const cwd = process.cwd();
+      try {
+        process.chdir(record.cwd);
+        assert.equal(matchesProvider(f.session, before, key, record, response), false);
+        assert.equal((await inspectProvider(f.session, f.hc, before, key, record)).kind, 'identity_mismatch');
+        await assert.rejects(f.recover(), /ownership/);
+        await assert.rejects(f.stop(), /ownership/);
+      } finally { process.chdir(cwd); }
+      assert.deepEqual(operations, []);
+      assert.equal(existsSync(f.receipt), false);
+      const after = await f.state();
+      assert.deepEqual(after.assignments[f.id], before.assignments[f.id]);
+      assert.equal(after.assignments[f.id].state, 'intent');
+      assert.equal(after.providers[key].instance, record.instance);
+      assert.equal(after.providers[key].phase, 'stopping');
+      assert.equal(after.stopping, true);
+    });
+  }
+  test('SC-12: the final probe rejects a different address after an absent worker, proof=' + proof, async t => {
+    const f = await pendingWorker(t, proof);
+    const get = f.hc.getTerminal;
+    f.rows.delete(f.address);
+    let probes = 0;
+    f.hc.getTerminal = async address => address === f.address && ++probes === 2
+      ? { ...f.row, address: 'different-terminal' } : get(address);
+    const operations: string[] = [];
+    f.hc.readOutput = async () => { operations.push('read'); return ''; };
+    f.hc.killAndRemove = async () => { operations.push('kill', 'rm'); };
+    await assert.rejects(f.stop(), /ownership/);
+    assert.equal(probes, 2);
+    assert.deepEqual(operations, []);
+    assert.equal(existsSync(f.receipt), false);
+    const state = await f.state();
+    assert.equal(state.assignments[f.id].state, 'dispatch_unknown');
+    assert.equal(state.providers['builder/1'].phase, 'stopping');
+    assert.equal(state.stopping, true);
+  });
+}

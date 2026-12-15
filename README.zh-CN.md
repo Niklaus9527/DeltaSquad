@@ -68,6 +68,10 @@ dsq start feature-search
 | 回到 Advisor 继续讨论 | `dsq resume feature-search` |
 | 停止这个任务的全部角色 | `dsq stop feature-search --include-advisor` |
 
+从 v0.9.0 起，Advisor 还在线时用 `dsq attach feature-search`，重启后用 `dsq resume feature-search`。只读面板会分开显示 **Persisted (offline)**（已确认事项、工作进度、变化和下一步）与 **Live (Core)**（角色实时状态）。按 Enter 继续，或选择 **View details** 查看差异。v0.8.0 的会话也能直接续接。
+
+中途改需求时，先[核对需要重新审批的内容](docs/workflow.md#change-an-existing-task)。若派工后没收到回执，先[按原 UUID 补查](docs/troubleshooting.md#an-assignment-timed-out)，避免重复派工。
+
 关闭视图后，会话仍在运行。记录保存在仓库之外，实际写入权限取决于所选工具和环境。
 验收前请核对代码差异和原始输出。提交、推送、发布都需要另行授权。
 

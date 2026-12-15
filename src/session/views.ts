@@ -247,7 +247,7 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
   } finally {
     if (!published && view) await closeView(view, options.env);
   }
-  if (failure) appendEvent(session, 'view_failed', { role, slot, frontend: frontend.kind, message: failure });
+  if (failure) appendEvent(session, role === 'advisor' ? 'view_failed' : 'view_warning', { role, slot, frontend: frontend.kind, message: failure });
   else if (published && warning) appendEvent(session, 'view_warning', { role, slot, frontend: frontend.kind, message: warning });
 }
 
@@ -265,7 +265,13 @@ export async function syncSessionViews(session: Session, options: AttachOptions,
       const active = new Set(['advisor/1', ...Object.values(state.assignments)
         .filter(a => a.provider && a.state !== 'preparing' && a.state !== 'interrupted').map(a => providerKey(a.role, a.slot))]);
       for (const [key, provider] of Object.entries(state.providers)) {
-        if (provider.phase === 'running' && active.has(key)) await syncRoleView(session, hc, state, key, current, options, reopen);
+        if (provider.phase !== 'running' || !active.has(key)) continue;
+        try { await syncRoleView(session, hc, state, key, current, options, reopen); }
+        catch (error) {
+          if (key === 'advisor/1') throw error;
+          const [role, slot] = key.split('/');
+          appendEvent(session, 'view_warning', { role, slot: Number(slot), frontend: current.kind, message: String(error) });
+        }
       }
       await refreshFrontendNames(session, hc, current, options.env);
     });

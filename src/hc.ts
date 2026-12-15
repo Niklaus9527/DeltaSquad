@@ -2,7 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { sha256 } from './shared/hash.js';
 import { roleIds } from './config.js';
-import { isSlotNumber, isWorkspaceHash } from './shared/validation.js';
+import { escapeTerminalText, isSlotNumber, isWorkspaceHash } from './shared/validation.js';
 import path from 'node:path';
 
 export interface ProcessOptions {
@@ -20,7 +20,6 @@ export interface WorkerInput {
   argv: string[]; env: Record<string, string>;
   parentTerminalId?: string | null;
 }
-export const modelFingerprint = (model: string) => sha256(model).slice(0, 12);
 export function workerName(ws: string, session: string, role: string, slot: number): string {
   if (!isWorkspaceHash(ws) || !roleIds.some(id => id === role) || !isSlotNumber(slot)) {
     throw new Error('Invalid worker identity (slot must be 1–99)');
@@ -68,19 +67,23 @@ export function resolveCommand(bin: string, args: string[], opts: ProcessOptions
   return /\.[cm]?js$/i.test(target) ? { bin: runtime, args: [target, ...args] } : { bin: target, args };
 }
 export async function execSafe(bin: string, args: string[], opts: ProcessOptions = {}): Promise<ExecResult> {
+  let command;
+  try { command = resolveCommand(bin, args, opts); }
+  catch (error) { return { ok: false, code: 1, stdout: '', stderr: String(error) }; }
   try {
-    const command = resolveCommand(bin, args, opts);
     return await new Promise(resolve => {
       execFile(command.bin, command.args, {
         cwd: opts.cwd, env: opts.env, shell: false,
         timeout: opts.timeout ?? 20000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8'
       }, (error, stdout, stderr) => {
+        // Node builds error.message from the entire command, including argv.
+        // Only the actual streams and a process error code are diagnostics.
         resolve({ ok: !error, code: error ? typeof error.code === 'number' ? error.code : 1 : 0,
-          stdout, stderr: stderr || (error ? error.message : '') });
+          stdout, stderr: stderr || (typeof error?.code === 'string' ? error.code : '') });
       });
     });
-  } catch (error) {
-    return { ok: false, code: 1, stdout: '', stderr: String(error) };
+  } catch {
+    return { ok: false, code: 1, stdout: '', stderr: 'Failed to start process' };
   }
 }
 // An abort emits "error" before the process has released the TTY. Never let
@@ -102,26 +105,118 @@ export async function spawnInteractive(bin: string, args: string[], opts: Proces
   const command = resolveCommand(bin, args, opts);
   return closed(spawn(command.bin, command.args, { cwd: opts.cwd, env: opts.env, shell: false, stdio: 'inherit', signal: opts.signal }), opts.signal);
 }
-function terminal(raw: Record<string, unknown>, fallback = ''): Terminal {
-  const value = (raw.terminal ?? raw) as Record<string, unknown>;
-  const status = typeof value.status === 'string' ? value.status : (value.status as { state?: string } | undefined)?.state;
+export class HcTargetError extends Error {
+  constructor() { super('Core returned an unverifiable terminal identity'); }
+}
+function isObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function isLabelMap(value: unknown): value is Record<string, string> {
+  return isObject(value) && Object.values(value).every(label => typeof label === 'string');
+}
+// A Core reply can repeat the target on the envelope and the terminal.
+// Check both before a get, a listing or an absence error discards either.
+function terminalTarget(raw: Record<string, unknown>, errorTarget?: string) {
+  const value = 'terminal' in raw ? raw.terminal : raw;
+  if (!isObject(value)) throw new HcTargetError();
+  // Only an error may omit the address. An id is a fallback for id-only
+  // terminal formats, never a replacement for an invalid explicit address.
+  const address = errorTarget ?? raw.address ?? value.address ?? (Number.isSafeInteger(value.id) ? String(value.id) : value.id);
+  if (typeof address !== 'string' || !address.trim()
+    || ('address' in raw && raw.address !== address)
+    || ('address' in value && value.address !== address)) throw new HcTargetError();
+  if (value !== raw && 'cwd' in raw && raw.cwd !== value.cwd) throw new HcTargetError();
+  const labels = value.labels === undefined ? {} : value.labels;
+  if (!isLabelMap(labels)) throw new HcTargetError();
+  if (value !== raw && raw.labels !== undefined) {
+    if (!isLabelMap(raw.labels) || Object.entries(raw.labels).some(([k, v]) => labels[k] !== v)) throw new HcTargetError();
+  }
+  return { value, address, labels };
+}
+function terminal(raw: unknown, requested?: string): Terminal {
+  if (!isObject(raw)) throw new HcTargetError();
+  const { value, address, labels } = terminalTarget(raw);
+  if (requested !== undefined && requested !== address) throw new HcTargetError();
+  const status = isObject(value.status) ? value.status.state : value.status;
+  const state = value.state ?? (value.exit_code === null || value.pid ? 'live' : 'finished');
+  if (typeof state !== 'string') throw new HcTargetError();
   return {
-    ...value, address: String(raw.address ?? value.address ?? value.id ?? fallback),
-    labels: (value.labels ?? {}) as Record<string, string>, cwd: String(value.cwd ?? ''),
-    state: String(value.state ?? (value.exit_code === null || value.pid ? 'live' : 'finished')), status
+    ...value, address, labels, state, cwd: typeof value.cwd === 'string' ? value.cwd : '',
+    status: typeof status === 'string' ? status : undefined,
   };
 }
-const diagnostics = (result: ExecResult) => [result.stderr, result.stdout].filter(Boolean).join('\n');
-function expectedTerminalError(result: ExecResult, finished: boolean): boolean {
-  const kinds: unknown[] = [result.stderr, result.stdout].flatMap(output => {
-    try { return [JSON.parse(output).error?.kind]; } catch { return []; }
-  });
+// Older errors can contain a complete terminal, a truncated response or a
+// JSON-escaped copy of either. Never try to trim just the individual values.
+const privateOutput = /["'](?:argv|foreground|env)\\*["']|Command failed:/i;
+export function redactDiagnosticsText(text: string): string {
+  const header = /^(?:Error: )?hc ([a-z-]+) (?:failed \(-?\d+\)|returned invalid JSON)/.exec(text);
+  // Older sessions appended both streams verbatim, even on a JSON parse
+  // failure. Rebuild launch diagnostics with the same policy as new errors.
+  if (header?.[1] === 'run') {
+    const detail = text.slice(header[0].length).replace(/^:\s*/, '');
+    const reason = launchDiagnostic([detail.split(':', 1)[0], ...errorKinds(detail.split('\n'))]);
+    return header[0] + ': ' + reason;
+  }
+  if (!privateOutput.test(text)) return text;
+  const kind = /"kind"\s*:\s*"([a-z][a-z0-9_]{0,63})"/.exec(text)?.[1];
+  return [header?.[0], kind, '[redacted terminal output]'].filter(Boolean).join(' ');
+}
+
+export function safeHcDiagnostics(result: ExecResult): string {
+  const streams = [result.stderr, result.stdout].filter(stream => stream.trim());
+  // Treat both streams as a single response. A plain line or a structured
+  // message on one stream can repeat arguments present only on the other.
+  const sensitive = streams.some(stream => privateOutput.test(stream));
+  const reasons: string[] = [];
+  const concise = (text: string) => escapeTerminalText(text.replace(/\s+/g, ' ').trim().slice(0, 400));
+  for (const stream of streams) {
+    let data;
+    try { data = JSON.parse(stream); }
+    catch {
+      if (!sensitive) reasons.push(concise(stream));
+      continue;
+    }
+    const error = data?.error;
+    const kind = typeof error?.kind === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(error.kind) ? error.kind : undefined;
+    const message = !sensitive && typeof error?.message === 'string' ? concise(redactDiagnosticsText(error.message)) : undefined;
+    if (kind || message) reasons.push([kind, message].filter(Boolean).join(': '));
+  }
+  return reasons.join('\n') || (streams.length ? '[redacted JSON output]' : 'Core command failed');
+}
+function errorKinds(streams: string[], address?: string) {
+  const kinds: unknown[] = [];
+  for (const stream of streams) {
+    if (!stream.trim()) continue;
+    let data;
+    try { data = JSON.parse(stream); } catch { continue; }
+    if (address !== undefined && isObject(data)) {
+      terminalTarget(data, address);
+      if (isObject(data.error)) terminalTarget(data.error, address);
+    }
+    kinds.push(data?.error?.kind);
+  }
+  return kinds;
+}
+function expectedTerminalError(result: ExecResult, finished: boolean, address?: string): boolean {
+  const kinds = errorKinds([result.stderr, result.stdout], address);
   return kinds.length > 0 && kinds.every(kind => (result.code === 3 && kind === 'not_found') || (finished && result.code === 11 && kind === 'finished'));
 }
+// The launch command carries private arguments and environment values.
+// Neither free text nor an arbitrary protocol string is safe to persist.
+const launchKinds = new Set(['unavailable', 'permission_denied', 'not_found', 'invalid_argument', 'already_exists']);
+function launchDiagnostic(kinds: unknown[]) {
+  const kind = kinds.find(k => typeof k === 'string' && launchKinds.has(k));
+  return (kind ? kind + ': ' : '') + 'Worker launch failed. Check the executable, permissions and working directory.';
+}
 export class HcError extends Error {
-  constructor(command: string, readonly result: ExecResult) {
-    super(`hc ${command} failed (${result.code}): ${diagnostics(result)}`);
+  constructor(readonly command: string, readonly result: ExecResult) {
+    const reason = command === 'run' ? launchDiagnostic(errorKinds([result.stderr, result.stdout])) : safeHcDiagnostics(result);
+    super(`hc ${command} failed (${result.code}): ${reason}`);
+    if (command === 'run') this.result = { ...result, stdout: '', stderr: reason };
   }
+}
+export class HcResponseError extends Error {
+  constructor(command: string) { super(`hc ${command} returned invalid JSON`); }
 }
 export function isTerminalNotFound(error: unknown): boolean {
   if (!error || typeof error !== 'object' || !('result' in error)) return false;
@@ -136,29 +231,46 @@ export class HcClient {
   async checkHc(): Promise<boolean> {
     return (await execSafe('hc', ['--version'], { env: this.env })).ok;
   }
-  private async call(args: string[]): Promise<unknown> {
+  private async call(args: string[], address?: string): Promise<unknown> {
     const result = await execSafe('hc', args, { env: this.env });
-    if (!result.ok) throw new HcError(args[0], result);
+    if (!result.ok) {
+      if (address !== undefined) errorKinds([result.stderr, result.stdout], address);
+      throw new HcError(args[0], result);
+    }
     try { return JSON.parse(result.stdout); }
-    catch { throw new Error(`hc ${args[0]} returned invalid JSON: ${result.stdout}`); }
+    catch { throw new HcResponseError(args[0]); }
   }
   async getTerminal(address: string): Promise<Terminal> {
-    return terminal(await this.call(['get', '--json', address]) as Record<string, unknown>, address);
+    return terminal(await this.call(['get', '--json', address], address), address);
   }
-  async listTerminals(filters: Record<string, string> = {}, includeAll = false): Promise<Terminal[]> {
+  async listTerminals(filters: Record<string, string> = {}, includeAll = false,
+    options: { confirmAbsence?: boolean; canExclude?: (current: Terminal, listed: Terminal) => boolean } = {}): Promise<Terminal[]> {
     const raw = await this.call(['ls', '--json', ...(includeAll ? ['--all'] : []), ...Object.entries(filters).flatMap(([k, v]) => ['--label', `${k}=${v}`])]);
-    const rows = (Array.isArray(raw) ? raw : (raw as { terminals?: unknown[] }).terminals);
-    if (!Array.isArray(rows)) throw new Error('hc ls returned no terminal list');
+    const rows = Array.isArray(raw) ? raw : isObject(raw) && raw.terminals;
+    if (!Array.isArray(rows)) throw new HcTargetError();
+    const entries = Object.entries(filters);
+    const matches = (row: Terminal) => entries.every(([k, v]) => row.labels[k] === v);
+    const contradicts = (row: Terminal) => entries.some(([key, expected]) => {
+      const label = row.labels[key];
+      return typeof label === 'string' && label.trim() && label !== expected;
+    });
     const terminals: Terminal[] = [];
     for (const row of rows) {
-      const address = terminal(row as Record<string, unknown>).address;
-      if (!address) throw new Error('hc ls returned a terminal without an address');
-      try { terminals.push(await this.getTerminal(address)); }
+      const listed = terminal(row);
+      let current: Terminal;
+      try { current = await this.getTerminal(listed.address); }
       catch (error) {
         if (!isTerminalNotFound(error)) throw error;
+        if (options.confirmAbsence) throw new HcTargetError();
+        continue;
       }
+      if (matches(current)) terminals.push(current);
+      // A normal listing can omit nonmatches. A negative identity search
+      // needs evidence that each omitted row is actually a different one.
+      else if (options.confirmAbsence && (matches(listed) || !contradicts(current)
+        || options.canExclude?.(current, listed) === false)) throw new HcTargetError();
     }
-    return terminals.filter(t => Object.entries(filters).every(([k, v]) => t.labels[k] === v));
+    return terminals;
   }
   async runWorker(input: WorkerInput): Promise<Terminal> {
     if (!input.argv.length) throw new Error('Worker command is empty');
@@ -197,7 +309,7 @@ process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
       ...(input.parentTerminalId === null ? ['--no-parent'] : input.parentTerminalId ? ['--parent', input.parentTerminalId] : []),
       ...Object.entries(input.labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]), '--', ...argv
     ]);
-    const started = terminal(raw as Record<string, unknown>, input.name);
+    const started = terminal(raw);
     return this.getTerminal(started.address);
   }
   async coreIdentity(): Promise<CoreIdentity> {
@@ -229,7 +341,7 @@ process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
     const failures: string[] = [];
     for (const command of ['kill', 'rm']) {
       const result = await execSafe('hc', [command, address], { env: this.env });
-      if (!result.ok && !expectedTerminalError(result, command === 'kill')) failures.push(`${command} failed (${result.code}): ${diagnostics(result)}`);
+      if (!result.ok && !expectedTerminalError(result, command === 'kill', address)) failures.push(`${command} failed (${result.code}): ${safeHcDiagnostics(result)}`);
     }
     if (failures.length) throw new Error(`hc cleanup failed: ${failures.join('; ')}`);
   }
@@ -248,7 +360,7 @@ export interface ViewerTarget {
 type UiObject = Record<string, any>;
 class FrontendError extends Error {
   constructor(readonly context: Frontend, readonly operation: string, readonly result: ExecResult) {
-    super(`Herdr ${context.kind} operation failed: ${diagnostics(result)}`);
+    super(`Herdr ${context.kind} operation failed: ${redactDiagnosticsText([result.stderr, result.stdout].filter(Boolean).join('\n'))}`);
   }
 }
 function missingPane(error: unknown): boolean {
@@ -388,28 +500,32 @@ export async function closeView(view: ViewRecord, env = process.env): Promise<vo
   else if (view.managed) await frontendCall(view.context, ['pane', 'close', view.pane], env);
   else await frontendCall(view.context, ['pane', 'release-agent', view.pane, '--source', view.marker, '--agent', 'dsq'], env);
 }
-export async function runViewer(target: ViewerTarget, frontend?: Frontend, observe = true, signal?: AbortSignal): Promise<number> {
-  if (signal?.aborted) return 0;
+// One report source spans the recovery panel, attachment and any temporary
+// detach for a human decision. Only the outer viewer releases that source.
+export async function startViewerReporting(target: ViewerTarget, frontend: Frontend | undefined,
+  use: (controller: AbortController, attach: (signal: AbortSignal) => Promise<number>) => Promise<number>, observe = true): Promise<number> {
+  const controller = new AbortController();
   const hc = new HcClient();
   const targetCore = target.core.split('/pid-')[0];
   if ((await hc.coreIdentity()).id !== targetCore) throw new Error('Viewer core identity mismatch');
-  const initial = await hc.getTerminal(target.address);
-  if (initial.labels.ds_instance !== target.instance) throw new Error('Viewer provider instance mismatch');
   const context = frontend ?? await detectFrontend();
   const source = target.marker || `dsq-${process.pid}`;
   let seq = 0;
   let previous = '';
   let failed = false;
   let active = true;
-  const report = async () => {
-    let terminal: Terminal;
+  const verify = async () => {
     try {
-      terminal = await hc.getTerminal(target.address);
-      if (terminal.labels.ds_instance !== target.instance) throw new Error('Viewer target identity changed');
+      const terminal = await hc.getTerminal(target.address);
+      if (terminal.labels.ds_instance !== target.instance) throw new Error('Viewer provider instance mismatch');
+      return terminal;
     } catch (error) {
       if ((await hc.coreIdentity()).id !== targetCore) throw new Error('Viewer core identity changed');
       throw error;
     }
+  };
+  const report = async () => {
+    const terminal = await verify();
     if (!active) return;
     const state = terminal.status || 'unknown';
     if (state === previous) return;
@@ -426,29 +542,36 @@ export async function runViewer(target: ViewerTarget, frontend?: Frontend, obser
       process.stdout.write('\x1b]7501;state=clear\x1b\\\r\nDSQ viewer: provider status is unknown. This GUI cannot list unknown-status providers in Agents.\r\n');
     }
   };
-  await report();
-  if (signal?.aborted) return 0;
-  const command = resolveCommand('hc', ['attach', ...((target.observe ?? observe) ? ['--observe'] : []), target.address]);
-  const child = spawn(command.bin, command.args, { stdio: 'inherit', shell: false, signal });
-  let reporting = false;
-  const timer = setInterval(() => {
-    if (reporting) return;
-    reporting = true;
-    void report().catch(error => {
-      failed = true;
-      console.error(String(error));
-      child.kill('SIGTERM');
-      clearInterval(timer);
-    }).finally(() => { reporting = false; });
-  }, 1000);
+  let reporting: Promise<void> | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const attach = async (signal: AbortSignal) => {
+    if (signal.aborted || controller.signal.aborted) return 0;
+    await verify();
+    return hc.attach(target.address, target.observe ?? observe, AbortSignal.any([signal, controller.signal]));
+  };
   try {
-    const code = await closed(child, signal);
+    await report();
+    timer = setInterval(() => {
+      if (reporting || controller.signal.aborted) return;
+      reporting = report().catch(error => {
+        if (!active) return;
+        failed = true;
+        console.error(String(error));
+        controller.abort();
+      }).finally(() => { reporting = undefined; });
+    }, 1000);
+    const code = await use(controller, attach);
     return code || (failed ? 1 : 0);
-  }
-  finally {
+  } finally {
     active = false;
     clearInterval(timer);
-    if (context?.kind === 'tui') await frontendCall(context, ['pane', 'release-agent', context.caller,
+    await reporting;
+    if (context?.kind === 'tui' && seq) await frontendCall(context, ['pane', 'release-agent', context.caller,
       '--source', source, '--agent', 'dsq', '--seq', String(++seq)]).catch(() => {});
   }
+}
+
+export async function runViewer(target: ViewerTarget, frontend?: Frontend, observe = true, signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted) return 0;
+  return startViewerReporting(target, frontend, (controller, attach) => attach(signal ?? controller.signal), observe);
 }

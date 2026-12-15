@@ -5,8 +5,8 @@ import { isSingleLineText as text } from '../shared/validation.js';
 import { isReviewReport } from '../shared/assignment-paths.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
-import type { Context, Delivery, Plan } from './approvals.js';
-import { compareSnapshots, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
+import { observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
+import { baselineAdditions, compareSnapshots, explicitPaths, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
 import { reviewDecision, type Finding, type Review } from './decisions.js';
 
 type Approval = { id: string; plan: Plan };
@@ -105,11 +105,14 @@ function ledger(ctx: Context): Ledger {
   return data;
 }
 export function readAssignments(ctx: Context): Assignment[] {
+  return readProgress(ctx).assignments;
+}
+export function readProgress(ctx: Context): { assignments: Assignment[]; stopping: boolean } {
   const file = localPath(ctx.dir, 'runtime.json');
-  if (!present(file)) return [];
+  if (!present(file)) return { assignments: [], stopping: false };
   const runtime = JSON.parse(readText(file));
   if (!runtime.assignments || typeof runtime.assignments !== 'object') throw new Error('Cannot verify session assignments');
-  return Object.values(runtime.assignments);
+  return { assignments: Object.values(runtime.assignments), stopping: runtime.stopping === true };
 }
 function saveOriginal(ctx: Context, text: string): string {
   const original = `evidence/${sha256(text)}.md`;
@@ -123,17 +126,37 @@ function matches(ctx: Context, file: string, digest: string): boolean {
   catch { return false; }
 }
 
-function explicitPaths(files: string[]) {
-  return files.map(file => process.platform === 'win32' ? file.replaceAll('\\', '/').toLowerCase() : file).sort();
+// Before the first candidate, a verified plan or an absolute Builder scope
+// may be the only record that an absent ignored path was already covered.
+function legacyGitPaths(ctx: Context, state: Ledger, base: Baseline) {
+  const { workspace, files } = base.data;
+  const candidates = state.candidates.filter(row => row.workspace === workspace);
+  const dispatched = readAssignments(ctx).filter(task => task.role === 'builder' && task.workspace === workspace
+    && task.state !== 'preparing' && (task.state !== 'failed' || task.provider));
+  const approvalIds = new Set(candidates.map(row => row.approvalId));
+  for (const task of dispatched) if (task.approvalId) approvalIds.add(task.approvalId);
+  const plans = observedPlanFiles(ctx, workspace, base.capturedAt, approvalIds);
+  const scopes = dispatched.flatMap(task => task.scope.map(file => {
+    if (!path.isAbsolute(file)) throw new Error('Expected an absolute Builder scope');
+    return path.relative(workspace, file);
+  }));
+  return [
+    ...Object.keys(files),
+    ...explicitPaths(candidates.flatMap(row => row.files)),
+    ...explicitPaths(plans),
+    ...explicitPaths(scopes),
+  ];
 }
 
 // A nonexistent approved file is already covered. Its first appearance must
 // remain an addition even if the plan temporarily removes it from scope.
-function coverageOf(base: Baseline, files: string[]) {
-  if (base.data.git) return { names: files, uncovered: [] };
-  if (!base.coverage) throw new Error('Missing non-Git baseline coverage history');
-  const covered = new Set(base.coverage.flatMap(batch => batch.files));
-  return { names: [...covered], uncovered: explicitPaths(files).filter(file => !covered.has(file)) };
+function coverageOf(ctx: Context, state: Ledger, base: Baseline, files: string[]) {
+  if (!base.coverage && !base.data.git) throw new Error('Missing non-Git baseline coverage history');
+  const covered = new Set(base.coverage?.flatMap(batch => batch.files) ?? legacyGitPaths(ctx, state, base));
+  // Only ensureBaseline can extend explicit coverage. Until then Git still
+  // supplies visible paths, but an unobserved ignored file has no prior bytes.
+  const uncovered = explicitPaths(files).filter(file => !covered.has(file));
+  return { covered: [...covered], uncovered };
 }
 
 export function ensureBaseline(ctx: Context, approval: Approval): void {
@@ -143,24 +166,23 @@ export function ensureBaseline(ctx: Context, approval: Approval): void {
   const capturedAt = new Date().toISOString();
   if (!base) {
     const data = snapshot(workspace, files);
-    const coverage = data.git ? undefined : [{ capturedAt, files: explicitPaths(files) }];
+    const coverage = [{ capturedAt, files: explicitPaths(files) }];
     state.baselines.push({ capturedAt, data, coverage });
   } else {
-    const { uncovered } = coverageOf(base, files);
-    if (!uncovered.length) return;
-    const extension = snapshot(workspace, uncovered);
-    if (extension.git) throw new Error('Workspace became a Git repository after the initial baseline');
-    base.data.files = { ...base.data.files, ...extension.files };
-    base.coverage!.push({ capturedAt, files: uncovered });
+    const { covered, uncovered: added } = coverageOf(ctx, state, base, files);
+    if (!added.length) return;
+    base.data.files = { ...base.data.files, ...baselineAdditions(base.data, added) };
+    base.coverage ??= [{ capturedAt: base.capturedAt, files: covered }];
+    base.coverage.push({ capturedAt, files: added });
   }
   atomicWriteJson(stateFile(ctx), state);
 }
 
-function inspect(state: Ledger, { id: approvalId, plan }: Approval) {
+function inspect(ctx: Context, state: Ledger, { id: approvalId, plan }: Approval) {
   const base = state.baselines.find(item => item.data.workspace === plan.workspace);
   if (!base) throw new Error('No workspace baseline. Dispatch a task first.');
-  const { names, uncovered } = coverageOf(base, plan.files);
-  const view = snapshot(plan.workspace, names);
+  const { covered, uncovered } = coverageOf(ctx, state, base, plan.files);
+  const view = snapshot(plan.workspace, covered);
   const delta = compareSnapshots(base.data, view, plan.files);
   const baseline = hash([base.data, base.coverage]);
   const revision = hash(view);
@@ -169,7 +191,7 @@ function inspect(state: Ledger, { id: approvalId, plan }: Approval) {
   const saved = latest?.fingerprint === fingerprint ? latest : undefined;
   const coverage = view.git ? 'Git tracked and non-ignored untracked files plus approved paths. Excludes submodule contents and other ignored or external files.'
     : 'Non-Git workspace. Only explicitly approved files were checked. Other changes require manual review.';
-  return { ...delta, baseline, revision, fingerprint, saved, files: names, coverage, git: view.git,
+  return { ...delta, baseline, revision, fingerprint, saved, files: covered, coverage, git: view.git,
     baselineAt: base.capturedAt, coverageHistory: base.coverage, uncovered };
 }
 
@@ -177,7 +199,7 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const state = ledger(ctx);
   const tasks = readAssignments(ctx).filter(task => task.role === 'builder');
   if (tasks.some(pending)) throw new Error('Builder still active. Recover its result first.');
-  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered } = inspect(state, approval);
+  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered } = inspect(ctx, state, approval);
   if (uncovered.length) throw new Error('Dispatch an approved task to extend the baseline before capturing a candidate');
   if (saved) return saved;
   // Returning from B to the same bytes as A requires another review and test
@@ -258,7 +280,7 @@ function saveChecks(ctx: Context, approval: Approval, entry: { candidateId: stri
     return { candidateId: saved.id, id, command, cwd, source, exitCode, passed, failed, skipped, output, reason, digest, run,
       recordedAt: new Date().toISOString(), afterReviews: state.reports.length || undefined };
   });
-  if (inspect(state, approval).saved?.id !== saved.id) throw new Error('Candidate changed during verification. Capture and rerun checks.');
+  if (inspect(ctx, state, approval).saved?.id !== saved.id) throw new Error('Candidate changed during verification. Capture and rerun checks.');
   state.results.push(...results);
   atomicWriteJson(stateFile(ctx), state);
   return results;
@@ -420,7 +442,7 @@ function providerConflict(plan: Plan, tasks: Assignment[]): boolean {
 function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
   const state = ledger(ctx);
   const plan = approval.plan;
-  const current = state.baselines.some(base => base.data.workspace === plan.workspace) ? inspect(state, approval) : undefined;
+  const current = state.baselines.some(base => base.data.workspace === plan.workspace) ? inspect(ctx, state, approval) : undefined;
   const { history, rules, checks } = reviewHistory(ctx, state);
   // This detects net changes beyond the assignments. It cannot identify who wrote a file.
   const sent = tasks.filter(task => task.workspace === plan.workspace && task.approvalId && task.provider);
@@ -436,8 +458,8 @@ function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
 
 export function assertCanBuild(ctx: Context, approval: Approval) {
   const { current, blocked } = writeState(ctx, approval, readAssignments(ctx));
-  if (!current || current.uncovered.length) throw new Error('Missing workspace baseline for approved files');
   if (blocked) throw new Error(blocked);
+  if (!current || current.uncovered.length) throw new Error('Missing workspace baseline for approved files');
 }
 
 export function verificationTarget(ctx: Context, approval: Approval, candidateId: string) {
@@ -454,17 +476,23 @@ export function verificationTarget(ctx: Context, approval: Approval, candidateId
   return { candidate, actions, result, results };
 }
 
-// A local read only. The history of an assignment never changes when its evidence ages.
-export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAssignments(ctx)) {
-  const { current, history, rules, unattributed, blocked, checks } = writeState(ctx, approval, tasks);
-  const plan = approval.plan;
-  const candidate = current?.saved;
+function mergeRevisionFindings(history: ReturnType<typeof reviewHistory>['history'],
+  rules: ReturnType<typeof reviewHistory>['rules'], revision?: string) {
+  if (!revision) return;
   // A fix accepted for B is not evidence that A was ever fixed. When the
   // worktree returns to A, require an explicit disposition for its known issues.
-  const sameRevision = history.filter(row => row.verified && row.revision === current?.revision);
+  const sameRevision = history.filter(row => row.verified && row.revision === revision);
   for (const finding of reviewDecision(sameRevision).unresolved) {
     if (!rules.unresolved.some(item => item.id === finding.id)) rules.unresolved.push(finding);
   }
+}
+
+// A local read only. The history of an assignment never changes when its evidence ages.
+export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAssignments(ctx)) {
+  const { state, current, history, rules, unattributed, blocked, checks } = writeState(ctx, approval, tasks);
+  const plan = approval.plan;
+  const candidate = current?.saved;
+  mergeRevisionFindings(history, rules, current?.revision);
   const reports = history.map(({ assignmentId, candidateId, lens, slot, round, digest, original, report, integrity, findings, evidence }) => {
     const status = candidateId !== candidate?.id ? 'stale' : integrity;
     return { assignmentId, candidateId, lens, slot, round, original, report, digest, status, integrity, findings, evidence };
@@ -505,7 +533,83 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
       ...issues, ...(!issues.length ? ['Ready for human Gate 3 review'] : []),
     ].filter(Boolean).join('\n'),
   };
-  return { ...delivery, ...details };
+  // Extra historical context is deliberately outside the signed delivery digest.
+  return { ...delivery, ...details, lastCandidate: candidateReference(state),
+    gitDrift: current?.gitDrift ?? [],
+    staleChecks: staleCheckIds(state, checks) };
+}
+
+function candidateReference(state: Ledger) {
+  const last = state.candidates.at(-1);
+  if (!last) return;
+  const { id, generation, capturedAt, approvalId, workspace } = last;
+  return { id, generation, capturedAt, approvalId, workspace };
+}
+
+function staleCheckIds(state: Ledger, checks: ReturnType<typeof checkResults>) {
+  const current = new Set(checks.filter(check => 'recordedAt' in check && check.status !== 'stale').map(check => check.id));
+  return [...new Set(state.results.map(row => row.id).filter(id => !current.has(id)))];
+}
+
+interface WorkspaceContinuity {
+  workspace?: string;
+  baselineAt?: string;
+  git?: Snapshot['git'];
+  changed: string[];
+  changes: ReturnType<typeof compareSnapshots>['changes'];
+  outsideApproved: string[];
+  outsideDraft?: string[];
+  gitDrift: string[];
+  lastCandidate?: ReturnType<typeof candidateReference>;
+  staleChecks: string[];
+  staleReviews: string[];
+  unresolved: Finding[];
+  blocked?: string;
+}
+
+// A historical scan never produces an approval, candidate or delivery digest.
+export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFiles?: string[],
+  delivery?: ReturnType<typeof deliveryStatus>): WorkspaceContinuity {
+  const view: WorkspaceContinuity = { workspace: referencePlan?.workspace, changed: [], changes: [], outsideApproved: [],
+    gitDrift: [], staleChecks: [], staleReviews: [], unresolved: [] };
+  try {
+    if (delivery) {
+      const { workspace, baselineAt, git, changed, changes, outside, gitDrift, lastCandidate, staleChecks, reports, unresolved, blocked } = delivery;
+      Object.assign(view, { workspace, baselineAt, git, changed, changes, outsideApproved: outside, gitDrift, lastCandidate,
+        staleChecks, staleReviews: reports.filter(row => row.status === 'stale').map(row => row.assignmentId), unresolved, blocked });
+    } else {
+      const state = ledger(ctx);
+      view.lastCandidate = candidateReference(state);
+      const { history, rules } = reviewHistory(ctx, state);
+      view.unresolved = rules.unresolved;
+      view.blocked = rules.blocked;
+      view.staleChecks = staleCheckIds(state, []);
+      view.staleReviews = history.map(row => row.assignmentId);
+      const workspace = referencePlan?.workspace ?? view.lastCandidate?.workspace ?? state.baselines.at(-1)?.data.workspace;
+      const base = state.baselines.find(item => item.data.workspace === workspace);
+      if (!base) return view;
+      view.workspace = base.data.workspace;
+      view.baselineAt = base.capturedAt;
+      const allowed = referencePlan?.files ?? [];
+      const { covered } = coverageOf(ctx, state, base, allowed);
+      const current = snapshot(base.data.workspace, covered);
+      mergeRevisionFindings(history, rules, hash(current));
+      const { changed, changes, outside, gitDrift, issues } = compareSnapshots(base.data, current, allowed);
+      view.git = current.git;
+      view.changed = changed;
+      view.changes = changes;
+      view.outsideApproved = outside;
+      view.gitDrift = gitDrift;
+      view.blocked = [...issues, rules.blocked].filter(Boolean).join('. ') || undefined;
+    }
+    if (draftFiles) {
+      const permitted = new Set(explicitPaths(draftFiles));
+      view.outsideDraft = view.changed.filter(name => !permitted.has(name));
+    }
+  } catch (error) {
+    view.blocked = [view.blocked, 'Cannot inspect workspace history: ' + String(error)].filter(Boolean).join('. ');
+  }
+  return view;
 }
 
 export function retrospectiveRequest(ctx: Context, approval: Approval) {

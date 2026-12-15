@@ -131,6 +131,29 @@ assignment, recovery of that same assignment and independent review.
 Checks, review and Gate 3 still apply. A second Builder task or a changed
 plan requires a new lightweight decision or both standard gates.
 
+## Change an existing task
+
+In v0.9.0, continue in the same session. Ask the Advisor to explain how the
+change affects users, existing work and tests. Run
+`dsq status feature-search --local --details` to compare the drafts with
+the last approved snapshots, even while approval is stale. Look for file
+and check changes, role fingerprints, review policy and Git drift.
+
+| What changed | Next human decision |
+| --- | --- |
+| Requirements under standard approval | Renew Gate 1, then Gate 2 |
+| Only the design, plan or saved role defaults | Keep Gate 1 and renew Gate 2 |
+| Any input after lightweight approval | Renew lightweight approval or use standard Gates 1 and 2 |
+
+For example, removing a file from the plan leaves earlier edits in the
+worktree. Check `continuity.changes.outsideDraft` in `status --json`.
+Resolve those edits with the user before proceeding. Changes outside the
+approved scope block further Builder work and delivery. Collect pending
+UUIDs even when the plan has expired. Preserve the old decisions, checks
+and reports as history. For a changed plan or candidate, capture the current
+candidate and repeat required checks and independent review before Gate 3.
+Unresolved Blocker and Major findings still need a disposition.
+
 ## Dispatch and recover a Builder
 
 The Builder works on the approved files. DeltaSquad sends each assignment
