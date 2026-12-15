@@ -20,7 +20,9 @@ import { localStatus } from '../src/control/commands.js';
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
   const home = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-run-')));
   const original = process.env;
-  process.env = { PATH: original.PATH, SystemRoot: original.SystemRoot, HOME: home, USERPROFILE: home,
+  const system = Object.fromEntries(['PATH', 'PATHEXT', 'SystemRoot', 'WINDIR', 'COMSPEC'].flatMap(key =>
+    original[key] === undefined ? [] : [[key, original[key]]]));
+  process.env = { ...system, HOME: home, USERPROFILE: home, TEMP: home, TMP: home,
     XDG_CONFIG_HOME: path.join(home, 'config'), XDG_STATE_HOME: path.join(home, 'state'),
     APPDATA: path.join(home, 'app'), LOCALAPPDATA: path.join(home, 'local'), GIT_CONFIG_NOSYSTEM: '1' };
   t.after(() => { process.env = original; rmSync(home, { recursive: true, force: true }); });
@@ -67,6 +69,7 @@ test('verify reports an undelivered request immediately when no writable view ca
   const result = spawnSync(process.execPath, [cli, 'verify', '--session', f.s.sessionId, '--preflight'],
     { cwd: f.s.workspace, shell: false, encoding: 'utf8', timeout: 5000 });
   assert.equal(result.status, 1, result.stderr);
+  assert.ok(result.stdout.trim(), result.stderr || 'Expected an undelivered verification response');
   const response = JSON.parse(result.stdout);
   assert.equal(response.status, 'undelivered');
   assert.match(response.details, /writable Advisor view/);
@@ -89,7 +92,7 @@ test('an unclaimed request expires without an approval and only a fresh request 
     execFile(process.execPath, [cli, 'verify', '--session', f.s.sessionId, '--candidate', f.candidate.id],
       { cwd: f.s.workspace, shell: false, timeout: 5000 }, (error, stdout, stderr) => {
         clearInterval(poll);
-        if (error?.code === 1) resolve(stdout);
+        if (error?.code === 1 && stdout.trim()) resolve(stdout);
         else reject(error ?? new Error(stderr || 'Unexpected success'));
       });
   });
