@@ -1,11 +1,14 @@
 import { test } from 'node:test';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { adapters, adapterErrors, authenticationStatus, buildAdapterCommand, getAdapter, launchDirectory, listAdapters, loadUserAdapters, validateRoleConfig, type BuildRequest } from '../src/adapters/index.js';
-import { canonicalWorkspace, configDir, type DeclarativeAdapterManifest } from '../src/config.js';
-import { diagnostics, modelWarnings, roleModelWarning } from '../src/doctor.js';
+import { canonicalWorkspace, configDir, ROLE_DEFS, roleIds, writeGlobalConfig, type DeclarativeAdapterManifest } from '../src/config.js';
+import { catalogReader, diagnostics, modelWarnings, roleModelWarning } from '../src/doctor.js';
+import { initSession, resolveRole } from '../src/session.js';
+import { sha256 } from '../src/shared/hash.js';
 import { tokenizeCommand } from '../src/adapters/custom.js';
 import { tomlQuote } from '../src/adapters/codex.js';
 const req = (changes: Partial<BuildRequest> = {}): BuildRequest => ({ role: 'reviewer', mode: 'worker', writeScope: 'report_dir', model: 'selected model', prompt: 'read source; report only', cwd: '/work tree', workspaceDir: '/work tree', sessionId: 'session-1', sessionDir: '/state/session-1', reportDir: '/state/session-1/reports', contractPath: '/roles/reviewer.md', dsqCommand: 'node /tool/cli.js', ...changes });
@@ -198,33 +201,66 @@ for (const role of ['advisor', 'builder', 'reviewer'] as const) test(`claude ${r
   if (role === 'reviewer') {
     assert.equal(valueAfter(built.argv, '--disallowedTools'), 'NotebookEdit');
     const tools = valueAfter(built.argv, '--allowedTools');
-    assert.ok(tools.includes('Write(C:/state/reports/**)'));
-    assert.ok(tools.includes('Edit(C:/state/reports/**)'));
-    assert.ok(!tools.includes('Bash(*)'));
+    assert.doesNotMatch(tools, /Write\(|Edit\(/);
+    assert.deepEqual(tools.split(',').filter(tool => tool.startsWith('Bash(')), [
+      'Bash(git status)', 'Bash(git diff)', 'Bash(git diff --cached)', 'Bash(git log)',
+    ]);
   }
   if (role === 'advisor') {
     const tools = valueAfter(built.argv, '--allowedTools');
-    assert.ok(tools.includes('Bash(hc *)'));
-    assert.ok(tools.includes(`Write(${req().sessionDir}/**)`));
+    assert.doesNotMatch(tools, /\*|Bash\((?:hc|herdr|dsq|deltasquad)|Write\(|Edit\(/);
   }
   if (role === 'builder') assert.ok(!built.argv.includes('--allowedTools'));
 });
 test('claude readonly denies every write tool', () => {
   const built = adapters.claude.build(req({ writeScope: 'readonly', model: '' }));
   assert.equal(valueAfter(built.argv, '--disallowedTools'), 'Edit,Write,NotebookEdit');
-  assert.ok(!valueAfter(built.argv, '--allowedTools').includes('Write('));
+  assert.doesNotMatch(valueAfter(built.argv, '--allowedTools'), /Write\(|\bhc\b/);
   assert.ok(!built.argv.includes('--model'));
 });
-for (const parent of [undefined, 't12', 'remote/t12', 'bad id', '*', 't1;rm', '']) test(`copilot reviewer parent policy ${String(parent)}`, () => {
-  const built = adapters.copilot.build(req({ parentTerminalId: parent }));
+test('copilot never substitutes directory access for a missing single-file grant', () => {
+  const built = adapters.copilot.build(req());
   assert.equal(valueAfter(built.argv, '--mode'), 'interactive');
-  assert.equal(valueAfter(built.argv, '--add-dir'), req().reportDir);
-  assert.ok(built.argv.includes(`--allow-tool=write(${req().reportDir})`));
-  const permissions = built.argv.filter(v => v.includes('shell(hc send'));
-  assert.equal(permissions.length, parent && /^[a-zA-Z0-9/_-]+$/.test(parent) ? 1 : 0);
-  if (permissions.length) assert.equal(permissions[0], `--allow-tool=shell(hc send ${parent}:*)`);
-  assert.ok(!built.argv.some(v => v.includes('hc send:*')));
+  assert.ok(!built.argv.some(v => v.startsWith('--allow-tool') || v === '--add-dir'));
   assert.equal(valueAfter(built.argv, '-i'), req().prompt);
+});
+test('tool policy is part of role selection and staged grants bind the exact file', t => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq policy Δ-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = isolatedEnv(root), workspace = path.join(root, 'project');
+  mkdirSync(workspace);
+  const defaults = { cli: 'codex', model: '' };
+  writeGlobalConfig({ version: 1, roles: { advisor: defaults, builder: defaults, reviewer: defaults } }, env);
+  const first = initSession(workspace, 'first', {}, env), second = initSession(workspace, 'second', {}, env);
+  for (const adapter of Object.values(adapters)) {
+    const cli = adapter.id;
+    const model = cli === 'custom' ? 'tool --flag' : 'selected';
+    for (const role of roleIds) {
+      const current = resolveRole(first, role, { cli, model, env });
+      const original = [cli, model, current.workspace, current.cwd];
+      const legacy = sha256(JSON.stringify(original));
+      if ((role === 'reviewer' && ['claude', 'copilot'].includes(cli)) || (role === 'advisor' && cli === 'claude')) assert.notEqual(current.selection, legacy);
+      else assert.equal(current.selection, legacy, cli + ' ' + role);
+      if (role === 'reviewer' && adapter.canUseRoleFiles && (cli !== 'agy' || path.sep === '/')) {
+        const instance = randomUUID();
+        const provider = { cli, model: current.model, instance, cwd: current.cwd, address: '',
+          phase: 'starting' as const, reportDraft: true as const };
+        const staged = resolveRole(first, role, { cli, model, env }, provider);
+        const reportDir = path.join(first.dir, 'reports');
+        const reportDraft = path.join(reportDir, '.incoming', instance + '.md');
+        const request = req({ reportDir, reportDraft, sessionDir: first.dir, cwd: workspace, workspaceDir: workspace });
+        const grants = adapter.toolPolicy!(request)!;
+        const { argv } = buildAdapterCommand(adapter, request);
+        const from = argv.indexOf(grants[0]);
+        assert.deepEqual(argv.slice(from, from + grants.length), grants);
+        assert.ok(grants.some(arg => arg.includes(instance)));
+        assert.equal(staged.selection, sha256(JSON.stringify([...original, ...grants])));
+        assert.notEqual(current.selection, staged.selection);
+        assert.notEqual(staged.selection, resolveRole(second, role, { cli, model, env }, provider).selection);
+        assert.notEqual(staged.selection, resolveRole(first, role, { cli, model, env }, { ...provider, instance: randomUUID() }).selection);
+      }
+    }
+  }
 });
 test('copilot builder does not receive reviewer grants', () => {
   const built = adapters.copilot.build(req({ role: 'builder', writeScope: 'workspace', model: '' }));
@@ -270,9 +306,113 @@ test('custom binary check resolves the first token on PATH without executing arg
     rmSync(root, { recursive: true, force: true });
   }
 });
-test('tool-policy adapters refuse paths that would inject extra permission rules', () => {
-  assert.throws(() => adapters.claude.build(req({ reportDir: '/reports),Write(/**' })), /safely/);
-  assert.throws(() => adapters.copilot.build(req({ reportDir: '/reports)\n--allow-tool=shell(*)' })), /safely/);
+test('unrepresentable paths omit write grants and cannot introduce another tool rule', () => {
+  for (const dir of ['/reports),Write(/**', '/reports)\n--allow-tool=shell(*)', '/a{b,c}/reports', '/a[1]/reports']) {
+    const tools = valueAfter(adapters.claude.build(req({ reportDir: dir })).argv, '--allowedTools');
+    assert.doesNotMatch(tools, /Write\(|Edit\(|--allow/);
+    const args = adapters.copilot.build(req({ reportDir: dir })).argv;
+    assert.ok(!args.some(arg => /--allow-tool|--add-dir/.test(arg)));
+  }
+});
+
+test('submission grants use one absolute file, never a report directory or another tool', () => {
+  const reportDir = path.resolve('state Δ', 'reports');
+  const reportDraft = path.join(reportDir, '.incoming', randomUUID() + '.md');
+  const request = req({ reportDir, reportDraft });
+  const tools = valueAfter(adapters.claude.build(request).argv, '--allowedTools');
+  const absolute = reportDraft.replace(/\\/g, '/').replace(/^([A-Z]):/i, (_, drive: string) => '/' + drive.toLowerCase());
+  assert.deepEqual(tools.split(',').filter(x => /^(Edit|Write)/.test(x)), [`Edit(/${absolute})`]);
+  const copilot = adapters.copilot.build(request).argv;
+  assert.ok(!copilot.includes('--add-dir'));
+  assert.deepEqual(copilot.filter(arg => arg.startsWith('--allow-tool')), ['--allow-tool=write(' + reportDraft + ')']);
+  for (const adapter of [adapters.agy, adapters.claude, adapters.copilot]) {
+    for (const file of [reportDir, reportDraft + '.bak', path.join(reportDir, 'round-1-r1.md'),
+      path.join(reportDir, 'other', path.basename(reportDraft))]) {
+      assert.throws(() => adapter.build({ ...request, reportDraft: file }), /Invalid Reviewer/);
+    }
+    const readonly = adapter.build({ ...request, writeScope: 'readonly' });
+    assert.ok(!readonly.argv.some(x => x.includes(path.basename(reportDraft)) || x.includes('--settings')));
+  }
+});
+
+test('role boundaries are checked before any adapter can request tools', () => {
+  for (const adapter of Object.values(adapters)) {
+    for (const request of [
+      req({ role: 'advisor', mode: 'advisor' }),
+      req({ role: 'builder' }),
+      req({ role: 'reviewer', writeScope: 'workspace' }),
+      req({ role: 'reviewer', mode: 'advisor' }),
+      req({ writeScope: 'readonly', reportDraft: '/untrusted' }),
+      req({ fileRuleInstance: randomUUID() }),
+      req({ role: 'builder', writeScope: 'readonly', fileRuleInstance: randomUUID() }),
+    ]) assert.throws(() => buildAdapterCommand(adapter, request), /permissions do not match/);
+  }
+});
+
+test('changing model or using the default never changes native role permissions', () => {
+  const reportDir = path.resolve('reports');
+  const reportDraft = path.join(reportDir, '.incoming', randomUUID() + '.md');
+  for (const adapter of [adapters.agy, adapters.codex, adapters.claude, adapters.copilot]) {
+    for (const role of roleIds) {
+      const files = adapter.canUseRoleFiles && (adapter !== adapters.agy || path.sep === '/');
+      const request = req({ role, ...ROLE_DEFS[role], reportDir, sessionDir: path.dirname(reportDir),
+        fileRuleInstance: files && role !== 'reviewer' ? randomUUID() : undefined,
+        reportDraft: files && role === 'reviewer' ? reportDraft : undefined });
+      const baseline = adapter.build({ ...request, model: '' }).argv;
+      for (const model of ['one-family', 'new-family']) {
+        const { argv } = adapter.build({ ...request, model });
+        const index = argv.indexOf(model);
+        assert.ok(index > 0);
+        assert.ok(['-m', '--model'].includes(argv[index - 1]));
+        argv.splice(index - 1, 2);
+        assert.deepEqual(argv, baseline, adapter.id + ' ' + role);
+      }
+      assert.ok(!baseline.some(v => /--allow-all|skip-permissions|bypass-approvals|danger-full-access/.test(v)));
+    }
+  }
+});
+
+test('agy checks advertised capabilities and preserves interactive settings', async t => {
+  const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-stage-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = isolatedEnv(root);
+  executable(root, 'agy', "if (process.argv[2] !== '--help') process.exit(2); console.log(process.env.HELP); process.exitCode = Number(process.env.EXIT || 0);");
+  const dir = path.join(root, 'reports');
+  const canStage = (target = dir) => adapters.agy.canUseRoleFiles!(target, env, 'reviewer');
+  const mode = '  --mode   Choose mode (plan, auto)', settingsFlag = '  --settings   JSON session settings';
+  for (env.HELP of [mode, settingsFlag, mode + '\n  --settings-file', mode + '\n use --settings instead',
+    settingsFlag + '\n  --mode auto', '1.5.31']) assert.equal(await canStage(), false);
+  env.HELP = mode + '\n' + settingsFlag;
+  assert.equal(await canStage(), path.sep === '/');
+  env.EXIT = '1';
+  assert.equal(await canStage(), false);
+  delete env.EXIT;
+  for (const target of ['C:\\state\\reports', 'relative/reports', dir + ')', dir + '*', dir + '\n', dir + ',other']) {
+    assert.equal(await canStage(target), false);
+  }
+  if (path.sep !== '/') return;
+  const settings = path.join(root, '.gemini', 'antigravity-cli', 'settings.json');
+  mkdirSync(path.dirname(settings), { recursive: true });
+  for (const input of ['{', 'null', '[]', '{"permissions":1}', '{"permissions":{"ask":false}}',
+    '{"toolPermission":"strict"}', '{"permissions":{"ask":["write_file(*)"]}}']) {
+    writeFileSync(settings, input);
+    assert.equal(await canStage(), false);
+    assert.equal(readFileSync(settings, 'utf8'), input);
+  }
+  writeFileSync(settings, '{"permissions":{"ask":[],"deny":["command(*)"]}}');
+  assert.equal(await canStage(), true);
+  env.HELP = settingsFlag;
+  for (const role of ['advisor', 'builder'] as const) {
+    const supports = () => adapters.agy.canUseRoleFiles!(root, env, role);
+    for (const [policy, expected] of [
+      [{ permissions: { ask: ['read_file(*)'] } }, false], [{ toolPermission: 'strict' }, false],
+      [{ permissions: { allow: ['command(my-tool)'] } }, false], [{ permissions: { allow: [] } }, true],
+    ] as const) {
+      writeFileSync(settings, JSON.stringify(policy));
+      assert.equal(await supports(), expected);
+      assert.equal(readFileSync(settings, 'utf8'), JSON.stringify(policy));
+    }
+  }
 });
 test('role validation rejects unsupported CLI and malformed custom commands before launch', () => {
   assert.throws(() => validateRoleConfig({ cli: 'missing', model: '' }), /Unsupported/);
@@ -580,10 +720,12 @@ test('single-role preflight uses the selected CLI and explicit model without run
       console.log(JSON.stringify(['visible']));
     `);
     const selected = Object.freeze({ cli: 'codex', model: 'selected-override' });
-    const issue = await roleModelWarning('builder', selected, env);
+    // This checks which executables run. Allow for concurrent Node startup
+    // without changing the interactive preflight deadline.
+    const issue = await roleModelWarning('builder', selected, env, catalogReader(env, 10000));
     assert.match(issue!, /Builder.*selected-override.*not listed/);
     assert.match(issue!, /--builder-model/);
-    assert.equal(await roleModelWarning('reviewer', { cli: 'agy', model: 'visible' }, env), undefined);
+    assert.equal(await roleModelWarning('reviewer', { cli: 'agy', model: 'visible' }, env, catalogReader(env, 10000)), undefined);
     assert.equal(await roleModelWarning('builder', { cli: 'codex', model: '' }, env), undefined);
     assert.equal(await roleModelWarning('reviewer', { cli: 'custom', model: 'agy private' }, env), undefined);
     assert.deepEqual(readFileSync(env.LOG, 'utf8').trim().split('\n'), ['debug models', 'models']);

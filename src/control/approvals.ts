@@ -265,6 +265,15 @@ export function approvedPlan(ctx: Context, assignmentId?: string) {
   return currentPlan(ctx, ledger(ctx), assignmentId);
 }
 
+// A worker can finish after the plan has changed. Read its original decision,
+// never the current drafts or a later approval for the same workspace.
+export function approvedDocuments(ctx: Context, approvalId: string) {
+  const ref = ledger(ctx).history.find(row => row.id === approvalId);
+  if (!ref?.approvedAt || (ref.gate !== 2 && ref.gate !== 'lightweight')) throw new Error('Missing plan approval');
+  const { inputs } = snapshot(ctx, ref);
+  return { requirements: inputs[req], design: inputs[design] };
+}
+
 // Call inside the dispatch lock, after checking the files and immediately before sealing the intent.
 export function bindLightweight(ctx: Context, id: string, assignmentId: string): void {
   const state = ledger(ctx);

@@ -51,7 +51,7 @@ by name. Use the original version to open the older session.
 
 ### Read the recovery brief
 
-In v0.9.0, `attach` (including observation and `--write`), `resume`,
+`attach` (including observation and `--write`), `resume`,
 `start <existing>` and `start --last` show existing progress before opening
 the Advisor terminal. On interactive POSIX terminals, press Enter to continue.
 Esc also continues, but can pause the next [decision](troubleshooting.md#an-approval-is-missing-or-stale)
@@ -74,6 +74,10 @@ The JSON `continuity` object adds the following to v0.8.0 status.
 History remains visible when authorization expires. Use current `approvals`
 and `delivery` for dispatch and acceptance. Restart detection uses a bounded
 tail of the session event log, so older restarts can drop out of the brief.
+
+`continuity.changes.persistentFindings` lists serious IDs still open across
+three distinct reviewed revisions. The field is absent when empty. This
+[review hint](workflow.md#resolve-findings) adds no approval or repair round.
 
 Both local status modes can read the worktree, Git metadata, logs and reports.
 In JSON, check `dir` for the session directory, `approvals.pending.id` for a
@@ -229,7 +233,10 @@ to collect immediately, or add `--timeout <seconds>` to wait for the reply.
 Recovery needs no role and never sends another assignment. It checks saved
 receipts first. A missing or reused terminal ends the wait immediately,
 even with `--timeout`. The assignment stays reserved without a final receipt.
-Inspect the returned JSON `state` before acting on the result.
+Inspect the returned JSON `state` before acting on the result. An online
+wait can also return `cliBlocked: true` for a live CLI reported as blocked.
+This observation does not identify the cause. Retry `--status` with the
+original UUID. A worker's own `state: "blocked"` carries a separate reply.
 An earlier UUID remains recoverable when documents or approvals change.
 See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 

@@ -97,11 +97,13 @@ the first assignment.
 | `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
 | `handoffs/b1.md`, `handoffs/r1.md` | Advisor's editable instructions for slot 1 of each worker role |
 | `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
+| `handoffs/input-<instance>.md` | Builder's read-only view of the handoff and approved documents, refreshed by the coordinator |
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
 | `handoffs/evidence-<sha256>.json` | Candidate and mandatory check results supplied to the Reviewer |
 | `logs/<uuid>.log` | Output streamed by the coordinator for one check |
 | `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
+| `reports/.incoming/<instance>.md` | Optional reusable submission file for one live Reviewer |
 | `reports/round-1-r1.md` | Working copy of the report for review round 1, Reviewer slot 1 |
 | `events.jsonl` | Append-only event stream used for diagnostics, including `provider_start`, `approval`, `dispatch_result` and `provider_stop` |
 
@@ -183,6 +185,25 @@ path with different content fails. A compact message carries relative
 paths and identities to the worker. Its serialized size must be below
 900 UTF-8 bytes. Long instructions belong in the handoff.
 
+[`ROLE_DEFS`](src/config.ts) declares the mode and write scope for each role.
+The registry rejects inconsistent launch requests before invoking an adapter.
+Adapters select tool rules from the scope, supported options and target path.
+Model selection remains part of process identity. Neither a model name nor a
+role prompt can grant additional permissions.
+
+A Builder can start before the scope is known. The coordinator supplies
+one input path per instance and refreshes it under the slot reservation.
+The dispatch includes the exact approved subset so the Builder can compare
+it before editing. If the full list would exceed the message limit, the
+Builder reads and hashes the original snapshots. The coordinator never
+truncates a scope. A combined input also works without native file rules.
+
+For [single-file submission](docs/adapters.md#when-can-a-reviewer-submit-without-a-prompt),
+the coordinator chooses the file at launch, before a round exists. The
+instance ID and tool arguments bind the choice to that process. A handoff
+cannot select a different submission file. Existing processes keep their
+launch policy.
+
 ## Assignment recovery
 
 ```mermaid
@@ -216,11 +237,23 @@ intent, uncertainty and a block.
   out. A Core notification or idle terminal cannot establish completion.
   Recovery by UUID skips new dispatch preparation. A repeat dispatch with
   a changed role, slot or handoff digest conflicts with the existing record.
+- **During a wait**, a live instance reporting `blocked` after the terminal
+  read can return `cliBlocked: true`. The collector checks identity before
+  and after the read and checks disk again for a late receipt. The hint
+  lives only on the response. A worker's own blocked reply is persisted.
 - **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
   numeric slot and status. It prefers a definitive saved reply and otherwise
   inspects recent terminal output. It can remove a two-space continuation
   indent after a hyphen in the expected UUID. A reply can still scroll away.
+  For new Builder completions, the coordinator rechecks the sealed handoff,
+  the original approval snapshots and any combined input used. A mismatch
+  keeps the receipt and blocks the assignment until explicit stop. Restoring
+  the bytes cannot rehabilitate a rejected completion.
   A Reviewer completion also needs the expected report containing the UUID.
+  For a submission file, the coordinator validates the structured record
+  against the task, slot, round, lens and candidate. It publishes an independent
+  copy at the round path without replacing an existing report. Recovery can
+  reuse an identical copy after an interrupted publication.
 - **After completion**, recovery returns the recorded outcome. Editing the
   code or replacing the report later does not invalidate that history.
   Human acceptance requires checking that the evidence still applies.
@@ -304,8 +337,12 @@ do not isolate code from files or networks accessible to the user.
    and log digests. An import cannot claim a managed run.
 3. Once mandatory checks pass, Reviewer dispatch binds the candidate and a
    digest of those results to the UUID, slot, round, lens and report path.
-   [Evidence collection](src/control/evidence.ts) rechecks that snapshot,
-   verifies the structured `DSQ_REVIEW` record and retains the original bytes.
+   For tasks marked `documents.verifyOnReceipt`, [evidence collection](src/control/evidence.ts)
+   rechecks the sealed dispatch and document bytes against the original
+   assignment and approval, then checks mandatory results and log hashes.
+   A matching report and receipt complete the assignment even when those
+   inputs have changed. The report records the failure and cannot resolve
+   findings or satisfy review. Editable slot drafts play no part in recovery.
    Replacing required evidence requires a new review. The digest excludes
    report text and editable summaries. A second review of unchanged code
    does not add a repair round.
@@ -314,7 +351,11 @@ do not isolate code from files or networks accessible to the user.
    confirmed recurrence requires an invariant audit. Three unsuccessful
    repair rounds with unresolved Blocker or Major findings require a design
    and root-cause retrospective. A human must acknowledge the review before
-   automatic repairs resume.
+   automatic repairs resume. Separately, the last three reviewed revisions
+   of this worktree must be distinct and agree on an open severe ID for a
+   persistence hint. Same-revision lenses count together. Conflicting or
+   missing evidence breaks agreement. Acknowledging a retrospective restarts
+   observation. Hints stay outside the retrospective and Gate 3 digests.
 5. Gate 3 recomputes eligibility at request and confirmation. Missing or
    altered required evidence, stale code, scope violations, outstanding work
    and unresolved severe findings block acceptance. When the approved plan

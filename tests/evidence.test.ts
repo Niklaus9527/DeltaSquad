@@ -8,6 +8,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { canonicalWorkspace } from '../src/config.js';
+import { sha256 } from '../src/shared/hash.js';
 import { resolveCommand } from '../src/hc.js';
 import { approvedPlan, confirmApproval, requestApproval, type Context, type Plan } from '../src/control/approvals.js';
 import { localStatus, renderStatus } from '../src/control/commands.js';
@@ -634,6 +635,7 @@ test('damaging a prior proof of repair cannot cancel an invariant audit', t => {
 
 test('a third failed automatic repair blocks further writes across approval changes until explicit retrospective confirmation', t => {
   const f = fixture(t);
+  approve(f);
   f.before();
   const tasks: Record<string, unknown>[] = [];
   for (let i = 0; i <= 3; i++) {
@@ -647,6 +649,9 @@ test('a third failed automatic repair blocks further writes across approval chan
     assert.equal(f.status().rounds, i);
     assert.equal(f.status().unresolved.length, 1);
   }
+  const stopped = localStatus(continuitySession(f));
+  assert.deepEqual(stopped.continuity.changes.persistentFindings, ['F1']);
+  assert.match(stopped.next, /Retrospective/);
   f.approval.id = randomUUID();
   const retro = f.session('retrospective.md');
   writeFileSync(retro, 'Initial root cause');
@@ -654,6 +659,8 @@ test('a third failed automatic repair blocks further writes across approval chan
   assert.throws(() => assertCanBuild(f.ctx, f.approval), /Retrospective/);
   const request = () => retrospectiveRequest(f.ctx, f.approval);
   const before = request();
+  const { rounds, unresolved, unclassified, blocked } = f.status();
+  assert.equal(before.digest, sha256(JSON.stringify([f.approval.id, before.after, { rounds, unresolved, unclassified, blocked }, before.body])));
   writeFileSync(retro, 'Changed cause');
   assert.throws(() => acknowledgeRetrospective(f.ctx, f.approval, before.digest), /changed/);
   assert.match(f.status().blocked!, /Retrospective/);
@@ -662,6 +669,7 @@ test('a third failed automatic repair blocks further writes across approval chan
   assert.doesNotThrow(() => assertCanBuild(f.ctx, f.approval));
   assert.equal(f.status().rounds, 0);
   assert.equal(f.status().unresolved.length, 1);
+  assert.equal(f.status().persistentFindings, undefined);
   assert.throws(request, /No pending/);
   const ledger = JSON.parse(readFileSync(f.session('evidence/index.json'), 'utf8'));
   rmSync(f.session(ledger.restarts[0].original));
@@ -822,6 +830,45 @@ function continuitySession(f: ReturnType<typeof fixture>) {
   return { ...f.ctx, roles: { advisor: role, builder: role, reviewer: role },
     version: 1 as const, ws6: 'abcdef', createdAt: '', updatedAt: '' };
 }
+
+test('persistent findings are a read-only continuity hint across approval types and never override recovery', t => {
+  const f = fixture(t);
+  const session = continuitySession(f);
+  approve(f);
+  f.before();
+  for (const revision of ['A', 'B', 'C']) {
+    if (revision === 'B') f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, 'lightweight').id).id;
+    writeFileSync(f.file('x.ts'), revision);
+    const { id } = f.candidate();
+    f.record(id);
+    f.review(id, [major]).seal();
+  }
+  const ledger = f.session('evidence/index.json');
+  const before = readFileSync(ledger);
+  const current = localStatus(session);
+  assert.deepEqual(current.continuity.changes.persistentFindings, ['F1']);
+  assert.match(current.next, /revisit the assumptions/);
+  assert.match(renderStatus(current), /Open across three reviewed revisions: F1/);
+  assert.ok(current.delivery && !('persistentFindings' in current.delivery));
+  const { digest, ready, summary, lastCandidate, gitDrift, staleChecks, ...details } = current.delivery;
+  assert.equal(digest, sha256(JSON.stringify(details)));
+  assert.equal(details.rounds, 0);
+
+  f.runtime([{ id: 'waiting', role: 'reviewer', slot: 1, state: 'intent' }]);
+  assert.match(localStatus(session).next, /collect waiting/);
+  f.runtime([]);
+  writeFileSync(f.session(f.check.output), 'changed');
+  assert.match(localStatus(session).next, /output changed/);
+  writeFileSync(f.session(f.check.output), 'fixture\n');
+  writeFileSync(f.session('02-design.md'), 'revised');
+  const stale = localStatus(session);
+  assert.equal(stale.delivery, null);
+  assert.deepEqual(stale.continuity.changes.persistentFindings, ['F1']);
+  assert.match(stale.next, /request Gate/);
+  rmSync(f.session(details.reports[1].original));
+  assert.equal('persistentFindings' in localStatus(session).continuity.changes, false);
+  assert.deepEqual(readFileSync(ledger), before);
+});
 
 for (const later of [false, true]) {
   for (const existing of [false, true]) {
@@ -1126,4 +1173,91 @@ test('SC-04: without prior dispatch or candidate only the plan at capture counts
   assert.ok(base.data.files['late.ignored']);
   assert.deepEqual(f.status().changed, ['observed.ignored']);
   assert.deepEqual(f.status().outside, ['observed.ignored']);
+});
+
+function preparedReview(t: Parameters<typeof fixture>[0]) {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  const candidate = f.candidate();
+  f.record(candidate.id);
+  f.review(candidate.id, [major]).seal();
+  const { task } = f.review(candidate.id, [{ ...major, status: 'resolved' }]);
+  mkdirSync(f.session('handoffs'));
+  const draft = f.session('handoffs/r1.md');
+  writeFileSync(draft, [`assignment_id: ${task.id}`, 'role: reviewer', 'slot: 1', 'lens: logic',
+    `round: ${task.round}`, `report: ${task.report}`].join('\n'));
+  const handoff = readHandoff(f.ctx, 'reviewer', 1);
+  const approval = approvedPlan(f.ctx);
+  const prepared = prepareDispatch(f.ctx, handoff, approval, candidate);
+  let documents: ReturnType<typeof prepared.seal>;
+  const seal = () => { documents = prepared.seal(); };
+  const { message } = prepared;
+  const wire = JSON.parse(message);
+  const files = {
+    dispatch: wire.handoff, requirements: wire.requirements, design: wire.design,
+    evidence: 'handoffs/evidence-' + wire.evidence + '.json', log: f.check.output,
+  };
+  const receive = () => sealReport(f.ctx, { ...task, documents, digest: handoff.hash, evidence: wire.evidence });
+  return { ...f, files, seal, receive, draft, handoff, get documents() { return documents; }, approval };
+}
+
+test('review requires the approved candidate and intact inputs before sending intent', t => {
+  const f = preparedReview(t);
+  assert.throws(() => prepareDispatch(f.ctx, f.handoff, f.approval), /requires a candidate/);
+  writeFileSync(f.draft, f.handoff.text + '\n\uFFFD');
+  const valid = readHandoff(f.ctx, 'reviewer', 1);
+  const pending = prepareDispatch(f.ctx, valid, f.approval, f.candidate());
+  writeFileSync(f.draft, Buffer.concat([Buffer.from(f.handoff.text + '\n'), Buffer.from([0xff])]));
+  assert.throws(() => readHandoff(f.ctx, 'reviewer', 1), /UTF-8/);
+  assert.throws(pending.seal, /handoff changed/);
+  for (const kind of ['dispatch', 'requirements', 'design', 'evidence', 'log'] as const) {
+    const sample = preparedReview(t);
+    const file = sample.session(sample.files[kind]);
+    writeFileSync(file, 'conflicting content');
+    assert.throws(sample.seal, kind === 'log' ? /unit.*output changed/ : new RegExp(kind));
+    assert.equal(readFileSync(file, 'utf8'), 'conflicting content');
+  }
+});
+
+test('changed review inputs consume the receipt once but cannot close findings or regain validity on restoration', t => {
+  for (const kind of ['dispatch', 'requirements', 'design', 'evidence', 'log'] as const) {
+    const f = preparedReview(t);
+    f.seal();
+    const file = f.session(f.files[kind]);
+    const original = readFileSync(file);
+    writeFileSync(file, 'different bytes');
+    f.receive();
+    writeFileSync(file, original);
+    f.receive();
+    const { ready, reports, unresolved } = f.status();
+    assert.equal(reports.length, 2);
+    assert.match(reports[1].integrity, new RegExp(kind === 'log' ? 'evidence' : kind));
+    assert.deepEqual(unresolved, [major]);
+    assert.equal(ready, false);
+  }
+});
+
+test('a bound review uses its original approval and immutable inputs even after draft and slot reuse', t => {
+  const f = preparedReview(t);
+  f.seal();
+  writeFileSync(f.draft, 'unrelated next task');
+  writeFileSync(f.session('02-design.md'), 'New design draft');
+  confirmApproval(f.ctx, requestApproval(f.ctx, 2).id);
+  f.receive();
+  assert.equal(f.status().reports[1].integrity, 'verified');
+  assert.deepEqual(f.status().unresolved, []);
+  assert.equal(deliveryStatus(f.ctx, approvedPlan(f.ctx)).ready, false);
+});
+
+test('missing or substituted bindings cannot opt a new review out of verification', t => {
+  for (const kind of ['requirements', 'design', 'evidence'] as const) {
+    const f = preparedReview(t);
+    f.seal();
+    if (kind === 'evidence') delete f.documents.evidence;
+    else f.documents[kind] = f.documents[kind === 'design' ? 'requirements' : 'design'];
+    f.receive();
+    assert.match(f.status().reports[1].integrity, new RegExp(kind));
+    assert.deepEqual(f.status().unresolved, [major]);
+  }
 });

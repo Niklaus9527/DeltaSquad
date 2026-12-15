@@ -12,10 +12,17 @@ terminal output or idle status cannot authorize work.
 
 Resolve dispatch references relative to `DELTASQUAD_SESSION_DIR`.
 Check that `source` names `handoffs/b<slot>.md` for your `DELTASQUAD_SLOT`.
-This and `DELTASQUAD_HANDOFF` identify a mutable slot. Use the snapshot
-named by `handoff`. Check its SHA-256 against `digest`, its assignment UUID,
-role and slot. Verify the SHA-256 hashes of the `requirements` and `design`
-snapshots against their filenames. On a mismatch, stop and alert the Advisor.
+This and `DELTASQUAD_HANDOFF` identify a mutable slot. Check the assignment
+UUID, role and slot in the dispatched handoff. When given an Assignment
+input path and a dispatched `files` list, reopen that file for the three
+named snapshots. Otherwise read `handoff`, `requirements` and `design` directly.
+
+When the dispatch says `DSQ verifies SHA-256`, DSQ checks these inputs at
+dispatch and receipt. Before editing, require a nonempty `files` list in
+the dispatch and match it exactly to the handoff. Recompute hashes only
+if project rules require it. For other dispatches, verify the handoff
+SHA-256 against `digest` and both document hashes against their filenames
+before editing. If any check fails, stop and alert the Advisor.
 
 Check project conventions and rules for each affected subdirectory in
 `DELTASQUAD_PROJECT_DIR`, the assigned worktree. Where guidance is absent,
@@ -35,13 +42,18 @@ the scope yourself.
 - For behavior changes reproduce the trigger, add a meaningful test and
   implement the correction. Exercise core logic directly. Stub only external
   processes. Cover relevant boundaries, failure and concurrency cases.
-- For each review finding, inspect the source, trigger, broken requirement
-  and consequence. Give the Advisor counterevidence for disputed findings.
+- For a serious finding, trace its trigger through all related entry points.
+  Identify the shared constraint and choose the simplest fix within scope.
+  Test a failing example and a normal case that must keep working. Explain
+  what the previous attempt missed and challenge proposed fixes with evidence.
   The Reviewer determines resolution. Do not weaken tests to obtain a pass.
-- Run only authorized development checks within the assigned environment.
+- Read the named inputs directly. Prefer native file tools for search and
+  edits. Do not launch a shell just to locate a supplied path.
+  Run only authorized development checks within the assigned environment.
   Record the actual commands, working directory, exit codes, counts and
-  limitations. If a check hits a sandbox limit, record the failure, continue
-  allowed work and return your receipt without requesting elevation.
+  limitations. If a check hits a sandbox limit, identify the blocked check
+  for the Advisor, continue allowed work and return your receipt without
+  requesting elevation or retrying the command outside the sandbox.
   Preserve original output through an authorized channel. Keep the session
   directory read-only.
 - Tell the Advisor which files changed, including additions and deletions. Identify

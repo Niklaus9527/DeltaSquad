@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/ci.yml"><img alt="主分支 CI" src="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/pr.yml"><img alt="PR 检查" src="https://github.com/Niklaus9527/DeltaSquad/actions/workflows/pr.yml/badge.svg?event=pull_request"></a>
   <a href="https://github.com/Niklaus9527/DeltaSquad/releases/latest"><img alt="最新正式版" src="https://img.shields.io/github/v/release/Niklaus9527/DeltaSquad?color=0e9271"></a>
 </p>
 
@@ -55,9 +55,11 @@ dsq start feature-search
 
 可以试试上面的需求。Advisor 会先核对项目约定、代码和测试，标明已有结论的出处，在开工前请你确认尚未明确的行为。其他角色按需启动。
 
-在 v0.8.0 中，支持此功能的 POSIX 交互终端会在可写的 Advisor 窗口显示审批选项。你可以**通过并继续、查看详情或返回讨论**。
+支持此功能的 POSIX 交互终端会在可写的 Advisor 窗口显示审批选项。你可以**通过并继续、查看详情或返回讨论**。
 若当前窗口无法安全接收选择，可在[独立终端审批](docs/cli.md)。
 [小而可逆的改动](docs/workflow.md#lightweight-alternative)可以合并需求和方案两次确认，仍需检查、独立审查和最终验收。
+
+例如，清空筛选条件后结果有误，小队会一起检查重置表单、恢复已保存搜索等相关路径。同一严重问题在连续三个不同的审查版本中仍未解决时，DSQ 会提醒 Advisor [重新检查修复方案的前提](docs/workflow.md#resolve-findings)。
 
 ## 随时回来继续
 
@@ -68,7 +70,7 @@ dsq start feature-search
 | 回到 Advisor 继续讨论 | `dsq resume feature-search` |
 | 停止这个任务的全部角色 | `dsq stop feature-search --include-advisor` |
 
-从 v0.9.0 起，Advisor 还在线时用 `dsq attach feature-search`，重启后用 `dsq resume feature-search`。只读面板会分开显示 **Persisted (offline)**（已确认事项、工作进度、变化和下一步）与 **Live (Core)**（角色实时状态）。按 Enter 继续，或选择 **View details** 查看差异。v0.8.0 的会话也能直接续接。
+Advisor 还在线时用 `dsq attach feature-search`，重启后用 `dsq resume feature-search`。只读面板会分开显示 **Persisted (offline)**（已确认事项、工作进度、变化和下一步）与 **Live (Core)**（角色实时状态）。按 Enter 继续，或选择 **View details** 查看差异。v0.8.0 的会话也能直接续接。
 
 中途改需求时，先[核对需要重新审批的内容](docs/workflow.md#change-an-existing-task)。若派工后没收到回执，先[按原 UUID 补查](docs/troubleshooting.md#an-assignment-timed-out)，避免重复派工。
 

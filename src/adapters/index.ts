@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import {
-  baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions, roleIds,
+  baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions, ROLE_DEFS, roleIds,
   type Adapter, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId,
 } from '../config.js';
 import { isAdapterId, isInstallableNpmName } from '../shared/validation.js';
@@ -23,6 +23,12 @@ export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string
 
 /** An adapter may only select the approved worktree or its declared report directory. */
 export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltCommand {
+  const role = ROLE_DEFS[req.role];
+  if (req.mode !== role.mode || (req.writeScope !== 'readonly' && req.writeScope !== role.writeScope)
+    || (req.reportDraft !== undefined && (req.writeScope !== 'report_dir' || !adapter.canUseRoleFiles))
+    || (req.fileRuleInstance !== undefined && (!adapter.canUseRoleFiles || req.writeScope === 'readonly' || req.role === 'reviewer'))) {
+    throw new Error('Adapter permissions do not match the role');
+  }
   if (req.writeScope === 'report_dir' && canonicalWorkspace(req.reportDir) !== path.join(canonicalWorkspace(req.sessionDir), 'reports')) {
     throw new Error('Adapter report directory must remain inside the session');
   }

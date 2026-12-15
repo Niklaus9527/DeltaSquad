@@ -104,13 +104,15 @@ loss. An uncaptured reply can scroll out of reach.
 | `completed` | Inspect the diff, actual test output and any report. Confirm that they still cover the code under review. |
 | `failed` or `interrupted` | Inspect partial changes and confirm the worker has stopped working on this task before preparing a replacement with a fresh UUID. |
 
-In v0.9.0, read the assignment's `error` and `next` in `status --json`.
+Read the assignment's `error` and `next` in `status --json`.
 A missing Reviewer report requires the exact assigned report and UUID.
 Check **Live (Core)** in plain `status` before reading any terminal output.
 An idle terminal alone cannot establish success.
 
 | Diagnostic | Safe recovery |
 | --- | --- |
+| `cliBlocked: true` in a dispatch response | Check the role and slot. Core saw a blocked CLI, possibly for a reason unrelated to permissions. Use existing evidence or allowed tools first. Keep the original UUID. Offline status cannot see live prompts. |
+| Completed review with changed inputs | Check `delivery.reports[].integrity`. A receipt can arrive after the dispatch, approval snapshot, documents or evidence changed. Recover trusted inputs, repeat affected checks and use a new review round and path. Never overwrite a sealed file. |
 | `gone` or `reused_address` | Recovery returns immediately. Verify what happened to the original work. Never read or kill a replacement terminal. |
 | Ownership or identity mismatch | Stop and investigate the instance, labels and worktree. Missing labels alone do not prove a replacement, especially for v0.8.0 records without creation proof. |
 | Core unavailable | Restore connectivity to the original Core and retry the same UUID. A different Core ID blocks automatic reuse. |
@@ -142,6 +144,19 @@ the [handoff requirements](workflow.md) before starting more workers.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
   still apply.
+- **Builder inputs rejected.** The coordinator saved the receipt but could
+  not verify the dispatched inputs. Compare the actual work with the original
+  approval and handoff. Restoring a file cannot clear this block. After
+  inspecting the changes, explicitly stop that slot before assigning new work.
+- **Advisor permissions changed.** Attach to the existing process to recover
+  work. To use the new rules, finish or recover outstanding assignments
+  before explicitly stopping and restarting the session.
+- **Cannot archive Reviewer draft.** Check the submission file named at
+  startup and the assigned round path. Keep both in place. A stale or invalid
+  submission cannot complete a new review. The original Reviewer can correct
+  its submission and the Advisor can collect the same UUID. If the destination
+  already contains a different report, stop the unresolved task explicitly
+  before assigning a fresh round.
 - **Slot or scope busy.** Check earlier assignments for unresolved results.
   Builders in one session need disjoint, exact file paths within the approved
   worktree. Avoid directory names, globs and link aliases.
@@ -178,10 +193,11 @@ resolve outside the target worktree.
 ## The Reviewer finished but the result is unresolved
 
 Find the session directory with `dsq status feature-search --local`.
-For round 1 and slot 1, look for `reports/round-1-r1.md`. The report must contain the
-assignment UUID. Check that the Reviewer could write this file and emitted a
-matching `DSQ_RESULT` line. Have the Reviewer supply missing evidence, then
-query the original UUID. Keep the report and the reply for human review.
+For round 1 and slot 1, the published report is `reports/round-1-r1.md`.
+If the Reviewer was given a [submission file](adapters.md#when-can-a-reviewer-submit-without-a-prompt),
+check that file first. DeltaSquad publishes it after receiving a matching
+`DSQ_RESULT` and validating the report. Have the Reviewer correct missing
+evidence in its assigned file, then query the original UUID.
 
 A reply or a prose report alone cannot satisfy a required review. Check the
 single `DSQ_REVIEW` line against the assignment ID, candidate ID, round, slot,

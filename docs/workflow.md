@@ -133,7 +133,7 @@ plan requires a new lightweight decision or both standard gates.
 
 ## Change an existing task
 
-In v0.9.0, continue in the same session. Ask the Advisor to explain how the
+Continue in the same session. Ask the Advisor to explain how the
 change affects users, existing work and tests. Run
 `dsq status feature-search --local --details` to compare the drafts with
 the last approved snapshots, even while approval is stale. Look for file
@@ -368,9 +368,11 @@ Check the diff, the test for clearing a filter and the raw test output.
 dsq dispatch --session feature-search --role reviewer --slot 1
 ```
 
-All required checks must pass before dispatch. The Reviewer verifies
-`handoffs/evidence-<hash>.json` against the dispatch digest and compares
-the recorded results with the original logs. The Reviewer writes the assigned
+All required checks must pass before dispatch. For new reviews, DSQ verifies
+the sealed inputs and mandatory logs at dispatch and receipt. The Reviewer
+checks the assignment, scope, code and original logs independently. Older
+dispatches and projects requiring independent hashes still need manual
+digest verification by the Reviewer. The Reviewer writes the assigned
 report under `reports/`, including evidence and exactly one `DSQ_REVIEW` line
 matching the dispatch. For a clean review, substitute the actual candidate ID
 in the following example.
@@ -401,6 +403,17 @@ but cannot establish that the Reviewer examined later results.
 The Builder investigates each finding and the Reviewer rechecks it after
 a fix. Keep IDs, categories and severity stable. Omitting a finding leaves
 it open. Unresolved Blocker or Major findings prevent acceptance.
+
+For example, a filter might clear correctly in the form but survive in a
+saved search. On the first serious finding, the Reviewer checks related
+paths. The Advisor groups work by cause and points to the original report.
+The Builder tests the failure and a normal case. The Reviewer tries a
+different input and explicitly rechecks each ID.
+
+If the same serious ID stays open across three distinct reviewed revisions,
+the Advisor records the failed assumption and what to test next in
+`03-review.md`. The hint can include manual edits and adds no repair round.
+It clears after the issue closes or a retrospective is acknowledged.
 
 On the second recurrence of a defect class, stop for an invariant audit.
 After three automatic fix rounds with unresolved Blocker or Major findings,

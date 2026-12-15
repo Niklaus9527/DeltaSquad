@@ -17,7 +17,7 @@ and approvals stay on disk and require their original version.
 
 ## Choose one installation path
 
-DeltaSquad v0.9.0 requires Node.js 24 or newer to run. If your project
+DeltaSquad requires Node.js 24 or newer to run. If your project
 uses an older version, the platform installers can download a separate
 runtime for DeltaSquad. Check `node --version` in the terminal where you
 start `dsq` if you use a version manager.
@@ -80,7 +80,7 @@ node dist/cli.js setup --ui plain
 node dist/cli.js doctor
 ```
 
-This checkout builds v0.9.0. Check for `--wait` in the help output.
+Check the build with `node dist/cli.js --version` and look for `--wait` in the help output.
 The role keys are `advisor`, `builder` and `reviewer`. Start a fresh session.
 See [approval recovery](troubleshooting.md#an-approval-is-missing-or-stale)
 for v0.6.0 sessions with default drafts.
@@ -146,7 +146,7 @@ Approval never authorizes commits, pushes or releases.
 
 ### Return to a task
 
-With v0.9.0, existing progress appears before the Advisor takes over your
+Existing progress appears before the Advisor takes over your
 terminal. This includes sessions created with v0.8.0. Compare **Persisted
 (offline)** with **Live (Core)** to see what was decided, what finished,
 what changed and who acts next. Use ↑ or ↓ and Enter for **View details**,

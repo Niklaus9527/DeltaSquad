@@ -105,13 +105,10 @@ node tests/package-smoke.mjs --pack "$OUT"
 DSQ_QA_ARTIFACT_DIR="$OUT" npm run qa -- release
 ```
 
-[CI](.github/workflows/ci.yml) uses Node 24. One job builds the archive
-while another runs the Linux suite with real Herdr Core and checks the
-TUI. Linux, macOS and Windows each install the same archive and exercise
-the platform installer before installing development dependencies and
-testing the source. The `verify` check requires every job to succeed.
-New pushes cancel earlier runs for the same PR. Only use release artifacts
-from a fully passing run for the exact `main` commit being released.
+[PR checks](.github/workflows/pr.yml) run on Ubuntu and Windows with Node 24.
+Each builds and runs the compiled suite once. Ubuntu also checks types,
+requires real Herdr Core and exercises the TUI. New pushes cancel older runs
+of the same PR. Test macOS-specific changes on a Mac before merging.
 
 ## Submit for review
 
@@ -120,7 +117,49 @@ List the commands you ran with pass, fail and skip counts. Identify any
 checks you could not run, their blockers and remaining risks. For a change
 to terminal behavior, a redacted transcript helps reviewers reproduce it.
 
-Request independent review once the change is ready. Resolve findings,
-verify the current revision and wait for CI before merging. Squash each
-reviewed change into `main`. Version tags and releases are separate
-maintainer actions.
+Request independent review once the change is ready. Resolve findings and
+wait for both checks on the current revision. If the base changed, update
+the branch and recheck before squashing into `main`. Pushes to `main` do
+not repeat the PR checks.
+
+## Verify a release
+
+Run [Release checks](.github/workflows/ci.yml) on the reviewed `main` commit
+with `gh workflow run ci.yml --ref main`. Ubuntu builds and tests one archive.
+Windows downloads that archive and exercises the PowerShell installer.
+Other refs produce a `preview-package` for rehearsals only.
+
+On a trusted Mac with Node 24+, GitHub CLI, `hc` and `herdr`, check out the
+exact release commit in a clean working tree. Set `RUN_ID` to the successful
+run's numeric ID. Verify the downloaded files and run the Mac checks locally.
+
+```sh
+(
+  set -eu
+  node -e '
+    console.log(process.platform, process.arch, process.version)
+    if (process.platform !== "darwin" || parseInt(process.versions.node) < 24) process.exit(1)
+  '
+  repo=Niklaus9527/DeltaSquad
+  sha=$(gh api "repos/$repo/actions/runs/${RUN_ID:?Set RUN_ID}" --jq '
+    select(.path == ".github/workflows/ci.yml" and .event == "workflow_dispatch"
+      and .head_branch == "main" and .conclusion == "success") | .head_sha')
+  test "$sha" = "$(git rev-parse HEAD)"
+  test -z "$(git status --porcelain)"
+  out=$(mktemp -d)
+  echo "Run $RUN_ID at $sha in $out"
+  gh run download "$RUN_ID" -R "$repo" -n candidate-package -D "$out"
+  DSQ_QA_ARTIFACT_DIR="$out" npm run qa -- release
+  npm ci
+  npm run build
+  node node_modules/typescript/lib/tsc.js -p tsconfig.test.json
+  DELTASQUAD_REQUIRE_REAL_HC=1 node --test .test-dist/tests/hc-e2e.test.js \
+    .test-dist/tests/herdr.test.js .test-dist/tests/verification.test.js
+  npm run qa -- tui
+)
+```
+
+Record the run ID, commit, package SHA-256 and Mac results. Tag that commit
+and publish the verified files from the printed directory only after all
+three platforms pass. A new release commit or package needs fresh checks.
+Tagging and publication remain separate maintainer actions.

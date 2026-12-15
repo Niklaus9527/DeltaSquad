@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, type RoleId } from './config.js';
-import { isReviewReport } from './shared/assignment-paths.js';
+import { draftPath, isReviewReport } from './shared/assignment-paths.js';
 
 interface Identity {
   id: string;
@@ -9,6 +9,7 @@ interface Identity {
   slot: number;
   report?: string;
   round?: number;
+  provider?: { reportDraft?: true; instance: string };
 }
 
 interface Receipt {
@@ -64,9 +65,9 @@ export async function collectReceipt(sessionDir: string, task: Identity, readOut
   const saved = storedReceipt(file, task);
   if (saved && definitive(saved)) return saved;
   const reply = terminalReceipt(await readOutput(), task);
-  if (!reply) return saved;
-  // Older clients may still have written a file while the terminal was read.
+  // A file can arrive during a terminal read even if the screen has no result.
   const latest = storedReceipt(file, task);
+  if (!reply) return latest ?? saved;
   if (latest && definitive(latest)) return latest;
   if (realpathSync(root) !== root) throw new Error('Invalid receipt directory');
   if (!latest || reply.status !== latest.status) atomicWriteJson(file, reply);
@@ -75,7 +76,15 @@ export async function collectReceipt(sessionDir: string, task: Identity, readOut
 
 export function reportMatches(sessionDir: string, task: Identity): boolean {
   if (!isReviewReport(task.report, task.round, task.slot)) return false;
-  const file = path.join(realpathSync(sessionDir), task.report);
-  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file) return false;
-  return readFileSync(file, 'utf8').includes(task.id);
+  const { provider } = task;
+  try {
+    const file = path.join(realpathSync(sessionDir), provider?.reportDraft ? draftPath(provider.instance) : task.report);
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry?.isFile() || (provider?.reportDraft && entry.nlink !== 1) || realpathSync(file) !== file) return false;
+    return readFileSync(file, 'utf8').includes(task.id);
+  } catch (error) {
+    // An unreadable submission is incomplete. Explicit stop must still be able to drain it.
+    if (provider?.reportDraft) return false;
+    throw error;
+  }
 }

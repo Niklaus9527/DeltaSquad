@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync, symlinkSync, statSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -254,12 +254,13 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
       assert.match(prompt, /Do not edit source or write reports on startup/);
       assert.match(prompt, /Remain in this interactive session/);
       if (role === 'reviewer') {
+        assert.match(prompt, /DSQ verifies SHA-256/);
         assert.match(prompt, /round, slot, review lens, and exact report path/);
         assert.match(prompt, /reports\/round-<N>-r<slot>\.md/);
       }
     }
     assert.equal(new Set(external.commands().filter(command => command.labels.ds_role !== 'advisor').map(command => command.env.DELTASQUAD_HANDOFF)).size, 4);
-    const advisor = buildRoleCommand(s, 'advisor', 'node /cli.js', undefined, f.env);
+    const advisor = buildRoleCommand(s, 'advisor', 'node /cli.js', f.env);
     const advisorPrompt = advisor.argv[advisor.argv.indexOf('--prompt') + 1];
     assert.equal(advisorPrompt.split(roleContract('advisor', f.env).text).length, 2);
     assert.match(advisorPrompt, /DeltaSquad command: node \/cli\.js/);
@@ -271,7 +272,7 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
     assert.equal(advisor.env.DELTASQUAD_HANDOFF, undefined);
     mkdirSync(path.join(configDir(f.env), 'roles'), { recursive: true });
     writeFileSync(path.join(configDir(f.env), 'roles', 'advisor.md'), 'Custom procedure');
-    const custom = buildRoleCommand(s, 'advisor', 'dsq', undefined, f.env);
+    const custom = buildRoleCommand(s, 'advisor', 'dsq', f.env);
     const prompt = custom.argv[custom.argv.indexOf('--prompt') + 1];
     assert.match(prompt, /^Custom procedure\nWorkspace:/);
     assert.ok(prompt.includes(s.dir));
@@ -309,7 +310,7 @@ test('M9: managed workers reject ownership tampering and replace explicit model 
     assert.notEqual(third.address, second.address);
     assert.equal(third.cwd, canonicalWorkspace(f.root));
     assert.deepEqual(external.killed(), [first.address, second.address]);
-    assert.throws(() => buildRoleCommand(s, 'builder', '', undefined, f.env), /command|entry|invocation/i);
+    assert.throws(() => buildRoleCommand(s, 'builder', '', f.env), /command|entry|invocation/i);
     await assert.rejects(reconcileRole(s, 'builder', 0, options, hc), /slot/);
   } finally { f.cleanup(); }
 });
@@ -1066,6 +1067,223 @@ test('Reviewer completion requires its exact report and matching assignment iden
   } finally { f.cleanup(); }
 });
 
+for (const cli of ['claude', 'copilot']) test(`managed ${cli} Reviewer can only submit the instance draft for publication`, async t => {
+  const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-draft-'))));
+  t.after(f.cleanup);
+  f.plan.roles.reviewer = { cli, model: 'selected' };
+  f.savePlan();
+  f.approve();
+  const candidateId = f.verifyCandidate();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const report = 'reports/round-1-r1.md';
+  const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report });
+  const task = await dispatchAssignment(f.session, 'reviewer', 1, { ...f.options, ...f.plan.roles.reviewer, noWait: true }, f.hc);
+  assert.ok(task.provider?.reportDraft);
+  const { argv } = f.starts[1].input;
+  const tools = cli === 'claude' ? argv[argv.indexOf('--allowedTools') + 1] : argv.find(arg => arg.startsWith('--allow-tool='))!;
+  assert.ok(tools.includes(task.provider.instance + '.md'));
+  assert.ok(!tools.includes('**'));
+  const body = 'DSQ_REVIEW ' + JSON.stringify({ assignment_id: id, candidateId, round: 1, slot: 1, lens: 'behavior', findings: [] });
+  writeFileSync(path.join(f.session.dir, report), body);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'dispatch_unknown');
+  const draft = path.join(f.session.dir, 'reports', '.incoming', task.provider.instance + '.md');
+  writeFileSync(draft, body);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'completed');
+  // Changing CLIs must not consult the previous process's submission file.
+  rmSync(draft);
+  await reconcileRole(f.session, 'reviewer', 1, { ...f.options, cli: cli === 'claude' ? 'copilot' : 'claude', model: '' }, f.hc);
+  assert.ok(!f.starts[2].input.argv.some(arg => arg.includes(task.provider!.instance)));
+});
+
+test('a legacy Reviewer with untracked grants can finish its UUID but cannot receive a new dispatch', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  const reviewer = { cli: 'copilot', model: 'selected' };
+  f.plan.roles.reviewer = reviewer;
+  f.savePlan();
+  f.approve();
+  const candidateId = f.verifyCandidate();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const report = 'reports/round-1-r1.md';
+  const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report });
+  await dispatchAssignment(f.session, 'reviewer', 1, { ...f.options, ...reviewer, noWait: true }, f.hc);
+  const runtime = (await listRuntime(f.session, f.hc))!;
+  // v0.9.0 used direct delivery and a four-field selection, even with broad tool rules.
+  for (const provider of [runtime.providers['reviewer/1'], runtime.assignments[id].provider!]) {
+    delete provider.reportDraft;
+    provider.selection = createHash('sha256').update(JSON.stringify([
+      reviewer.cli, reviewer.model, provider.workspace, provider.cwd,
+    ])).digest('hex');
+  }
+  writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
+  writeFileSync(path.join(f.session.dir, report), 'DSQ_REVIEW ' + JSON.stringify({
+    assignment_id: id, candidateId, round: 1, slot: 1, lens: 'behavior', findings: [],
+  }) + '\n');
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'completed');
+  f.handoff(1, 'reviewer', { round: '2', lens: 'behavior', report: 'reports/round-2-r1.md' });
+  await assert.rejects(dispatchAssignment(f.session, 'reviewer', 1, f.options, f.hc), /Worker instance differs/);
+  assert.equal(f.sends.length, 1);
+});
+
+test('a state root alias cannot widen single-file submission to a directory grant', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  const alias = path.join(path.dirname(f.session.workspace), 'state-alias');
+  symlinkSync(path.dirname(path.dirname(f.session.dir)), alias, 'junction');
+  const session = { ...f.session, dir: path.join(alias, f.session.ws6, f.session.sessionId) };
+  await reconcileRole(session, 'advisor', 1, f.options, f.hc);
+  for (const cli of ['claude', 'copilot', 'agy']) {
+    await reconcileRole(session, 'reviewer', 1, { ...f.options, cli, model: '' }, f.hc);
+    const { argv } = f.starts.at(-1)!.input;
+    assert.ok(!argv.some(arg => /--allow-tool|--add-dir|--settings|Write\(|Edit\(/.test(arg)));
+  }
+});
+
+// A POSIX path identifies one file even after the CLI normalizes permission targets.
+if (path.sep === '/') {
+  async function prewarmReviewer(t: { after(fn: () => void): void },
+    { model = '', supportsSettings = true, failStart = false } = {}) {
+    const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-review-draft-')));
+    const f = runtimeFixture(root);
+    t.after(f.cleanup);
+    const env: NodeJS.ProcessEnv = f.options.env;
+    env.DSQ_CLIENT_SECRET = 'never-forward';
+    const agy = path.join(root, 'agy');
+    writeFileSync(agy, `#!/usr/bin/env node
+if (process.argv.length !== 3 || process.argv[2] !== '--help') process.exit(1);
+require('node:fs').appendFileSync(__filename + '.calls', '1');
+console.error('Usage of agy:');
+console.error('  --mode      Set the agent execution mode for this session (accept-edits, auto, plan)');
+if (process.env.DSQ_TEST_AGY_SETTINGS === '1')
+  console.error('  --settings  Settings for this session only, never saved: a JSON object of settings.json keys, inline or as a file path');
+`, { mode: 0o755 });
+    env.PATH = [root, path.dirname(process.execPath), env.PATH].join(path.delimiter);
+    env.DSQ_TEST_AGY_SETTINGS = supportsSettings ? '1' : '0';
+    f.plan.roles.reviewer = { cli: 'agy', model };
+    f.savePlan();
+    f.approve();
+    const candidateId = f.verifyCandidate();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const launch = () => reconcileRole(f.session, 'reviewer', 1, { ...f.options, ...f.plan.roles.reviewer }, f.hc);
+    if (failStart) {
+      const run = f.hc.runRole;
+      f.hc.runRole = async () => { throw new Error('launch failed'); };
+      await assert.rejects(launch, /launch failed/);
+      f.hc.runRole = run;
+      env.DSQ_TEST_AGY_SETTINGS = '0';
+      await assert.rejects(launch, /policy changed/);
+      assert.equal(f.starts.length, 1);
+      env.DSQ_TEST_AGY_SETTINGS = '1';
+    }
+    const worker = await launch();
+    if (supportsSettings) {
+      assert.equal(f.starts[1].input.env.HOME, env.HOME);
+      assert.equal(f.starts[1].input.env.DSQ_CLIENT_SECRET, undefined);
+    }
+    const probes = () => readFileSync(agy + '.calls', 'utf8').length;
+    const startupProbes = probes();
+    assert.equal(startupProbes, failStart ? 3 : 1);
+    const draft = path.join(f.session.dir, 'reports', '.incoming', worker.labels.ds_instance + '.md');
+    async function dispatch(round: number) {
+      const report = `reports/round-${round}-r1.md`;
+      const id = f.handoff(1, 'reviewer', { round: String(round), lens: 'behavior', report });
+      const task = await dispatchAssignment(f.session, 'reviewer', 1, { ...f.options, noWait: true }, f.hc);
+      assert.equal(task.provider!.instance, worker.labels.ds_instance);
+      assert.equal(probes(), startupProbes, 'only probe the CLI at startup');
+      const body = `# Review ${round}\n\nDSQ_REVIEW ` + JSON.stringify({
+        assignment_id: id, candidateId, slot: 1, round, lens: 'behavior', findings: [],
+      }) + '\n';
+      return { id, task, body, file: path.join(f.session.dir, report), recover: () => recoverAssignment(f.session, id, f.hc) };
+    }
+    return { ...f, env, worker, draft, dispatch };
+  }
+
+  test('a prewarmed agy Reviewer stages two independent reports without republishing a stale draft', async t => {
+    const f = await prewarmReviewer(t, { model: 'another-model' });
+    assert.ok(statSync(f.draft).isFile());
+    const { argv } = f.starts[1].input;
+    assert.equal(argv[argv.indexOf('--model') + 1], 'another-model');
+    assert.ok(argv.includes('--settings'));
+    const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+    assert.deepEqual(settings.permissions.allow, [`write_file(${f.draft})`]);
+    const first = await f.dispatch(1);
+    assert.equal(first.task.provider!.reportDraft, true);
+    const row = f.rows.get(f.worker.address)!;
+    row.status = 'blocked';
+    assert.equal((await first.recover()).cliBlocked, true);
+    assert.equal(existsSync(first.file), false);
+    row.status = 'idle';
+    writeFileSync(f.draft, first.body);
+    assert.equal((await first.recover()).state, 'completed');
+    assert.equal(readFileSync(first.file, 'utf8'), first.body);
+
+    const second = await f.dispatch(2);
+    assert.notEqual(first.id, second.id);
+    writeFileSync(f.draft, first.body);
+    assert.equal((await second.recover()).state, 'dispatch_unknown');
+    assert.equal(existsSync(second.file), false);
+    writeFileSync(f.draft, second.body);
+    assert.equal((await second.recover()).state, 'completed');
+    writeFileSync(f.draft, 'later draft');
+    const reports = localStatus(f.session).delivery!.reports;
+    assert.deepEqual(reports.map(r => r.assignmentId), [first.id, second.id]);
+    for (const [index, review] of [first, second].entries()) {
+      assert.equal(reports[index].integrity, 'verified');
+      assert.equal(readFileSync(review.file, 'utf8'), review.body);
+      assert.equal(readFileSync(path.join(f.session.dir, reports[index].original), 'utf8'), review.body);
+    }
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.sends.length, 2);
+  });
+
+  test('an unattached startup with the CLI default model rechecks grants before another launch', async t => {
+    const f = await prewarmReviewer(t, { failStart: true });
+    assert.ok(!f.starts[1].input.argv.includes('--model'));
+    assert.ok(f.starts[1].input.argv.includes('--settings'));
+  });
+
+  test('a malformed, redirected or conflicting draft cannot certify delivery or wedge explicit stop', async t => {
+    const f = await prewarmReviewer(t);
+    const review = await f.dispatch(1);
+    for (const body of [review.id, review.body.replace('"round":1', '"round":2'), review.body + review.body]) {
+      writeFileSync(f.draft, body);
+      const task = await review.recover();
+      assert.equal(task.state, 'dispatch_unknown');
+      assert.match(task.error!, /Cannot archive/);
+      assert.ok(!existsSync(review.file));
+    }
+    const other = path.join(f.session.dir, 'another.md');
+    writeFileSync(other, review.body);
+    rmSync(f.draft);
+    symlinkSync(other, f.draft);
+    assert.equal((await review.recover()).state, 'dispatch_unknown');
+    assert.ok(!existsSync(review.file));
+    rmSync(f.draft);
+    writeFileSync(f.draft, review.body);
+    writeFileSync(review.file, 'unrelated report');
+    assert.equal((await review.recover()).state, 'dispatch_unknown');
+    rmSync(path.dirname(f.draft), { recursive: true });
+    writeFileSync(path.dirname(f.draft), 'not a directory');
+    assert.equal((await review.recover()).state, 'dispatch_unknown');
+    await stopManagedRoles(f.session, f.hc);
+    assert.equal((await listRuntime(f.session, f.hc))?.assignments[review.id].state, 'interrupted');
+    assert.equal(readFileSync(review.file, 'utf8'), 'unrelated report');
+    assert.equal(localStatus(f.session).delivery!.reports.length, 0);
+  });
+
+  test('an older prewarmed agy Reviewer keeps direct report delivery after a CLI upgrade', async t => {
+    const f = await prewarmReviewer(t, { supportsSettings: false });
+    assert.ok(!f.starts[1].input.argv.includes('--settings'));
+    f.env.DSQ_TEST_AGY_SETTINGS = '1';
+    const review = await f.dispatch(1);
+    assert.ok(!review.task.provider!.reportDraft);
+    assert.equal(existsSync(f.draft), false);
+    writeFileSync(review.file, review.body);
+    assert.equal((await review.recover()).state, 'completed');
+    assert.equal(localStatus(f.session).delivery!.reports[0].integrity, 'verified');
+  });
+}
+
 test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t => {
   const f = runtimeFixture(mkdtempSync(path.join(tmpdir(), 'long-session-directory-' + 'x'.repeat(48))));
   try {
@@ -1095,7 +1313,8 @@ test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t
     assert.equal(JSON.parse(evidence).candidateId, candidateId);
     assert.equal(JSON.parse(evidence).checks[0].status, 'passed');
     assert.equal(message.round, 1); assert.equal(message.lens, 'behavior');
-    assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design, evidence: message.evidence });
+    assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design,
+      evidence: message.evidence, verifyOnReceipt: true });
     assert.equal(message.handoff, `handoffs/dispatch-${id}.md`);
     assert.equal(message.source, 'handoffs/r1.md');
     assert.equal(message.digest, createHash('sha256').update(readFileSync(path.join(f.session.dir, message.handoff))).digest('hex'));
@@ -1107,7 +1326,9 @@ test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t
       assert.deepEqual(readFileSync(path.join(f.session.dir, message[key])), body);
     }
     assert.ok(!payload.includes(f.session.dir));
-    assert.match(message.instruction, /SHA-256/); assert.match(message.instruction, /DELTASQUAD_SESSION_DIR/); assert.match(message.instruction, /DSQ_RESULT/);
+    assert.match(message.instruction, /DSQ verifies SHA-256/);
+    assert.match(message.instruction, /DELTASQUAD_SESSION_DIR/);
+    assert.match(message.instruction, /DSQ_RESULT/);
     const bytes = Buffer.byteLength(payload, 'utf8');
     assert.ok(bytes < 900, `Reviewer dispatch payload is ${bytes} bytes; expected fewer than 900`);
     t.diagnostic(`Reviewer dispatch payload: ${bytes} UTF-8 bytes`);
@@ -2199,6 +2420,8 @@ async function pendingWorker(t: { after(fn: () => void): void }, timestamps: boo
   const row = f.rows.get(address)!;
   const receipt = path.join(f.session.dir, 'handoffs', 'result-' + id + '.json');
   const save = (status: string) => writeFileSync(receipt, JSON.stringify({ assignment_id: id, role, slot: 1, status }));
+  const review = () => writeFileSync(path.join(f.session.dir, report), 'DSQ_REVIEW ' + JSON.stringify({
+    assignment_id: id, candidateId: task.candidateId, round: 1, slot: 1, lens: 'logic', findings: [] }));
   const recover = (timeout = 0) => recoverAssignment(f.session, id, f.hc, timeout);
   const stop = () => stopManagedRoles(f.session, f.hc);
   const state = async () => (await listRuntime(f.session, f.hc))!;
@@ -2209,8 +2432,148 @@ async function pendingWorker(t: { after(fn: () => void): void }, timestamps: boo
     f.hc.waitForOutput = async () => assert.fail('waited on absent provider');
     f.hc.killAndRemove = async () => assert.fail('killed foreign terminal');
   };
-  return { ...f, task, id, address, row, receipt, save, recover, stop, state, remove, report };
+  return { ...f, task, id, address, row, receipt, save, review, recover, stop, state, remove, report };
 }
+
+for (const stop of [false, true]) {
+  test((stop ? 'stop' : 'recovery') + ' collects a Reviewer result without accepting changed dispatch materials', async t => {
+    const f = await pendingWorker(t, false, true);
+    f.review();
+    const sealed = path.join(f.session.dir, String(f.sends[0].message.handoff));
+    const original = readFileSync(sealed);
+    writeFileSync(sealed, 'changed');
+    if (stop) await f.stop();
+    else await f.recover();
+    const received = (await f.state()).assignments[f.id];
+    assert.equal(received.state, 'completed');
+    const delivery = localStatus(f.session).delivery!;
+    assert.equal(delivery.ready, false);
+    assert.match(delivery.reports[0].integrity, /dispatch changed/);
+    writeFileSync(sealed, original);
+    assert.deepEqual(await f.recover(), received);
+    assert.deepEqual(localStatus(f.session).delivery!.reports, delivery.reports);
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test('recovery rejects missing and malformed bindings while accepting a pre-v0.10 review', async t => {
+  for (const mode of ['absent', 'invalid', 'legacy']) {
+    const f = await pendingWorker(t, false, true);
+    f.review();
+    const file = path.join(f.session.dir, 'runtime.json');
+    const runtime = JSON.parse(readFileSync(file, 'utf8'));
+    const task = runtime.assignments[f.id];
+    if (mode === 'absent') delete task.documents;
+    if (mode === 'invalid') task.documents.verifyOnReceipt = false;
+    if (mode === 'legacy') delete task.documents.verifyOnReceipt;
+    else writeFileSync(path.join(f.session.dir, String(f.sends[0].message.handoff)), 'different bytes');
+    writeFileSync(file, JSON.stringify(runtime));
+    assert.equal((await f.recover()).state, 'completed');
+    const delivery = localStatus(f.session).delivery!;
+    assert.equal(delivery.reports[0].integrity, mode === 'legacy' ? 'verified' : 'invalid document binding');
+    assert.equal(delivery.ready, mode === 'legacy');
+  }
+});
+
+test('a live CLI block ends the wait without changing the assignment or releasing files', async t => {
+  const f = await pendingWorker(t);
+  const before = (await f.state()).assignments[f.id];
+  const events = () => readFileSync(path.join(f.session.dir, 'events.jsonl'), 'utf8');
+  const prior = events();
+  f.hc.waitForOutput = async () => assert.fail('waited on a blocked CLI');
+  f.hc.readOutput = async () => {
+    f.row.status = 'blocked';
+    return 'private terminal text';
+  };
+  assert.deepEqual(await f.recover(60_000), { ...before, cliBlocked: true });
+  assert.deepEqual((await f.state()).assignments[f.id], before);
+  assert.equal(events(), prior);
+  assert.ok(!('cliBlocked' in localStatus(f.session).assignments[0]));
+  assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /active/);
+  const single = await f.recover();
+  assert.equal(single.state, 'dispatch_unknown', 'a single status query still performs its final read');
+  assert.equal(single.cliBlocked, true);
+  assert.ok(!('cliBlocked' in (await f.state()).assignments[f.id]));
+  f.save('completed');
+  const done = await f.recover();
+  assert.equal(done.state, 'completed');
+  assert.equal(done.cliBlocked, undefined);
+  assert.equal(f.sends.length, 1);
+});
+
+test('explicit receipts take precedence over CLI status even when they arrive during the read', async t => {
+  const f = await pendingWorker(t);
+  f.row.status = 'blocked';
+  f.hc.waitForOutput = async () => assert.fail('waited after receiving a result');
+  f.hc.readOutput = async () => {
+    f.save('blocked');
+    return '';
+  };
+  const blocked = await f.recover(60_000);
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.cliBlocked, undefined);
+  f.hc.readOutput = async () => {
+    f.save('completed');
+    return 'unrelated output';
+  };
+  const done = await f.recover(60_000);
+  assert.equal(done.state, 'completed');
+  assert.equal(done.cliBlocked, undefined);
+  const reviewer = await pendingWorker(t, false, true);
+  reviewer.row.status = 'blocked';
+  reviewer.hc.waitForOutput = async () => assert.fail('waited on a blocked Reviewer');
+  const missing = await reviewer.recover(60_000);
+  assert.equal(missing.state, 'dispatch_unknown');
+  assert.match(missing.error!, /exact report/);
+  assert.equal(missing.cliBlocked, true);
+  reviewer.review();
+  const reviewed = await reviewer.recover();
+  assert.equal(reviewed.state, 'completed');
+  assert.equal(reviewed.cliBlocked, undefined);
+});
+
+test('only the verified live status after the read can signal a CLI block', async t => {
+  const f = await pendingWorker(t);
+  for (const status of ['idle', 'error', undefined, 'blocked']) {
+    f.row.status = 'blocked';
+    f.hc.readOutput = async () => {
+      f.row.status = status;
+      if (status === 'blocked') f.row.state = 'finished';
+      return '⚠ blocked: waiting for approval';
+    };
+    assert.equal((await f.recover()).cliBlocked, undefined);
+  }
+  f.row.state = 'live';
+  f.hc.readOutput = async () => { throw new HcError('read', { ok: false, code: 1, stdout: '', stderr: 'offline' }); };
+  await assert.rejects(f.recover(), HcError);
+  f.hc.readOutput = async () => {
+    f.row.labels.ds_instance = randomUUID();
+    return '';
+  };
+  await assert.rejects(f.recover(), /ownership/);
+});
+
+test('a CLI block cannot mask a lost acknowledgement or prevent explicit stop', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  f.approve();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  f.setBehavior('throw');
+  const id = f.handoff();
+  f.hc.readOutput = async address => {
+    f.rows.get(address)!.status = 'blocked';
+    return '';
+  };
+  f.hc.waitForOutput = async () => assert.fail('waited on a blocked CLI');
+  await assert.rejects(dispatchAssignment(f.session, 'builder', 1, { ...f.options, timeoutMs: 60_000 }, f.hc), /timed out after send/);
+  const result = await recoverAssignment(f.session, id, f.hc, 60_000);
+  assert.equal(result.cliBlocked, true);
+  assert.equal(result.state, 'dispatch_unknown');
+  assert.match(result.error!, /timed out after send/);
+  await stopManagedRoles(f.session, f.hc);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'interrupted');
+  assert.equal(f.sends.length, 1);
+});
 
 // Run the production decoder and both ownership probes against scripted Core
 // replies. Only the external command is simulated. Null means structured loss.
@@ -2611,8 +2974,10 @@ for (const [role, status] of [['builder', 'completed'], ['builder', 'failed'], [
   test('SC-03: stop adopts a concurrent ' + role + ' ' + status + ' receipt exactly once', async t => {
     const f = await pendingWorker(t, false, role === 'reviewer');
     f.output.clear();
-    if (role === 'reviewer') writeFileSync(path.join(f.session.dir, f.report), 'DSQ_REVIEW ' + JSON.stringify({
-      assignment_id: f.id, candidateId: f.task.candidateId, round: 1, slot: 1, lens: 'logic', findings: [] }));
+    if (role === 'reviewer') {
+      f.review();
+      f.row.status = 'blocked';
+    }
     const inspected = latch(), resumeStop = latch(), saved = latch(), resumeRecovery = latch();
     const get = f.hc.getTerminal, core = f.hc.coreIdentity;
     let probes = 0;
@@ -2741,3 +3106,175 @@ for (const proof of [true, false]) {
     assert.equal(state.stopping, true);
   });
 }
+
+for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
+  test(cli + ' scopes Advisor drafts and refreshes a prewarmed Builder input for each dispatch', async t => {
+    const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-role Δ-')));
+    const f = runtimeFixture(root);
+    t.after(f.cleanup);
+    if (cli === 'agy') {
+      writeFileSync(path.join(root, cli), '#!/usr/bin/env node\nconsole.log("  --settings JSON")\n', { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = f.options.env;
+      env.PATH = [root, path.dirname(process.execPath), env.PATH].join(path.delimiter);
+    }
+    const native = (argv: string[]) => cli === 'agy'
+      ? JSON.parse(argv[argv.indexOf('--settings') + 1]).permissions.allow as string[]
+      : cli === 'copilot' ? argv.filter(arg => arg.startsWith('--allow-tool=')).map(arg => arg.slice(13))
+      : argv[argv.indexOf('--allowedTools') + 1].split(',').filter(rule => /^(Read|Edit)\(/.test(rule));
+    const rule = (file: string, read = false) => {
+      const absolute = file.replace(/\\/g, '/').replace(/^([a-z]):/i, (_, drive: string) => '/' + drive.toLowerCase());
+      return cli === 'claude' ? (read ? 'Read' : 'Edit') + '(/' + absolute + ')'
+        : (read ? 'read' : 'write') + (cli === 'agy' ? '_file' : '') + '(' + file + ')';
+    };
+    const options = { ...f.options, cli, model: 'family-one' };
+    await reconcileRole(f.session, 'advisor', 1, options, f.hc);
+    const sessionFile = (file: string) => path.join(f.session.dir, file);
+    const files = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json', 'handoffs/b1.md', 'handoffs/r1.md'];
+    assert.deepEqual(native(f.starts[0].input.argv), files.map(file => rule(sessionFile(file))));
+    const builder = await reconcileRole(f.session, 'builder', 1, { ...options, model: 'family-two' }, f.hc);
+    const input = sessionFile('handoffs/input-' + builder.labels.ds_instance + '.md');
+    assert.equal(readFileSync(input, 'utf8'), '');
+    assert.deepEqual(native(f.starts[1].input.argv), [rule(input, true)]);
+    assert.ok(f.starts[1].input.argv.some(arg => arg.includes('Assignment input: ' + input)));
+    f.plan.roles.builder = { cli, model: 'family-two' };
+    f.savePlan();
+    f.approve();
+    let previous = '';
+    for (const filename of f.plan.files.slice(0, 2)) {
+      const id = f.handoff(1, 'builder', { files: JSON.stringify([filename]) });
+      const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
+      const text = readFileSync(input, 'utf8');
+      assert.equal(task.provider?.instance, builder.labels.ds_instance);
+      assert.equal(task.documents?.inputDigest, createHash('sha256').update(text).digest('hex'));
+      for (const item of [id, filename, 'Keep concurrent workers', 'Assign one source file']) assert.ok(text.includes(item));
+      if (previous) {
+        assert.ok(!text.includes(previous));
+        writeFileSync(input, 'different assignment');
+      }
+      const result = await recoverAssignment(f.session, id, f.hc);
+      assert.equal(result.state, previous ? 'blocked' : 'completed');
+      if (previous) assert.match(result.error!, /assignment input changed/);
+      previous = id;
+    }
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.sends.length, 2);
+  });
+}
+
+test('Builder input is portable when a CLI has no file rules or preserves existing permissions', async t => {
+  const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-input-')));
+  const f = runtimeFixture(root);
+  t.after(f.cleanup);
+  const settings = path.join(root, '.gemini/antigravity-cli/settings.json');
+  mkdirSync(path.dirname(settings), { recursive: true });
+  const original = '{"permissions":{"allow":["command(existing-tool)"]}}';
+  writeFileSync(settings, original);
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  for (const [cli, model] of [['codex', ''], ['agy', 'another-family'], ['custom', 'third-party --prompt "{PROMPT}"']]) {
+    const worker = await reconcileRole(f.session, 'builder', 1, { ...f.options, cli, model }, f.hc);
+    const { argv } = f.starts.at(-1)!.input;
+    const file = path.join(f.session.dir, 'handoffs', 'input-' + worker.labels.ds_instance + '.md');
+    const promptFile = cli === 'codex' ? JSON.stringify(file).slice(1, -1) : file;
+    assert.ok(argv.some(arg => arg.includes('Assignment input: ' + promptFile)));
+    assert.ok(!argv.some(arg => /--settings|--allow-tool|--add-dir|existing-tool/.test(arg)));
+    assert.equal(readFileSync(file, 'utf8'), '');
+  }
+  assert.equal(readFileSync(settings, 'utf8'), original);
+});
+
+test('Advisor policy drift and aliased drafts cannot silently reuse or kill a live Advisor', async t => {
+  const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-advisor-'))));
+  t.after(f.cleanup);
+  const options = { ...f.options, cli: 'claude', model: '' };
+  const start = () => reconcileRole(f.session, 'advisor', 1, options, f.hc);
+  const live = await start();
+  const target = path.join(f.session.dir, 'handoffs/b1.md');
+  linkSync(path.join(f.session.dir, 'session.json'), target);
+  await assert.rejects(start, /Invalid role file/);
+  rmSync(target);
+  const runtime = (await listRuntime(f.session, f.hc))!;
+  const advisor = runtime.providers['advisor/1'];
+  for (const legacy of [undefined, createHash('sha256').update(JSON.stringify([options.cli, '', advisor.workspace, advisor.cwd])).digest('hex')]) {
+    delete advisor.sessionFiles;
+    advisor.selection = legacy;
+    writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
+    await assert.rejects(start, /Advisor permissions changed/);
+    assert.ok(f.rows.has(live.address));
+    assert.equal(f.starts.length, 1);
+  }
+});
+
+test('Builder receives its exact files and completes against the original approval after re-planning', async t => {
+  const f = await pendingWorker(t);
+  const message = f.sends[0].message;
+  assert.deepEqual(message.files, ['src/slot1.ts']);
+  assert.match(String(message.instruction), /DSQ verifies SHA-256/);
+  assert.equal(f.task.documents?.verifyOnReceipt, true);
+  writeFileSync(path.join(f.session.dir, '02-design.md'), 'Updated design for the next assignment');
+  f.decide(2);
+  assert.notEqual(approvedPlan(f.session).id, f.task.approvalId);
+  assert.equal((await f.recover()).state, 'completed');
+  assert.equal(f.sends.length, 1);
+});
+
+test('large UTF-8 Builder scopes keep pre-edit hashing and receipt verification without a partial file list', async t => {
+  const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-large-'))));
+  t.after(f.cleanup);
+  f.plan.roles.builder = { cli: 'copilot', model: '' };
+  f.plan.files = Array.from({ length: 18 }, (_, i) => `src/数据处理组件测试${i}.ts`);
+  f.savePlan();
+  f.decide('lightweight');
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const id = f.handoff(1, 'builder', { files: JSON.stringify(f.plan.files) });
+  const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, ...f.plan.roles.builder, noWait: true }, f.hc);
+  assert.equal(task.documents?.inputDigest, null);
+  writeFileSync(path.join(f.session.dir, 'handoffs', 'input-' + task.provider!.instance + '.md'), 'ignored');
+  const message = f.sends[0].message;
+  assert.ok(Buffer.byteLength(JSON.stringify(message)) < 900);
+  assert.ok(!('files' in message));
+  assert.match(String(message.instruction), /Verify SHA-256/);
+  writeFileSync(path.join(f.session.dir, String(message.design)), 'changed');
+  const recovered = await recoverAssignment(f.session, id, f.hc);
+  assert.equal(recovered.state, 'blocked');
+  assert.match(recovered.error!, /design changed/);
+});
+
+for (const field of ['handoff', 'requirements', 'design']) {
+  test('a changed Builder ' + field + ' blocks capture until explicit stop even after restoration', async t => {
+    const f = await pendingWorker(t);
+    const file = path.join(f.session.dir, String(f.sends[0].message[field]));
+    const original = readFileSync(file);
+    writeFileSync(file, 'changed');
+    const task = await f.recover();
+    assert.equal(task.state, 'blocked');
+    assert.match(task.error ?? '', /Builder inputs rejected/);
+    assert.equal(JSON.parse(readFileSync(f.receipt, 'utf8')).status, 'completed');
+    writeFileSync(file, original);
+    assert.deepEqual(await f.recover(), task);
+    assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /Builder still active/);
+    assert.equal(localStatus(f.session).delivery!.ready, false);
+    await f.stop();
+    assert.equal((await f.state()).assignments[f.id].state, 'interrupted');
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test('Builder recovery requires valid document bindings and preserves pre-v0.10 dispatches', async t => {
+  for (const mode of ['absent', 'invalid', 'legacy']) {
+    const f = await pendingWorker(t);
+    const file = path.join(f.session.dir, 'runtime.json');
+    const runtime = JSON.parse(readFileSync(file, 'utf8'));
+    const task = runtime.assignments[f.id];
+    if (mode === 'absent') delete task.documents;
+    if (mode === 'invalid') task.documents.verifyOnReceipt = false;
+    if (mode === 'legacy') {
+      delete task.documents.verifyOnReceipt;
+      delete task.documents.inputDigest;
+      delete task.provider.sessionFiles;
+    }
+    writeFileSync(file, JSON.stringify(runtime));
+    const received = await f.recover();
+    assert.equal(received.state, mode === 'legacy' ? 'completed' : 'blocked');
+    if (mode !== 'legacy') assert.match(received.error ?? '', /invalid document binding/);
+  }
+});

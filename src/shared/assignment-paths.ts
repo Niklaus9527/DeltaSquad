@@ -1,10 +1,35 @@
+import path from 'node:path';
 import type { WorkerRole } from '../config.js';
-import { isSlotNumber } from './validation.js';
+import { isSlotNumber, isUuid } from './validation.js';
 
 // Keep dispatch references portable. Convert to a native path only at the filesystem boundary.
 export function handoffPath(role: WorkerRole, slot: number): string {
   if (!isSlotNumber(slot)) throw new Error('Worker slot must be 1–99');
   return `handoffs/${role === 'builder' ? 'b' : 'r'}${slot}.md`;
+}
+
+export const dispatchPath = (id: string) => `handoffs/dispatch-${id}.md`;
+export const documentPath = (kind: 'requirements' | 'design', digest: string) => `handoffs/${kind}-${digest}.md`;
+export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.json`;
+
+export const advisorDrafts = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
+  handoffPath('builder', 1), handoffPath('reviewer', 1)] as const;
+
+export function builderInputPath(instance: string): string {
+  if (!isUuid(instance)) throw new Error('Invalid Builder instance');
+  return `handoffs/input-${instance}.md`;
+}
+
+export function draftPath(instance: string): string {
+  if (!isUuid(instance)) throw new Error('Invalid Reviewer instance');
+  return `reports/.incoming/${instance}.md`;
+}
+
+export function assertDraftTarget(dir: string, file: string) {
+  const expected = path.join(path.dirname(dir), draftPath(path.basename(file, '.md')));
+  if (!path.isAbsolute(dir) || path.resolve(dir) !== dir || path.basename(dir) !== 'reports' || file !== expected) {
+    throw new Error('Invalid Reviewer draft path');
+  }
 }
 
 export function isReviewReport(report: unknown, round: number | undefined, slot: number): report is string {

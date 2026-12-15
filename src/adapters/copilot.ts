@@ -1,8 +1,17 @@
 import { binaryCheck } from '../hc.js';
-import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
+import { baseDeltaSquadEnv, modelOptions, type Adapter, type RolePolicy } from '../config.js';
+import { canTargetFile, roleFiles } from './shared/permissions.js';
+
+function toolPolicy(req: RolePolicy) {
+  const files = roleFiles(req);
+  if (!files.length && req.role !== 'reviewer') return;
+  // --add-dir also trusts skills and agents in that directory.
+  const tool = req.role === 'builder' ? 'read' : 'write';
+  return files.map(file => `--allow-tool=${tool}(${file})`);
+}
 export const copilot: Adapter = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',
-  builtin: true,
+  builtin: true, toolPolicy, canUseRoleFiles: canTargetFile,
   install: {
     kind: 'npm', package: '@github/copilot', minimumNode: 22,
     hint: 'npm install -g @github/copilot',
@@ -14,11 +23,7 @@ export const copilot: Adapter = {
   async listModels() { return modelOptions(['claude-sonnet-4.5', 'gpt-5', 'gemini-2.5-pro']); },
   build(req) {
     const argv = ['copilot', ...(req.model ? ['--model', req.model] : []), '--mode', 'interactive'];
-    if (req.writeScope === 'report_dir') {
-      if (/[()\r\n]/.test(req.reportDir)) throw new Error('Path cannot be represented safely in tool policy');
-      argv.push('--add-dir', req.reportDir, `--allow-tool=write(${req.reportDir})`);
-      if (req.parentTerminalId && /^[a-zA-Z0-9/_-]+$/.test(req.parentTerminalId)) argv.push(`--allow-tool=shell(hc send ${req.parentTerminalId}:*)`);
-    }
+    argv.push(...(toolPolicy(req) ?? []));
     argv.push('-i', req.prompt);
     return { argv, cwd: req.cwd, env: baseDeltaSquadEnv(req) };
   },

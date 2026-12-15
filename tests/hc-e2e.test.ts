@@ -119,7 +119,12 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   writeFileSync(worker, `require('node:readline').createInterface({ input: process.stdin, terminal: false }).on('line', text => {
     const { assignment_id, role, slot } = JSON.parse(text);
     const receipt = JSON.stringify({ assignment_id, role, slot, status: 'completed' });
-    setTimeout(() => console.log('• DSQ_RESULT ' + receipt.replace('-', '-\\n  ')), 1200);
+    process.stdout.write('\\x1b]7501;state=blocked:app=dsq-test\\x1b\\\\');
+    const pending = setInterval(() => {
+      if (!require('node:fs').existsSync(require('node:path').join(__dirname, 'continue'))) return;
+      clearInterval(pending);
+      console.log('• DSQ_RESULT ' + receipt.replace('-', '-\\n  '));
+    }, 50);
   });`);
   const changedModel = JSON.stringify(process.execPath) + ' ' + JSON.stringify(worker);
   const cwd = join(scratch, 'alternate');
@@ -142,7 +147,23 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   assert.equal(assignment.provider!.address, drifted.address);
   assert.deepEqual(assignment.scope, [join(plan.workspace, 'change.ts')]);
   assert.equal(assignment.state, 'intent');
+  const saved = async () => (await listRuntime(session, client))!.assignments[assignment.id];
+  const beforeWait = await saved();
+  const waiting = await recoverAssignment(session, assignment.id, client, 10000);
+  assert.equal(waiting.cliBlocked, true);
+  assert.equal(waiting.state, 'intent');
+  assert.deepEqual(await saved(), beforeWait);
+  // Keep the blocked signal visible. A wrapped receipt must take precedence.
+  writeFileSync(join(scratch, 'continue'), '');
+  const deadline = Date.now() + 10000;
+  // The terminal echoes "Emit DSQ_RESULT JSON." before the worker replies.
+  // Wait for the end of the fixture's JSON, even if the terminal wraps it.
+  while (!(await client.readOutput(drifted.address)).replace(/[\r\n]/g, '').includes('"status":"completed"}')) {
+    assert.ok(Date.now() < deadline, 'Fixture did not publish the wrapped reply');
+    await delay(50);
+  }
   const recovered = await recoverAssignment(session, assignment.id, client, 10000);
+  assert.equal(recovered.cliBlocked, undefined);
   assert.equal(recovered.state, 'completed', await client.readOutput(drifted.address));
   const other = initSession(scratch, 'other', {}, env);
   const otherAdvisor = await reconcileRole(other, 'advisor', 1, options, client); addresses.add(otherAdvisor.address);

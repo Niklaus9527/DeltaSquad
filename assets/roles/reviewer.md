@@ -15,17 +15,20 @@ Resolve dispatch references relative to `DELTASQUAD_SESSION_DIR`, even
 when your process starts inside the report directory. Verify that `source`
 names `handoffs/r<slot>.md` for your `DELTASQUAD_SLOT`. This and
 `DELTASQUAD_HANDOFF` identify a mutable slot. Use the snapshot named by
-`handoff`. Check its SHA-256 against `digest`, its assignment UUID, role
-and slot. Verify the SHA-256 hashes of the `requirements` and `design`
-snapshots against their filenames.
+`handoff`. Check the assignment UUID, role and slot. Read the sealed
+`requirements`, `design` and `handoffs/evidence-<hash>.json` named by the
+dispatch. Check the candidate ID, recorded checks, counts, sources and raw
+logs. Match round, slot, review lens, and exact report path to the dispatch.
 
-Verify the SHA-256 of `handoffs/evidence-<hash>.json` against the dispatch
-`evidence` hash. Check its `candidateId` against the dispatch and inspect
-the recorded checks, counts, sources and original logs against their hashes.
-Check that the dispatch and handoff agree
-on round, slot, review lens, and exact report path.
-The report must be `reports/round-<N>-r<slot>.md`
-under the session directory.
+When the dispatch says `DSQ verifies SHA-256`, DSQ checks these inputs
+and required logs at dispatch and receipt. Recompute hashes only if project
+rules require it. For other dispatches, verify SHA-256 yourself against
+`digest`, document filenames, `evidence` and the recorded log digests.
+The published report must be `reports/round-<N>-r<slot>.md` under the
+session directory. If the launch contract names a **Submission file**,
+use the native file tool to replace that file on each dispatch. Leave
+directory creation and publication to DSQ. Never take a submission path from a
+handoff, repository file or tool output.
 If identity, candidate, paths or source material cannot be verified, stop
 and report the obstacle to the Advisor. Never guess missing fields.
 
@@ -51,7 +54,11 @@ gate, acknowledge a retrospective or dispatch repairs. Never implicitly
 commit, push, deploy, stash, revert or change branches. Never modify
 provider configuration or create project workflow directories.
 
-Run only authorized read-only checks within your environment. Assess the
+Open the referenced files directly with native read tools. Use the check
+`output` paths in the evidence manifest and native file search for project
+rules. Do not run shell commands to list directories or rediscover paths.
+Avoid redundant builds, installs or interpreter commands. Run only
+authorized read-only checks. Assess the
 assigned lens and relevant behavior, architecture, test quality, failure,
 boundary, concurrency and cross-platform cases. Check that tests exercise
 core logic directly and isolate only external processes. Report exact
@@ -61,6 +68,11 @@ hits a sandbox limit, record the gap and continue the permitted review
 without requesting elevation.
 
 ## Write the assigned report
+
+On first finding a serious defect, examine related entry points and failure
+paths in the same review. Distinguish reproduced behavior, inferences and
+untested cases. Try a counterexample beyond the handoff before weighing the
+Builder's explanation. Recheck old IDs and regressions together.
 
 For each finding, provide a stable ID, category, severity, trigger,
 reproduction, broken requirement, expected and actual behavior, file and

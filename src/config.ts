@@ -44,20 +44,24 @@ export interface ModelCatalog {
   ids: string[];
   hidden?: string[];
 }
-export interface BuildRequest {
+export interface RolePolicy {
   role: RoleId;
-  mode: RoleMode;
   writeScope: WriteScope;
+  sessionDir: string;
+  reportDir: string;
+  reportDraft?: string;
+  /** Opt in to the fixed Advisor drafts or a Builder's own read-only input. */
+  fileRuleInstance?: string;
+}
+export interface BuildRequest extends RolePolicy {
+  mode: RoleMode;
   model: string;
   prompt: string;
   cwd: string;
   workspaceDir: string;
   sessionId: string;
-  sessionDir: string;
-  reportDir: string;
   contractPath: string;
   dsqCommand: string;
-  parentTerminalId?: string;
 }
 export interface BuiltCommand {
   argv: string[];
@@ -102,6 +106,10 @@ export interface Adapter {
   readonly advisorHint?: string;
   readonly builtin?: boolean;
   readonly reviewerCwd?: 'report_dir';
+  /** Launch rules and selection identity. An explicit [] revokes prior grants, undefined retains CLI defaults. */
+  toolPolicy?(request: RolePolicy): string[] | undefined;
+  /** Optional process-local rules. Model selection never grants a tool permission. */
+  canUseRoleFiles?(dir: string, env: NodeJS.ProcessEnv, role: RoleId): boolean | Promise<boolean>;
   readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
@@ -186,12 +194,13 @@ function writeNewFile(file: string, text: string): void {
     closeSync(descriptor);
   }
 }
-export function atomicWriteText(file: string, text: string): void {
+export function atomicWriteText(file: string, text: string, mode: 'replace' | 'create' = 'replace'): void {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
     writeNewFile(temp, text);
-    renameSync(temp, file);
+    if (mode === 'create') linkSync(temp, file);
+    else renameSync(temp, file);
     if (process.platform !== 'win32') {
       const directory = openSync(path.dirname(file), 'r');
       try { fsyncSync(directory); } finally { closeSync(directory); }
