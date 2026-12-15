@@ -98,8 +98,12 @@ for (const failure of ['', 'pack', 'install']) {
     cpSync(new URL('../assets', import.meta.url), path.join(root, 'assets'), { recursive: true });
     cpSync(new URL('package-smoke.mjs', import.meta.url), path.join(root, 'tests/package-smoke.mjs'));
     mkdirSync(path.join(root, 'dist'));
-    const cli = new URL('../dist/cli.js', import.meta.url).href;
-    writeFileSync(path.join(root, 'dist/cli.js'), `#!/usr/bin/env node\nimport(${JSON.stringify(cli)});\n`);
+    const cli = path.resolve('dist/cli.js');
+    writeFileSync(path.join(root, 'dist/cli.js'), `#!/usr/bin/env node
+      const result = require('node:child_process').spawnSync(process.execPath,
+        [${JSON.stringify(cli)}, ...process.argv.slice(2)], { stdio: 'inherit', shell: false });
+      process.exitCode = result.status ?? 1;
+    `);
     const npm = path.join(root, 'npm-cli.js');
     writeFileSync(npm, `
       if (process.argv[2] === ${JSON.stringify(failure)}) throw new Error('simulated ${failure} failure');
@@ -160,7 +164,7 @@ test('PRs run the compiled suite once per OS and require real Core and TUI on Li
   requireOrder(pr, ['npm ci', 'npm run typecheck', 'npm run build', 'tsc.js -p tsconfig.test.json',
     "if: runner.os == 'Linux'", 'node tests/prepare-core.mjs',
     "DELTASQUAD_REQUIRE_REAL_HC: ${{ runner.os == 'Linux' && '1' || '0' }}", 'node tests/run-compiled.mjs',
-    'node --test tests/ci-smoke.test.mjs', "if: runner.os == 'Linux'", 'npm run qa -- tui', 'name: herdr-e2e-evidence']);
+    'node --test tests/ci-smoke.test.mjs', "if: runner.os == 'Linux'", 'node tests/upgrade-continuity.mjs', "if: runner.os == 'Linux'", 'npm run qa -- tui', 'name: herdr-e2e-evidence']);
 });
 
 test('manual checks pack once, reserve candidates for main and verify the same archive on Windows', () => {

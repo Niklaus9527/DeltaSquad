@@ -1,10 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { withStateLock } from './config.js';
-import { execSafe, resolveCommand } from './hc.js';
+import { execSafe } from './hc.js';
+import { getInstallation, isDigest, isStableVersion, sessionProtocol, withInstallationLock, type Installation } from './installation.js';
 import { sha256 } from './shared/hash.js';
 import { compareVersions, escapeTerminalText } from './shared/validation.js';
 
@@ -39,7 +38,7 @@ async function latestVersion(): Promise<string> {
   const release = JSON.parse(metadata.toString('utf8'));
   const tag = release?.tag_name;
   if (release?.draft !== false || release.prerelease !== false || typeof tag !== 'string'
-    || !/^v(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(tag)) {
+    || !tag.startsWith('v') || !isStableVersion(tag.slice(1))) {
     throw new Error('Expected a stable DeltaSquad release tag (vX.Y.Z)');
   }
   return tag.slice(1);
@@ -50,7 +49,7 @@ async function verifiedArchive(version: string) {
   const name = `deltasquad-${version}.tgz`;
   const sums = (await download(base + '/SHA256SUMS', 64 * 1024)).toString('utf8').split(/\r?\n/);
   const rows = sums.map(line => line.trim().split(/\s+/)).filter(fields => fields[1] === name);
-  if (rows.length !== 1 || rows[0].length !== 2 || !/^[\da-f]{64}$/.test(rows[0][0])) {
+  if (rows.length !== 1 || rows[0].length !== 2 || !isDigest(rows[0][0])) {
     throw new Error(`Missing, ambiguous or malformed SHA256SUMS entry for ${name}`);
   }
   const bytes = await download(base + '/' + name, 32 * 1024 * 1024);
@@ -58,25 +57,16 @@ async function verifiedArchive(version: string) {
   return bytes;
 }
 
-// Locate the package that is actually executing, independent of PATH and the current npm default.
-function installedPrefix(entry: string, version: string): string {
-  const windows = process.platform === 'win32';
-  const root = path.dirname(path.dirname(entry));
-  const prefix = path.resolve(root, windows ? '../..' : '../../..');
-  const expected = path.join(prefix, windows ? '' : 'lib', 'node_modules', 'deltasquad');
-  if (entry !== path.join(expected, 'dist', 'cli.js') || realpathSync(entry) !== entry) {
-    throw new Error('Update requires a regular global npm installation. For source builds, use your checkout.');
-  }
-  const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
-  if (manifest.name !== 'deltasquad' || manifest.version !== version) throw new Error('Installed package identity changed. Check dsq --version before retrying.');
-  for (const alias of ['dsq', 'deltasquad']) {
-    const target = windows ? resolveCommand(path.join(prefix, alias + '.cmd'), []).args[0] : path.join(prefix, 'bin', alias);
-    if (!target || realpathSync(target) !== entry) throw new Error(`Unexpected ${alias} launcher. Check your npm installation.`);
-  }
-  return prefix;
+// Probe external processes before taking the installation lock. Only re-check local facts under it.
+type Preflight = (installation: Installation, compatible: boolean) => Promise<() => { active: number; entry?: string }>;
+
+function defer(error: unknown) {
+  console.error('dsq: Update deferred. ' + escapeTerminalText(error instanceof Error ? error.message : String(error)));
+  process.exitCode = 2;
 }
 
-async function install(entry: string, prefix: string, current: string, version: string, archive: Buffer) {
+async function install(installation: Installation, version: string, archive: Buffer, preflight: Preflight) {
+  const { entry, prefix, version: current } = installation;
   const cwd = mkdtempSync(path.join(tmpdir(), 'dsq-update-'));
   try {
     const file = path.join(cwd, `deltasquad-${version}.tgz`);
@@ -91,16 +81,28 @@ async function install(entry: string, prefix: string, current: string, version: 
       || packages[0].version !== version || !packages[0].files?.some((f: { path: string }) => f.path === 'dist/cli.js')) {
       throw new Error('Invalid DeltaSquad archive or unexpected package version. Installation cancelled.');
     }
-    await withStateLock(path.join(prefix, '.deltasquad-update.lock'), async () => {
-      installedPrefix(entry, current);
+    // The marker is part of the verified tarball. Do not execute a candidate to ask about compatibility.
+    const markers = packages[0].files.filter((f: { path: string }) => f.path.startsWith('assets/session-protocol-'));
+    const compatible = markers.length === 1 && markers[0].path === sessionProtocol;
+    let recheck;
+    try { recheck = await preflight(installation, compatible); }
+    catch (error) { return defer(error); }
+    return await withInstallationLock(installation, async () => {
+      let sessions;
+      try { sessions = recheck(); }
+      catch (error) { return defer(error); }
       try {
         const result = await npm(['install', '--global', '--prefix', prefix, '--ignore-scripts', '--engine-strict', '--no-audit', '--no-fund', file]);
         if (!result.ok) throw new Error(`npm install failed (exit ${result.code})`);
-        installedPrefix(entry, version);
+        getInstallation(entry, version);
         const probe = await execSafe(process.execPath, [entry, '--version'], { cwd });
         if (!probe.ok || probe.stdout.trim() !== version) throw new Error('Installed CLI version mismatch');
+        return sessions.active;
       } catch (error) {
-        throw new Error(`${error}. To recover, reinstall the verified v${current} archive from ${releases}/tag/v${current} in the same npm prefix ${escapeTerminalText(JSON.stringify(prefix))}.`);
+        const fallback = sessions.entry
+          ? ` For sessions bound to this build only, the preserved CLI is ${escapeTerminalText(JSON.stringify(sessions.entry))}.`
+          : '';
+        throw new Error(`${error}.${fallback} To recover, reinstall the verified v${current} archive from ${releases}/tag/v${current} in the same npm prefix ${escapeTerminalText(JSON.stringify(prefix))}.`);
       }
     });
   } finally {
@@ -108,7 +110,7 @@ async function install(entry: string, prefix: string, current: string, version: 
   }
 }
 
-export async function update(current: string, options: { check?: boolean }) {
+export async function update(current: string, options: { check?: boolean }, preflight: Preflight) {
   if (!options.check && (process.env.DELTASQUAD_ROLE || process.env.DELTASQUAD_SESSION_DIR || process.env.DELTASQUAD_ROLE_CONTRACT
     || !process.stdin.isTTY || !process.stdout.isTTY)) {
     throw new Error('Run dsq update in a separate interactive terminal. Use dsq update --check to only check versions.');
@@ -117,14 +119,12 @@ export async function update(current: string, options: { check?: boolean }) {
   const available = compareVersions(version, current) > 0;
   console.log(`DeltaSquad ${current} · latest stable ${version} · ${available ? 'update available' : 'no update needed'}`);
   if (!available || options.check) return;
-  const entry = fileURLToPath(import.meta.url);
-  const prefix = installedPrefix(entry, current);
-  console.log(`${releases}/tag/v${version}\nFinish assignments and stop active roles before updating. Settings and sessions stay in place.`);
-  const prompt = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await prompt.question(`Type UPDATE to install v${version} in ${escapeTerminalText(JSON.stringify(prefix))}: `);
-    if (answer.trim() !== 'UPDATE') return console.log('Update cancelled.');
-  } finally { prompt.close(); }
-  await install(entry, prefix, current, version, await verifiedArchive(version));
-  console.log(`Updated DeltaSquad to ${version}. Run dsq --version and dsq doctor in your usual terminal.`);
+  const installation = getInstallation(fileURLToPath(import.meta.url), current);
+  if (!installation || installation.pinned) throw new Error('Update requires a regular global npm installation. For source builds, use your checkout.');
+  console.log(`${releases}/tag/v${version}`);
+  const active = await install(installation, version, await verifiedArchive(version), preflight);
+  if (typeof active === 'number') {
+    console.log(`Updated DeltaSquad to ${version}. New sessions will use ${version}.`);
+    if (active) console.log(`Active sessions continuing on their original builds: ${active}.`);
+  }
 }

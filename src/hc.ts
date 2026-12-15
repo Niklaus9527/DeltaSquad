@@ -390,6 +390,24 @@ async function frontendCall(context: Frontend, args: string[], env = process.env
 function guiTabs(snapshot: UiObject): UiObject[] {
   return (snapshot.spaces ?? []).flatMap((space: UiObject) => (space.tabs ?? []).map((tab: UiObject) => ({ ...tab, space: space.id })));
 }
+function guiCallerSpace(snapshot: UiObject, caller: string): string | undefined {
+  const matches = guiTabs(snapshot).filter(tab => tab.terminals?.some((t: UiObject) => t.terminal === caller));
+  if (matches.length > 1) throw new Error('Ambiguous GUI caller');
+  return matches[0]?.space;
+}
+// Recheck both spaces in one fresh listing. A missing or malformed listing
+// cannot establish that the previous workspace has gone away.
+export async function canMoveGui(context: Frontend, previous: string, env = process.env): Promise<boolean> {
+  if (context.kind !== 'gui' || !previous) return false;
+  const snapshot = await frontendCall(context, ['ls'], env);
+  if (!Array.isArray(snapshot.spaces)) return false;
+  const ids = new Set<string>();
+  for (const space of snapshot.spaces) {
+    if (typeof space?.id !== 'string' || !space.id.trim() || space.id === previous || ids.has(space.id)) return false;
+    ids.add(space.id);
+  }
+  return guiCallerSpace(snapshot, context.caller) === context.container;
+}
 async function awaitViewProcess(read: () => Promise<number | undefined>): Promise<number> {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
@@ -413,8 +431,8 @@ export async function detectFrontend(env = process.env): Promise<Frontend | unde
   const context: Frontend = { kind: 'gui', endpoint, container: '', caller: env.HC_TERMINAL_ID };
   const result = await execSafe('herdr-app', ['ls'], { env: frontendEnv(context, env) });
   if (!result.ok) return undefined;
-  const tab = guiTabs(JSON.parse(result.stdout)).find(tab => tab.terminals?.some((terminal: UiObject) => terminal.terminal === context.caller));
-  return tab ? { ...context, container: tab.space } : undefined;
+  const container = guiCallerSpace(JSON.parse(result.stdout), context.caller);
+  return container ? { ...context, container } : undefined;
 }
 export async function createView(context: Frontend, input: { label: string; argv: string[]; marker: string; useCaller?: boolean }, env = process.env): Promise<ViewRecord> {
   if (input.argv.length < 2 || !input.marker || /[\0\r\n\x1b]/.test(input.label)) throw new Error('Invalid role view command or label');

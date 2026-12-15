@@ -46,7 +46,7 @@ Choose a [supported CLI](docs/adapters.md#built-in-choices) you already use.
 DeltaSquad works with Codex CLI, Claude Code, Antigravity (`agy`) and GitHub Copilot CLI.
 
 [Install a release](docs/getting-started.md) on macOS, Linux or Windows.
-The npm package requires Node.js 24+. The commands below use v0.6.0+ role names and flags.
+The npm package requires Node.js 24+.
 For a [source build](docs/getting-started.md#try-the-source-build), replace
 `dsq` with `node /absolute/path/to/dist/cli.js`.
 
@@ -55,13 +55,14 @@ For a [source build](docs/getting-started.md#try-the-source-build), replace
 2. **One CLI can serve all three roles.** If your account offers several model
    families, try different ones for implementation and review. Check access,
    data handling and usage charges with your chosen tools.
-3. In the project root, check the diagnostics and start a task with a new name.
+3. In the project root, check the diagnostics, then choose **New session**.
 
 ```sh
 dsq doctor
-dsq start feature-search
+dsq
 ```
 
+To name the session yourself, use `dsq start feature-search` instead.
 Try the request above. The Advisor checks project conventions,
 code and tests first, cites what they establish and brings open behavior
 choices to you before coding. The other roles start on demand.
@@ -69,7 +70,7 @@ choices to you before coding. The other roles start on demand.
 A writable Advisor view on a supported POSIX terminal can
 show the decision in place. Choose **Approve and continue**, **View details**
 or **Return to discussion**. If the window cannot take a decision, use the
-[separate terminal fallback](docs/cli.md). For a [small, reversible change](docs/workflow.md#lightweight-alternative)
+[separate terminal fallback](docs/cli.md#review-a-pending-decision). For a [small, reversible change](docs/workflow.md#lightweight-alternative)
 you can approve requirements and design together. Checks, review and final
 acceptance still apply.
 
@@ -80,22 +81,22 @@ assumption behind the fix](docs/workflow.md#resolve-findings).
 
 ## Pick up where you left off
 
+Run `dsq` again in the project. Choose a task to continue with its Advisor
+or inspect an uncertain connection. If you know the name, use it directly.
+
 | Goal | Command |
 | --- | --- |
-| Find a task | `dsq sessions` |
-| See who needs to act next | `dsq status feature-search --local` |
+| Find a task | `dsq ls` |
+| See who needs to act next | `dsq status feature-search` |
 | Return to the Advisor | `dsq resume feature-search` |
 | Stop all roles for this task | `dsq stop feature-search --include-advisor` |
 
-Use `dsq attach feature-search` while the Advisor is live or
-`dsq resume feature-search` after a restart. The read-only brief separates
-**Persisted (offline)** decisions, work, changes and next steps from
-**Live (Core)** roles. Press Enter to continue or choose **View details**.
-This works with v0.8.0 sessions.
+With a global npm installation, [`dsq update`](docs/cli.md#check-or-install-an-update)
+can install a compatible release while the squad works. Active sessions
+keep their original build. New sessions use the update.
 
 If the scope changes, [check which decisions need renewal](docs/workflow.md#change-an-existing-task).
-For a missing reply, [recover the original UUID](docs/troubleshooting.md#an-assignment-timed-out)
-before assigning more work.
+For a missing reply, ask the Advisor to [recover the original assignment](docs/troubleshooting.md#an-assignment-timed-out).
 
 Closing a view leaves the session running. Records live outside your repository.
 Write access depends on the tools and environment. Inspect the diff and original

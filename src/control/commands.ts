@@ -8,7 +8,7 @@ import { modelFingerprint } from '../shared/hash.js';
 import { loadSession, appendEvent, withCurrentSession } from '../session/store.js';
 import type { Session, Assignment } from '../session/types.js';
 import { pending } from '../scope.js';
-import { escapeTerminalText as clean, isSingleLineText } from '../shared/validation.js';
+import { escapeTerminalText as clean, isSingleLineText, isUuid } from '../shared/validation.js';
 import {
   approvalOutcome, approvedPlan, confirmApproval, describeDelta, inspectApprovals, pendingApproval, planSummary,
   previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type ApprovalStatus, type Gate, type Plan,
@@ -122,13 +122,32 @@ export function approvalListener(session: Session, ownsInput: () => boolean) {
 
 type RequestOptions = Target & { gate?: string; lightweight?: boolean; json?: boolean; wait?: boolean; request?: string; timeout?: string };
 
+function decisionCommand(invocation: string, session: Session, request?: string) {
+  const base = request ? 'approve' : 'acknowledge-retrospective';
+  const options = request ? ' --request ' + request : '';
+  return invocation + ' ' + base + ' --session ' + session.sessionId + options + ' --dir ' + quoteCliArgument(session.workspace);
+}
+
+export function manualDecision(session: Session, status: Status, invocation: string) {
+  const request = status.approvals.pending;
+  if (status.staleRequest || status.continuity.changes.runtimeStopping || status.continuity.completed.pending) return;
+  if (request) {
+    if (!isUuid(request.id) || (request.until && request.until > Date.now())) return;
+  } else {
+    if (!status.delivery?.blocked) return;
+    try { retrospectiveRequest(session, approvedPlan(session)); }
+    catch { return; } // Other delivery blockers cannot be cleared by consent.
+  }
+  const command = clean(decisionCommand(invocation, session, request?.id)).replaceAll('\n', '\\n');
+  return 'Review in a separate ' + (process.platform === 'win32' ? 'PowerShell window' : 'terminal') + '\n' + command;
+}
+
 async function requestDecision(opts: RequestOptions, invocation: string) {
   if (opts.timeout !== undefined && !opts.wait) throw new Error('--timeout requires --wait');
   const duration = timeoutMs(opts.timeout) ?? 300_000;
   const until = process.platform === 'win32' ? undefined : Date.now() + duration;
   const session = current(opts);
-  const approve = (id: string) => invocation + ' approve --session ' + opts.session + ' --request ' + id +
-    ' --dir ' + quoteCliArgument(session.workspace);
+  const approve = (id: string) => decisionCommand(invocation, session, id);
   let request;
   if (opts.request !== undefined) {
     if (!opts.wait || opts.gate !== undefined || opts.lightweight) throw new Error('Use --request <id> with --wait only');
@@ -166,7 +185,7 @@ async function requestDecision(opts: RequestOptions, invocation: string) {
 }
 
 export function registerControl(program: Command, invocation: string) {
-  const command = (name: string, help: string) => program.command(name).description(help)
+  const command = (name: string, help: string) => program.command(name, { hidden: true }).description(help)
     .requiredOption('--session <name>').option('--dir <path>');
   command('request-approval', 'Freeze a request for independent human approval')
     .option('--gate <1|2|3>').option('--lightweight').option('--json')
@@ -253,7 +272,7 @@ export function nextAction(progress: Progress) {
   const followUp = staleRequest ? ' Then replace the stale request. ' + replace : '';
   if (stopping) return 'Human: incomplete stop. Check provider ownership and retry the explicit stop.' + followUp;
   if (active?.state === 'blocked') return `Advisor: resolve ${active.role}/${active.slot} blocker · ${active.error || active.id}` + followUp;
-  if (active) return 'Advisor: collect ' + active.id + ' using dispatch --status' + (active.error ? ' · ' + active.error : '') + followUp;
+  if (active) return 'Advisor: collect ' + active.id + (active.error ? ' · ' + active.error : '') + followUp;
   if (staleRequest) return 'Advisor: replace the stale request. ' + replace;
   if (approvals.pending) return 'Human: inspect request ' + approvals.pending.id + ' for ' + approvals.pending.gate;
   if (!approvals.gate2) return 'Advisor: request ' + renew + (priorLightweight ? ' or renew lightweight approval' : '');

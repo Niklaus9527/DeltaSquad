@@ -2,7 +2,8 @@
 
 [DeltaSquad](../README.md) · [Installation](getting-started.md) · [CLI reference](cli.md)
 
-Use the [build that created the session](getting-started.md).
+Use the original [installation](getting-started.md). It selects the
+saved build for an active session.
 Keep the original workspace path, session name and assignment UUID during
 recovery. From the project, replace `feature-search` with your session name.
 Use `dsq status feature-search --local` for a readable summary or
@@ -10,6 +11,24 @@ Use `dsq status feature-search --local` for a readable summary or
 connecting to Core. Omit both flags to also inspect live processes.
 
 ## An update did not complete
+
+**Update deferred (exit 2)** leaves the installation and active sessions
+in place. Run `dsq ls --all` and inspect the reported task from its original
+project with `dsq status feature-search --details`.
+
+- If the session changed during the check, retry `dsq update`.
+- For an unknown connection, reconnect to the [original Core](#core-identity-or-lock-errors).
+- For an unpinned session or incompatible release, let the task finish
+  in its original installation, collect outstanding replies and settle
+  pending decisions. [Stop its roles](cli.md#stop-a-task) when done, then retry.
+- If a saved build is missing or damaged, preserve the session and any
+  running windows. Restore the exact verified build from a trusted backup
+  under the original npm prefix. Another version cannot take over a live task.
+
+During npm replacement the global launcher may be briefly unavailable.
+Retry a new command after installation finishes. Existing roles keep
+using their saved launcher. Each saved build remains on disk so an update
+cannot remove one still used by another session.
 
 Check `dsq --version` and `deltasquad --version` in the original terminal.
 If either is missing or the versions differ, locate both launchers and
@@ -22,7 +41,8 @@ and retry after resolving the cause. For a source checkout, rebuild from
 the chosen revision.
 
 If npm started and the installation broke, check the recovery message for
-the release and npm prefix. [Verify the archive](getting-started.md#verify-the-download)
+the release and npm prefix. Use a saved CLI path in that message only for
+the sessions bound to it. [Verify the archive](getting-started.md#verify-the-download)
 and reinstall it in that prefix. There is no automatic rollback. Keep the
 existing configuration and sessions.
 
@@ -61,8 +81,8 @@ Check `approvals.pending.id` in `dsq status feature-search --json`. If
 the waiting call timed out or the view disconnected, the Advisor can
 [resume by ID](cli.md#record-decisions-and-dispatch-work). Only the view
 with Advisor input can show a decision. On Windows or when a safe
-terminal handoff is unavailable, inspect the matching `approve` command
-in a separate interactive terminal and type `APPROVE` only if you agree.
+terminal handoff is unavailable, use the [matching command](cli.md#review-a-pending-decision)
+shown by the Advisor or `dsq status feature-search` after the wait ends.
 Returning to discussion withdraws the request. Ask for a fresh proposal
 after resolving the open questions.
 
@@ -82,17 +102,12 @@ approval, request another lightweight decision or restart at Gate 1.
 
 ## An assignment timed out
 
-**Check the existing UUID before sending anything else.** Find it in the
-original dispatch output, the handoff or the assignments shown by
-`dsq status feature-search --local --details`. Substitute that UUID in the following command.
-
-```text
-dsq dispatch --session feature-search --status <uuid>
-```
-
-This checks immediately, even if the approval or handoff changed after
-dispatch. Add `--timeout 60` to wait up to a minute for the same reply.
-After `--no-wait`, check promptly. Recovery reads up to 1,000 lines of worker
+**Ask the Advisor to recover the original assignment before sending another.**
+If the Advisor exited while a worker was still running, use
+`dsq resume feature-search`. The Advisor can check the
+[original UUID](cli.md#record-decisions-and-dispatch-work), even if the
+approval or handoff changed. Find it in `dsq status feature-search --local --details`.
+Recovery reads up to 1,000 lines of worker
 output when it needs a reply. A receipt saved by DeltaSquad survives scrollback
 loss. An uncaptured reply can scroll out of reach.
 
@@ -225,20 +240,29 @@ including any Git HEAD or index changes. Preserve the user's existing work.
 If a defect class recurs a second time, pause for an invariant audit. After
 three repair rounds with serious findings still open, conduct a Design &
 Root-Cause Retrospective. Review the analysis in the session's
-`retrospective.md`. To authorize further repairs, run
-`dsq acknowledge-retrospective --session feature-search` in your own
-interactive terminal. Outstanding findings still require resolution.
+`retrospective.md`. To authorize further repairs, [review the pending
+decision](cli.md#review-a-pending-decision). Outstanding findings still require resolution.
 
 ## A session is missing or the view is read-only
 
-1. Run `dsq sessions --all` to find the saved workspace path. Use that path
+1. Run `dsq ls --all` to find the saved workspace path. Use that path
    with `--dir`. Also check which user account and [state directory](configuration.md)
-   you are using. If Core is unreachable, live roles may appear stopped.
-2. Use `dsq attach feature-search` for a live Advisor or
-   `dsq resume feature-search` to restore the saved task.
+   you are using. If activity is `unknown`, check the original Core and
+   `dsq status feature-search --details` before restarting anything.
+2. Use `dsq resume feature-search` to continue the saved task. To connect
+   only if the role already exists, use `dsq attach feature-search`.
 3. Only one view can send input to the Advisor. To move control, run
    `dsq attach feature-search --write`. If the transfer times out, detach
    the previous input view and retry.
+
+Closing a window leaves the underlying role running. Restoring a task
+preserves its saved documents, decisions and evidence. A new provider
+process may lack the prior CLI conversation or unsaved state.
+
+In the Herdr GUI, open the project in the intended space and run
+`dsq resume feature-search`. DSQ can move a view after confirming that the
+original space has gone, the roles still belong to this Core and no other
+view holds input. If the original space still exists, return there.
 
 ### Recover a session without runtime metadata
 

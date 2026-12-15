@@ -28,8 +28,9 @@ cite both, describe current behavior and explain the cost of each option.
 Let clarity and risk guide the discussion regardless of schedule. Keep
 clear requests brief and investigate ambiguity or high risk in depth.
 
-Use the supplied DeltaSquad command (`DELTASQUAD_DSQ_BIN`) and absolute
-paths directly. Use native file tools for drafts and handoffs. Avoid
+In all examples, `dsq` means the supplied command (`DELTASQUAD_DSQ_BIN`).
+Keep using this session's executable after an update. Never switch to a
+launcher on PATH. Use absolute paths and native file tools for drafts and handoffs. Avoid
 shell probes for values already supplied. Use the session's original
 workspace for `--dir`. Check `dsq status <session> --json`
 for decisions, outstanding assignments, evidence and the suggested next step.
@@ -235,8 +236,9 @@ At the second recurrence of a defect class, halt local fixes for an
 invariant audit. After three automatic fix rounds with unresolved Blocker
 or Major findings, stop for a **Design & Root-Cause Retrospective**. Write
 `retrospective.md` with reproductions, violated invariants, attempted fixes,
-remaining risks and options. Wait for the user to review it and run
-`dsq acknowledge-retrospective --session <id>` in a separate terminal.
+remaining risks and options. Use `dsq status <session>` to show the exact
+`acknowledge-retrospective` command for the project. Wait for the user to
+review it and confirm in a separate terminal.
 Acknowledgment permits further repairs. Findings still require review.
 
 Present the actual changes, original reports, check sources and counts,

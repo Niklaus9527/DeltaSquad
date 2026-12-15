@@ -38,6 +38,14 @@ function read(s: Session, probe: boolean): Request | undefined {
   return request;
 }
 
+export function hasPendingVerification(session: Session, includeUnknown = true): boolean {
+  return [false, true].some(probe => {
+    const request = read(session, probe);
+    return request?.status === 'running' || (includeUnknown && request?.status === 'unknown')
+      || (request?.status === 'waiting' && request.until > Date.now());
+  });
+}
+
 function target(s: Session, candidate: string) {
   const approval = approvedPlan(s);
   const input = verificationTarget(s, approval, candidate);
@@ -47,11 +55,11 @@ function target(s: Session, candidate: string) {
 export function verificationHint(s: Session, candidate: string, check: string) {
   const request = read(s, false);
   if (request?.candidate !== candidate || (request.status === 'waiting' && request.until <= Date.now())) {
-    return 'Advisor: run verify for ' + check + ' on the current candidate';
+    return 'Advisor: run ' + check + ' on the current candidate';
   }
   if (request.status === 'declined') return 'Local verification declined. Discuss a different plan before continuing.';
   if (['running', 'waiting'].includes(request.status)) return 'Advisor: collect the original verification ' + request.id;
-  return `Advisor: inspect ${check} and the original verification (${request.status}) before verify --retry`;
+  return `Advisor: inspect ${check} and the original verification (${request.status}) before retrying`;
 }
 
 export async function requestVerification(s: Session, candidate?: string, retry = false) {
@@ -150,7 +158,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
 }
 
 export function registerVerification(program: Command) {
-  program.command('verify').description('Probe or run approved checks in the writable Advisor view')
+  program.command('verify', { hidden: true }).description('Probe or run approved checks in the writable Advisor view')
     .requiredOption('--session <name>').option('--dir <path>').option('--preflight')
     .option('--candidate <id>').option('--retry', 'Request confirmation to rerun a failed action')
     .action(async options => {

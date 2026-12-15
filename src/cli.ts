@@ -1,19 +1,24 @@
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Command } from 'commander';
 import * as p from '@clack/prompts';
-import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { isWorkerRole, roleIds, squadRoles, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, HcError, HcResponseError, HcTargetError, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
+import { isWorkerRole, roleIds, squadRoles, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
+import { HcClient, HcError, HcResponseError, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
 import { inspectProvider } from './session/runtime.js';
+import { readRuntime, withinSession, type Binding } from './session/binding.js';
+import { checkUpdate, prepareLaunch, resumeSession } from './session/continuity.js';
+import { currentInstallation, getInstallation, resolveBuild } from './installation.js';
 import {
-  resolveRole, initSession, loadSession, loadExistingSession, listStoredSessions,
-  appendEvent, type RoleOverrides, type Runtime, type Session,
+  resolveRole, loadSession, loadExistingSession, listStoredSessions,
+  appendEvent, type RoleOverrides, type Runtime, type Session, type SessionSummary,
   reconcileRole, dispatchAssignment, recoverAssignment, listSessions, publicSessionSummary, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
   roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
-import { approvalListener, hasContinuityState, localStatus, recentEvents, renderContinuityPanel, quoteCliArgument, registerControl, renderStatus, timeoutMs } from './control/commands.js';
+import { approvalListener, hasContinuityState, localStatus, recentEvents, renderContinuityPanel, quoteCliArgument, registerControl, renderStatus, timeoutMs, manualDecision } from './control/commands.js';
+import { pendingApproval } from './control/approvals.js';
 import { interactiveAttachment, MenuInput, requireHuman, showContinuityPanel } from './control/interaction.js';
 import { registerVerification, serviceChecks } from './control/verification.js';
 import { isModelFingerprint } from './shared/hash.js';
@@ -29,11 +34,20 @@ if (Number(process.versions.node.split('.')[0]) < 24) {
 }
 const program = new Command()
   .name('dsq')
-  .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.`)
-  .version('0.10.0');
+  .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
+  .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
+  .version('0.11.0');
+const entry = fileURLToPath(import.meta.url);
+const installation = () => getInstallation(entry, program.version()!);
+function installedVersion() {
+  try {
+    const source = installation();
+    return source?.pinned ? currentInstallation(source).version : program.version()!;
+  } catch { return 'unavailable'; }
+}
 prependManagedBinPath();
 const hc = new HcClient();
-const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
+const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, entry, '_view', sessionDir, id];
 const workspace = (options: Options) => path.resolve(String(options.dir || process.cwd()));
 function coreDiagnostic(error: unknown): string {
   return error instanceof HcError || error instanceof HcResponseError ? error.message : 'Invalid Core response';
@@ -57,13 +71,15 @@ function printTerminals(terminals: Terminal[]) {
 }
 
 async function probeLiveRoles(session: Session) {
-  let runtime: Runtime | undefined;
-  try { runtime = await listRuntime(session, hc); }
-  catch (error) {
-    if (!(error instanceof HcError || error instanceof HcResponseError || error instanceof HcTargetError)) throw error;
-    return { lines: ['Core unavailable'], error: coreDiagnostic(error) };
+  const runtime = readRuntime(session);
+  if (!runtime) return { lines: ['Activity: unknown · no runtime record'] };
+  try {
+    if ((await hc.coreIdentity()).id !== runtime.coreId) {
+      return { lines: ['Activity: unknown · connect to the original Core'], mismatch: true };
+    }
+  } catch (error) {
+    return { lines: ['Activity: unknown · Core unavailable'], error: coreDiagnostic(error) };
   }
-  if (!runtime) return { lines: ['No managed providers'] };
   const providers = await Promise.all(Object.entries(runtime.providers).map(async ([key, provider]) => {
     const [role, slot] = key.split('/');
     const label = Object.values(runtime.views).find(view => view.role === role && view.slot === Number(slot))?.target.label
@@ -82,7 +98,9 @@ async function probeLiveRoles(session: Session) {
     }
   }));
   const lines = providers.map(provider => escapeTerminalText(`${provider.label} · ${provider.live}`));
-  return { lines: lines.length ? lines : ['No managed providers'], runtime: { ...runtime, providers } };
+  const activity = providers.some(p => p.live === 'live') ? 'live'
+    : providers.some(p => p.live === 'Core unavailable' || p.live === 'identity mismatch') ? 'unknown' : 'stopped';
+  return { lines: [`Activity: ${activity}`, ...lines], runtime: { ...runtime, providers } };
 }
 
 async function attachment(sessionDir: string, id: string, address: string, observe: boolean,
@@ -174,9 +192,9 @@ async function attachAdvisor(session: Session, address: string | undefined, writ
     process.exitCode = await plainAttachment(session, write);
   }
 }
-function invocation(): string {
+function invocation(command = entry): string {
   const prefix = process.platform === 'win32' ? '& ' : '';
-  return prefix + [process.execPath, path.resolve(process.argv[1])].map(quoteCliArgument).join(' ');
+  return prefix + [process.execPath, command].map(quoteCliArgument).join(' ');
 }
 async function warnSessionModels(session: Session): Promise<void> {
   for (const warning of await modelWarnings({ version: 1, roles: session.roles })) console.warn(warning);
@@ -186,34 +204,53 @@ async function warnWorkerModel(role: RoleId, selected: RoleConfig): Promise<void
   if (issue) console.warn(issue);
   if (role === 'reviewer') console.warn('Reviewer tool access depends on the running CLI and its settings. It may require input.');
 }
-function existing(dir: string, id?: string): Session {
-  if (id) return loadSession(dir, id);
-  const latest = listStoredSessions(dir, process.env, { strict: 'latest' })[0];
+function existing(dir: string, id?: string, route = false): Session {
+  if (id || selected.dir) return loadSession(dir, id ?? path.basename(selected.dir), process.env, route ? 'route' : 'load');
+  const latest = listStoredSessions(dir, process.env, { strict: 'latest', route })[0];
   if (!latest) throw new Error('No session for this workspace; run dsq start');
   return latest;
 }
 function sessionTools(session: Session): string {
   return roleIds.map(role => session.roles[role].cli).join('/');
 }
-async function pickSession(dir: string, promptMessage: string, preferLive = false): Promise<string | undefined> {
+function activityLabel(session: SessionSummary): string {
+  return session.live ? `live (${session.liveRoles.join(', ')})` : session.activity ?? 'unknown';
+}
+
+function sessionHint(session: SessionSummary): string {
+  if (session.activity === 'unknown') return 'Check the original Core';
+  // Do not scan every historical worktree and re-evaluate evidence to open the picker.
+  try {
+    const request = pendingApproval(session);
+    if (request) return `Pending review · ${request.gate === 'lightweight' ? 'lightweight' : 'Gate ' + request.gate}`;
+  } catch { return 'Inspect session details'; }
+  return `${session.updatedAt} · ${sessionTools(session)}`;
+}
+
+async function pickSession(dir: string, mode: 'open' | 'resume' | 'attach') {
   const sessions = await listSessions(dir, process.env, hc);
-  if (!sessions.length) throw new Error('No sessions for this workspace; run dsq start');
+  if (!sessions.length && mode !== 'open') throw new Error('No sessions for this workspace; run dsq start');
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    throw new Error('Specify a session ID (run dsq sessions to list available sessions, or dsq start --last)');
+    throw new Error('Specify a session ID (run dsq ls to list available sessions, or dsq start --last)');
   }
-  if (preferLive) sessions.sort((a, b) => Number(b.live) - Number(a.live));
-  const selected = await p.select({
-    message: promptMessage,
-    options: sessions.map(session => ({
-      value: session.sessionId,
-      label: `${session.sessionId} (${session.live ? `live: ${session.liveRoles.join(', ')}` : 'stopped'})`,
-      hint: `${session.updatedAt} · ${sessionTools(session)}`,
-    })),
+  if (mode !== 'resume') sessions.sort((a, b) => Number(b.live) - Number(a.live));
+  const options: p.Option<string[]>[] = sessions.map(session => {
+    const unknown = session.activity === 'unknown';
+    const action = unknown ? 'Inspect' : mode === 'attach' ? 'Attach' : session.liveRoles.includes('advisor/1') ? 'Continue' : 'Resume';
+    return {
+      value: [unknown ? 'status' : mode === 'attach' ? 'attach' : 'resume', session.sessionId],
+      label: `${action} ${session.sessionId} · ${activityLabel(session)}`,
+      hint: escapeTerminalText(sessionHint(session)).replaceAll('\n', ' '),
+    };
   });
+  if (mode === 'open') options.push({ value: ['start'], label: 'New session' });
+  const message = mode === 'open' ? `DeltaSquad · ${escapeTerminalText(path.basename(dir))}` : `Select session to ${mode}`;
+  const selected = await p.select({ message, options });
   if (p.isCancel(selected)) {
     p.cancel('Session selection cancelled');
     return undefined;
   }
+  if (mode !== 'open' && selected[0] === 'status') throw new Error(`Session activity unknown. Run dsq status ${selected[1]} --details`);
   return selected;
 }
 function confirmLegacyStopped(session: Session, options: Options): void {
@@ -242,20 +279,17 @@ function prelaunch(value: unknown): [WorkerRole, number][] {
     return [role, Number(count)];
   });
 }
-program.command('setup')
-  .description('Configure global role choices')
-  .option('--preset <name>')
-  .option('--yes', 'Use a preset without interactive prompts')
-  .option('--ui <mode>', 'Choose plain, tui or gui')
-  .option('--install-deps', 'Install missing tools from the displayed plan')
-  .action(options => setup(options));
-program.command('doctor').description('Show dependencies and isolation declarations').action(() => doctor());
-program.command('update')
-  .description('Check GitHub Releases and update the current npm installation after confirmation')
-  .option('--check', 'Only compare the installed and latest stable versions')
-  .action(options => update(program.version()!, options));
+async function openSession(dir: string, id?: string, overrides: RoleOverrides = {}, workers: [WorkerRole, number][] = []) {
+  const { session, execution, resume } = await prepareLaunch(dir, id, overrides, installation(), hc);
+  const binding = { dir: session.dir, execution };
+  const api = await runtimeApi(binding);
+  return api.launch(binding, session, workers, resume);
+}
 
-async function launchSession(session: Session, workers: [WorkerRole, number][] = []): Promise<void> {
+export function launch(binding: Binding, session: Session, workers: [WorkerRole, number][], resume?: RoleOverrides) {
+  return withinSession(binding, async () => launchSession(resume ? await resumeSession(session, resume) : session, workers));
+}
+async function launchSession(session: Session, workers: [WorkerRole, number][]): Promise<void> {
   await warnSessionModels(session);
   const dsqCommand = invocation();
   const advisor = await reconcileRole(session, 'advisor', 1, { dsqCommand }, hc);
@@ -266,8 +300,9 @@ async function launchSession(session: Session, workers: [WorkerRole, number][] =
   await attachAdvisor(session, advisor.address);
 }
 
+program.commandsGroup('Sessions:');
 const start = program.command('start [session]')
-  .description('Create or resume a task and launch Advisor')
+  .description('Create or open a session')
   .option('--dir <path>')
   .option('--last', 'Resume the latest session')
   .option('--confirm-legacy-advisor-stopped', 'Confirm the old foreground Advisor has exited')
@@ -283,13 +318,13 @@ start.action(async (id: string | undefined, options: Options) => {
     const model = options[`${role}Model`];
     overrides[role] = { ...(cli !== undefined ? { cli: String(cli) } : {}), ...(model !== undefined ? { model: String(model) } : {}) };
   }
-  const previous = options.last ? existing(dir) : id ? loadExistingSession(dir, id) : undefined;
+  const previous = options.last ? existing(dir, undefined, true) : id ? loadExistingSession(dir, id, process.env, 'route') : undefined;
   if (previous) confirmLegacyStopped(previous, options);
-  await launchSession(initSession(dir, previous?.sessionId ?? id, overrides), workers);
+  await openSession(dir, previous?.sessionId ?? id, overrides, workers);
 });
-program.command('sessions')
-  .alias('ls')
-  .description('List historical and live sessions')
+program.command('ls')
+  .alias('sessions')
+  .description('List sessions in this project')
   .option('--dir <path>')
   .option('--all', 'List sessions across all workspaces')
   .option('--json')
@@ -299,22 +334,21 @@ program.command('sessions')
     if (options.json) console.log(JSON.stringify(items.map(publicSessionSummary), null, 2));
     else if (!items.length) console.log(`No sessions found${options.all ? '' : ` for ${dir}`}; run dsq start`);
     else for (const session of items) {
-      const status = session.live ? `live (${session.liveRoles.join(', ')})` : 'stopped';
-      console.log(`${session.sessionId} · ${status} · ${session.updatedAt} · ${sessionTools(session)}${options.all ? ` · ${session.workspace}` : ''}`);
+      console.log(escapeTerminalText(`${session.sessionId} · ${activityLabel(session)} · ${session.updatedAt} · ${sessionTools(session)}${options.all ? ` · ${session.workspace}` : ''}`));
     }
   });
 program.command('resume [session]')
-  .description('Resume a session and attach its managed Advisor')
+  .description('Resume an existing session')
   .option('--dir <path>')
   .option('--confirm-legacy-advisor-stopped', 'Confirm the old foreground Advisor has exited')
   .action(async (id: string | undefined, options: Options) => {
     const dir = workspace(options);
-    const selected = id ?? await pickSession(dir, 'Select session to resume');
+    const selected = id ?? (await pickSession(dir, 'resume'))?.[1];
     if (!selected) return;
-    confirmLegacyStopped(existing(dir, selected), options);
-    await launchSession(initSession(dir, selected));
+    confirmLegacyStopped(existing(dir, selected, true), options);
+    await openSession(dir, selected);
   });
-program.command('attach [session]')
+program.command('attach [session]', { hidden: true })
   .description('Attach existing roles to this terminal or Herdr workspace')
   .option('--dir <path>')
   .option('--write', 'Explicitly transfer the Advisor input to this view')
@@ -322,13 +356,14 @@ program.command('attach [session]')
     const dir = workspace(options);
     let selected = id;
     if (!selected) {
-      if (process.stdin.isTTY && process.stdout.isTTY) selected = await pickSession(dir, 'Select session to attach', true);
+      if (process.stdin.isTTY && process.stdout.isTTY) selected = (await pickSession(dir, 'attach'))?.[1];
       else {
         selected = (await listSessions(dir, process.env, hc)).find(session => session.live)?.sessionId;
-        if (!selected) throw new Error('Specify <session>; no live sessions for this workspace (run dsq sessions or dsq start)');
+        if (!selected) throw new Error('Specify <session>; no live sessions for this workspace (run dsq ls or dsq start)');
       }
     }
     if (!selected) return;
+    if (!id && await forward(existing(dir, selected, true), [...process.argv.slice(2), selected])) return;
     const session = existing(dir, selected);
     const runtime = await listRuntime(session, hc);
     if (!runtime) throw new Error('Use start to explicitly restore this legacy session');
@@ -336,7 +371,7 @@ program.command('attach [session]')
   });
 registerControl(program, invocation());
 registerVerification(program);
-program.command('dispatch')
+program.command('dispatch', { hidden: true })
   .description('Dispatch the assignment in the selected slot handoff')
   .requiredOption('--session <name>')
   .option('--role <role>', 'Worker to dispatch (builder or reviewer)', workerRole)
@@ -363,17 +398,24 @@ program.command('dispatch')
     }, hc);
     console.log(JSON.stringify(assignment, diagnosticField, 2));
   });
+async function openViewer(sessionDir: string, id: string) {
+  const session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8')) as Session;
+  // Viewers are launched with the exact pinned entrypoint, never a PATH alias.
+  const binding = { dir: sessionDir, execution: readRuntime({ dir: sessionDir, workspace: session.workspace })?.execution };
+  if ((await runtimeApi(binding)).launch !== launch) throw new Error('Viewer build changed. Reconnect to the session.');
+  return withinSession(binding, async () => viewAttachment(sessionDir, id, await readViewerTarget(sessionDir, id)));
+}
 program.command('_view <sessionDir> <binding>', { hidden: true })
   .action(async (sessionDir: string, binding: string) => {
-    process.exitCode = await viewAttachment(sessionDir, binding, await readViewerTarget(sessionDir, binding));
+    process.exitCode = await openViewer(sessionDir, binding);
   });
 program.command('_view-env', { hidden: true })
   .action(async () => {
     const args: unknown = JSON.parse(Buffer.from(process.env.DELTASQUAD_VIEW_ARGS || '', 'base64').toString('utf8'));
     if (!Array.isArray(args) || args.length !== 3 || args[0] !== '_view' || !args.every(arg => typeof arg === 'string')) throw new Error('Invalid viewer binding');
-    process.exitCode = await viewAttachment(args[1], args[2], await readViewerTarget(args[1], args[2]));
+    process.exitCode = await openViewer(args[1], args[2]);
   });
-program.command('worker <action>')
+program.command('worker <action>', { hidden: true })
   .description('Start, stop or list task workers')
   .option('--session <name>')
   .option('--role <role>', 'Worker role (builder or reviewer)', workerRole)
@@ -414,7 +456,7 @@ program.command('worker <action>')
     }
   });
 program.command('status [session]')
-  .description('Show approvals, evidence, next steps and live workers')
+  .description('Show progress and next steps')
   .option('--json', 'Local structured status without contacting Core')
   .option('--local', 'Inspect persisted status without contacting Core')
   .option('--details', 'Include full scopes, assignments and diagnostic details')
@@ -431,10 +473,22 @@ program.command('status [session]')
     }
     for (const session of sessions) {
       const events = recentEvents(session);
-      console.log(renderStatus(localStatus(session, events), Boolean(options.details)));
+      const status = localStatus(session, events);
+      console.log(renderStatus(status, Boolean(options.details)));
+      const execution = options.all && readRuntime(session)?.execution;
+      const source = execution && installation();
+      const decision = manualDecision(session, status, invocation(execution && source ? resolveBuild(source, execution) : entry));
+      if (decision) console.log(decision);
+      if (options.details) {
+        const running = readRuntime(session)?.execution?.version ?? 'unbound';
+        console.log(escapeTerminalText(`DSQ running: ${running} · installed: ${installedVersion()}`));
+      }
       if (options.local) continue;
       const live = await probeLiveRoles(session);
       console.log('Live (Core)\n' + live.lines.join('\n'));
+      if (live.mismatch) throw new Error('Core identity mismatch. Connect to the original Core.');
+      if (live.runtime && !live.runtime.stopping && live.runtime.providers.length && live.runtime.providers.every(row =>
+        ['finished', 'unavailable', 'address reused'].includes(row.live))) console.log('Resume with dsq resume ' + session.sessionId);
       if (!options.details) continue;
       if (live.error) { console.log(escapeTerminalText(live.error)); continue; }
       if (live.runtime) console.log(JSON.stringify(live.runtime, diagnosticField, 2));
@@ -446,27 +500,104 @@ program.command('status [session]')
     }
   });
 program.command('stop [session]')
-  .description('Stop workers scoped to this workspace and session')
-  .option('--all')
+  .description('Stop workers and keep Advisor running')
+  .option('--all', 'Stop workers in all sessions in this project')
   .option('--include-advisor', 'Stop the Advisor in an explicitly named session')
   .option('--dir <path>')
   .action(async (id: string | undefined, options: Options) => {
     if (id && options.all) throw new Error('Choose a session name or --all');
     if (options.includeAdvisor && (!id || options.all)) throw new Error('--include-advisor requires one explicit session');
     const dir = workspace(options);
-    const sessions = options.all ? listStoredSessions(dir, process.env, { strict: 'batch' }) : [existing(dir, id)];
+    const sessions = options.all ? listStoredSessions(dir, process.env, { strict: 'batch', route: true }) : [existing(dir, id, true)];
+    const targets = await Promise.all(sessions.map(async session => {
+      const runtime = readRuntime(session);
+      if (!runtime) throw new Error(`Legacy session ${session.sessionId} requires verified restoration before stopping`);
+      const binding = { dir: session.dir, execution: runtime.execution };
+      return { session, binding, api: await runtimeApi(binding) };
+    }));
     let stopped = 0;
-    for (const row of sessions) {
-      const session = options.all ? loadSession(dir, row.sessionId) : row;
-      if (!existsSync(path.join(session.dir, 'runtime.json'))) throw new Error(`Legacy session ${session.sessionId} requires verified restoration before stopping`);
-      stopped += await stopManagedRoles(session, hc, Boolean(options.includeAdvisor));
+    for (const { session, binding, api } of targets) {
+      try { stopped += await api.stop(binding, session, Boolean(options.includeAdvisor)); }
+      catch (error) {
+        if (options.all) console.error(`Stopped: ${stopped}. Failed at ${session.sessionId}.`);
+        throw error;
+      }
     }
     console.log(`Stopped: ${stopped}`);
   });
-try {
-  await program.parseAsync();
+program.commandsGroup('Environment:');
+program.command('setup')
+  .description('Configure your squad')
+  .option('--preset <name>')
+  .option('--yes', 'Use a preset without interactive prompts')
+  .option('--ui <mode>', 'Choose plain, tui or gui')
+  .option('--install-deps', 'Install missing tools from the displayed plan')
+  .action(options => setup(options));
+program.command('doctor').description('Check dependencies and isolation').action(() => doctor());
+program.command('update')
+  .description('Update the current npm installation')
+  .option('--check', 'Only compare the installed and latest stable versions')
+  .action(options => update(program.version()!, options, checkUpdate));
+
+// Enter a verified package in-process. This preserves the foreground PID,
+// signal handling, terminal input and exit status across a version switch.
+async function runtimeApi({ execution }: Binding) {
+  const source = installation();
+  if (!execution) {
+    if (source?.pinned) throw new Error('Session is no longer bound. Use the installed dsq command.');
+    return { launch, stop, runBound };
+  }
+  if (!source) throw new Error('Use the original DeltaSquad installation for this session.');
+  const target = resolveBuild(source, execution);
+  if (target === entry) return { launch, stop, runBound };
+  if (source.pinned) throw new Error('Stale session command. Check dsq status before retrying.');
+  return await import(pathToFileURL(target).href) as { launch: typeof launch; stop: typeof stop; runBound: typeof runBound };
+}
+export function stop(binding: Binding, session: Session, includeAdvisor: boolean) {
+  return withinSession(binding, () => stopManagedRoles(loadSession(session.workspace, session.sessionId), hc, includeAdvisor));
+}
+
+const selected: Binding = { dir: '' };
+const forwarded = Symbol('forwarded');
+export async function runBound(binding: Binding, args: string[]) {
+  Object.assign(selected, binding);
+  await withinSession(selected, () => program.parseAsync(args, { from: 'user' }));
+}
+async function forward(session: Session, args: string[], needsAdvisor = false) {
+  const binding = { dir: session.dir, execution: readRuntime(session)?.execution };
+  if (needsAdvisor && !binding.execution && installation()) throw new Error('Resume this session before starting workers.');
+  const api = await runtimeApi(binding);
+  if (api.runBound !== runBound) {
+    await api.runBound(binding, args);
+    return true;
+  }
+  Object.assign(selected, binding);
+  return false;
+}
+
+program.hook('preAction', async (_, cmd) => {
+  if (selected.dir) return;
+  const options = cmd.opts();
+  const name = cmd.name();
+  if (options.all || !['attach', 'status', 'worker'].includes(name) && !options.session) return;
+  const id = ['attach', 'status'].includes(name) ? cmd.processedArgs[0] : options.session;
+  if (name === 'attach' && !id) return;
+  const session = existing(workspace(options), id, true);
+  const needsAdvisor = name === 'worker' && cmd.processedArgs[0] === 'start' || name === 'dispatch' && !options.status;
+  if (await forward(session, process.argv.slice(2), needsAdvisor)) throw forwarded;
+});
+
+if (import.meta.main ?? realpathSync(process.argv[1]) === entry) try {
+  if (process.argv.length === 2 && process.stdin.isTTY && process.stdout.isTTY) {
+    const args = await pickSession(process.cwd(), 'open');
+    if (!args) process.exit(0);
+    process.argv.push(...args);
+  }
+  await withinSession(selected, () => program.parseAsync());
 } catch (error) {
-  const message = error instanceof HcError ? coreDiagnostic(error) : error instanceof Error ? error.message : String(error);
-  console.error(`dsq: ${message}`);
-  process.exitCode = 1;
+  if (error !== forwarded) {
+    const message = error instanceof HcError ? coreDiagnostic(error) : error instanceof Error ? error.message : String(error);
+    console.error(`dsq: ${message}`);
+    process.exitCode = 1;
+  }
 }

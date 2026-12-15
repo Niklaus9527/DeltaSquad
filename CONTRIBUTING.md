@@ -91,6 +91,11 @@ without putting environment assignments in the plan.
   candidate changed after verification and a legacy session. Exercise
   `status --local` and `status --json` without a running Core. Keep signed-in
   status, model visibility and actual account access distinct in tests.
+- Run `node tests/upgrade-continuity.mjs` after building to test two offline
+  npm packages on a private Core. The test holds an assignment and a Gate
+  open across an update, checks worktree exclusion and recovers the original
+  receipt. The TUI and GUI tests also install an update with live views.
+  The test packages use scripted roles and a local release fixture.
 - For a local packaging check, run `node tests/package-smoke.mjs --roundtrip`
   after building. It packs once, installs into a temporary prefix, exercises
   both commands and setup, then removes its files even on failure. Installation
@@ -107,7 +112,7 @@ DSQ_QA_ARTIFACT_DIR="$OUT" npm run qa -- release
 
 [PR checks](.github/workflows/pr.yml) run on Ubuntu and Windows with Node 24.
 Each builds and runs the compiled suite once. Ubuntu also checks types,
-requires real Herdr Core and exercises the TUI. New pushes cancel older runs
+requires real Herdr Core and exercises an in-flight update and the TUI. New pushes cancel older runs
 of the same PR. Test macOS-specific changes on a Mac before merging.
 
 ## Submit for review
@@ -123,6 +128,13 @@ the branch and recheck before squashing into `main`. Pushes to `main` do
 not repeat the PR checks.
 
 ## Verify a release
+
+The [session protocol marker](assets/session-protocol-v1.json) covers
+runtime and configuration formats, worktree locks, the pinned CLI entry
+points, role contracts and decision semantics. Change the marker filename
+and version together when concurrent use with an earlier build would be
+unsafe. Keep exactly one marker in the archive. Verify that an incompatible
+update defers while any session needs the earlier protocol.
 
 Run [Release checks](.github/workflows/ci.yml) on the reviewed `main` commit
 with `gh workflow run ci.yml --ref main`. Ubuntu builds and tests one archive.

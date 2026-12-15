@@ -1,11 +1,24 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { currentInstallation, getInstallation, pinBuild, resolveBuild, sessionProtocol, withInstallationLock } from '../src/installation.js';
+
+import { writeGlobalConfig } from '../src/config.js';
+import { HcClient } from '../src/hc.js';
+import { pendingApproval, requestApproval } from '../src/control/approvals.js';
+import { withinSession } from '../src/session/binding.js';
+import { checkUpdate, prepareLaunch, resumeSession } from '../src/session/continuity.js';
+import { newRuntime, persistRuntime, prepareTransition, readRuntime } from '../src/session/runtime.js';
+import { initSession, withCurrentSession } from '../src/session/store.js';
+import { releaseSessionWriter } from '../src/session/views.js';
 
 const latest = '999.0.0';
 const current = JSON.parse(readFileSync('package.json', 'utf8')).version;
@@ -56,13 +69,13 @@ function fixture(t: TestContext) {
       throw Error('Unexpected URL');
     };
   `);
-  function run(args: string[], extra: NodeJS.ProcessEnv = {}, input = 'UPDATE\n', target = cli) {
+  function run(args: string[], extra: NodeJS.ProcessEnv = {}, target = cli) {
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, target, ...args],
-      { env: { ...env, META: JSON.stringify(metadata), ...extra }, cwd: root, input, encoding: 'utf8', shell: false, timeout: 30000 });
+      { env: { ...env, META: JSON.stringify(metadata), ...extra }, cwd: root, input: '', encoding: 'utf8', shell: false, timeout: 30000 });
     assert.ifError(result.error);
     return result;
   }
-  return { run, env, root, archive, pkg, prefix };
+  return { run, env, root, archive, pkg, prefix, cli };
 }
 
 test('version checks are opt-in, stable-only and never download packages or downgrade', t => {
@@ -84,20 +97,16 @@ test('version checks are opt-in, stable-only and never download packages or down
   }
 });
 
-test('updates require a human, a global package and explicit confirmation', t => {
+test('updates require an independent terminal and a regular global npm installation', t => {
   const { run } = fixture(t);
-  for (const input of [{ PIPE: '1' }, { DELTASQUAD_ROLE: 'advisor' }]) {
+  for (const input of [{ PIPE: '1' }, { DELTASQUAD_ROLE: 'advisor' }, { DELTASQUAD_SESSION_DIR: 'session' }, { DELTASQUAD_ROLE_CONTRACT: 'role' }]) {
     const blocked = run(['update'], input);
     assert.notEqual(blocked.status, 0);
     assert.doesNotMatch(blocked.stdout, /GET/);
   }
-  const source = run(['update'], {}, 'UPDATE\n', path.resolve('dist/cli.js'));
+  const source = run(['update'], {}, path.resolve('dist/cli.js'));
   assert.notEqual(source.status, 0);
   assert.match(source.stderr, /global npm installation/);
-  const cancelled = run(['update'], {}, 'no\n');
-  assert.equal(cancelled.status, 0, cancelled.stderr);
-  assert.match(cancelled.stdout, /cancelled/);
-  assert.doesNotMatch(cancelled.stdout, /SHA256SUMS/);
 });
 
 test('updates reject missing, duplicate and incorrect checksums and untrusted redirects before installation', t => {
@@ -182,8 +191,164 @@ test('verified offline npm update replaces only the executing prefix and preserv
   const result = run(['update'], { SUMS: checksum(archive) });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /Updated DeltaSquad/);
+  assert.doesNotMatch(result.stdout, /Type UPDATE|stop active roles/);
   assert.equal(JSON.parse(readFileSync(path.join(pkg, 'package.json'), 'utf8')).version, latest);
   assert.equal(existsSync(path.join(prefix, '.deltasquad-update.lock')), false);
   assert.equal(existsSync(env.npm_config_prefix!), false);
   assert.equal(readFileSync(config, 'utf8'), 'preserve me');
+});
+
+function installedRuntime(t: TestContext) {
+  const f = fixture(t);
+  cpSync('assets', path.join(f.pkg, 'assets'), { recursive: true });
+  const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+  for (const [dir, dep] of Object.entries<{ dev?: boolean }>(lock.packages)) {
+    if (dir && !dep.dev) cpSync(dir, path.join(f.pkg, dir), { recursive: true });
+  }
+  const installation = getInstallation(f.cli, current)!;
+  const prepare = () => withInstallationLock(installation, async () => pinBuild(installation));
+  return { ...f, installation, prepare };
+}
+
+test('concurrent starts share a self-contained build even while npm removes the original', async t => {
+  const f = installedRuntime(t);
+  const [first, second] = await Promise.all([f.prepare(), f.prepare()]);
+  assert.deepEqual(first, second);
+  const entry = resolveBuild(f.installation, first);
+  assert.notEqual(entry, f.cli);
+  const runtime = getInstallation(entry, current)!;
+  assert.deepEqual(runtime.pinned, first);
+  assert.deepEqual(currentInstallation(runtime), f.installation);
+  assert.deepEqual(readdirSync(path.resolve(entry, '../../..')), [first.digest]);
+  const denied = f.run(['update'], {}, entry);
+  assert.notEqual(denied.status, 0);
+  assert.doesNotMatch(denied.stdout, /SHA256SUMS/);
+  renameSync(f.pkg, f.pkg + '-old');
+  renameSync(path.join(f.root, 'node_modules'), path.join(f.root, 'unused'));
+  assert.deepEqual(getInstallation(entry, current), runtime);
+  const result = f.run(['setup', '--preset', 'agy-codex', '--yes'], {}, entry);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Saved:/);
+  await assert.rejects(f.prepare());
+});
+
+test('a queued start revalidates the actual installation after an update releases its lock', async t => {
+  const f = installedRuntime(t);
+  let delayed: ReturnType<typeof f.prepare>;
+  await withInstallationLock(f.installation, async () => {
+    delayed = f.prepare();
+    const file = path.join(f.pkg, 'package.json');
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), version: latest }));
+  });
+  await assert.rejects(delayed!, /identity changed/);
+  assert.equal(existsSync(path.join(f.prefix, '.deltasquad-runtimes')), false);
+});
+
+test('pinning refuses external dependencies, redirects and incomplete assets without publishing partial copies', async t => {
+  const f = installedRuntime(t);
+  const store = path.join(f.prefix, '.deltasquad-runtimes');
+  const marker = path.join(f.pkg, sessionProtocol);
+  unlinkSync(marker);
+  await assert.rejects(f.prepare(), /Incomplete DeltaSquad package/);
+  copyFileSync(sessionProtocol, marker);
+  rmSync(path.join(f.pkg, 'node_modules', 'picocolors'), { recursive: true });
+  await assert.rejects(f.prepare(), /Missing runtime dependency/);
+  symlinkSync(path.resolve('node_modules/picocolors'), path.join(f.pkg, 'node_modules/picocolors'), 'junction');
+  await assert.rejects(f.prepare(), /regular files/);
+  assert.deepEqual(readdirSync(store), []);
+});
+
+test('only verified builds under the same prefix may be resolved or reused', async t => {
+  const f = installedRuntime(t);
+  const build = await f.prepare();
+  const entry = resolveBuild(f.installation, build);
+  const root = path.resolve(entry, '../..');
+  for (const patch of [{ digest: '../escape' }, { installation: '0'.repeat(64) }, { version: latest }]) {
+    assert.throws(() => resolveBuild(f.installation, { ...build, ...patch }));
+  }
+  writeFileSync(path.join(root, 'assets/roles/advisor.md'), 'changed');
+  assert.throws(() => resolveBuild(f.installation, build), /integrity mismatch/);
+  await assert.rejects(f.prepare(), /integrity mismatch/);
+  renameSync(root, root + '-changed');
+  symlinkSync(f.pkg, root, 'junction');
+  assert.throws(() => resolveBuild(f.installation, build), /integrity mismatch/);
+  await assert.rejects(f.prepare(), /integrity mismatch/);
+});
+
+function isolatedSession(t: TestContext) {
+  const f = installedRuntime(t);
+  for (const key of ['XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'APPDATA', 'LOCALAPPDATA']) {
+    const original = process.env[key];
+    process.env[key] = f.env[key];
+    t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  }
+  const role = { cli: 'custom', model: 'node --version' };
+  writeGlobalConfig({ version: 1, roles: { advisor: role, builder: role, reviewer: role } });
+  const core = { id: 'isolated', pid: process.pid };
+  const hc = new class extends HcClient { async coreIdentity() { return core; } }();
+  const s = initSession(f.root, 'pinned');
+  const state = newRuntime(s, core);
+  const open = () => prepareLaunch(s.workspace, s.sessionId, {}, f.installation, hc);
+  const update = (compatible = true) => checkUpdate(f.installation, compatible, hc);
+  return { ...f, hc, s, state, open, update };
+}
+
+test('an active launch is protected before it has a provider, and a delayed writer can finish a stop', async t => {
+  const { hc, s, open, update } = isolatedSession(t);
+  const { execution } = await open();
+  assert.ok(execution);
+  await assert.rejects(update(false), /Incompatible/);
+  const recheck = await update();
+  assert.equal(recheck().active, 1);
+  const runtime = readRuntime(s)!;
+  delete runtime.execution!.launching;
+  runtime.writer = { id: randomUUID(), pid: process.pid, createdAt: Date.now(), generation: performance.timeOrigin, revoked: true };
+  persistRuntime(s, runtime);
+  assert.equal(recheck().active, 1);
+  await withinSession({ dir: s.dir, execution }, () => releaseSessionWriter(s, runtime.writer!.id, hc));
+  assert.equal(readRuntime(s)?.execution, undefined);
+  assert.equal((await update(false))().active, 0);
+});
+
+test('no delayed control, metadata or runtime write survives a same-build restart or a cutover', async t => {
+  const { hc, s, open, update } = isolatedSession(t);
+  const { execution } = await open();
+  const recheck = await update();
+  const commit = await prepareTransition(s, hc);
+  const runtime = readRuntime(s)!;
+  const metadata = path.join(s.dir, 'session.json');
+  const prior = readFileSync(metadata);
+  for (const digest of [execution!.digest, '2'.repeat(64)]) {
+    runtime.execution = { ...execution!, digest, generation: randomUUID() };
+    persistRuntime(s, runtime);
+    assert.throws(recheck, /session changed/i);
+    await withinSession({ dir: s.dir, execution }, async () => {
+      await assert.rejects(commit(async state => { state.stopping = true; }), /execution changed/i);
+      await assert.rejects(withCurrentSession(s, () => assert.fail('stale approval')), /execution changed/i);
+      await assert.rejects(resumeSession(s, {}), /execution changed/i);
+    });
+    assert.deepEqual(readRuntime(s), runtime);
+    assert.deepEqual(readFileSync(metadata), prior);
+  }
+});
+
+test('legacy stopped sessions keep the original Gate on adoption, running or malformed records defer updates', async t => {
+  const { s, state, open, update } = isolatedSession(t);
+  writeFileSync(path.join(s.dir, '01-requirements.md'), 'Test the first upgrade.');
+  const gate = requestApproval(s, 1);
+  const original = pendingApproval(s);
+  assert.equal(original?.id, gate.id);
+  persistRuntime(s, { ...state, stopping: true });
+  await assert.rejects(update(), /Unpinned/);
+  await assert.rejects(open(), /Unpinned/);
+  for (const damage of [{ providers: undefined }, { assignments: { task: { state: 'future' } } }, { coreId: '' }]) {
+    persistRuntime(s, { ...state, ...damage } as typeof state);
+    await assert.rejects(update(), /Cannot establish/);
+    await assert.rejects(open(), /Cannot establish/);
+  }
+  persistRuntime(s, state);
+  assert.equal((await update())().active, 0);
+  assert.ok((await open()).execution);
+  assert.deepEqual(pendingApproval(s), original);
+  assert.equal((await update())().active, 1);
 });

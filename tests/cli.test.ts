@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { ContinuityMenu, DecisionMenu, MenuInput } from '../src/control/interaction.js';
 import { approvedPlan, confirmApproval, planTemplate, previewApproval, type Context, type Gate, type Plan } from '../src/control/approvals.js';
 import { nextAction, renderContinuityPanel } from '../src/control/commands.js';
 import { captureCandidate, ensureBaseline, recordChecks, sealReport } from '../src/control/evidence.js';
+import { hasPendingVerification } from '../src/control/verification.js';
+import { loadSession } from '../src/session/store.js';
 
 function fixture(project = 'project') {
   const createdRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-cli-')));
@@ -162,6 +165,94 @@ if (['models', 'debug models'].includes(args.join(' '))) {
   function terminals(): { address: string; labels: Record<string, string> }[] { return JSON.parse(readFileSync(env.DSQ_TEST_STATE!, 'utf8')); }
   return { root, env, cli, workspace, run, ok, calls, start, terminals, stub, clean: () => rmSync(root, { recursive: true, force: true }) };
 }
+
+test('the project entry keeps non-interactive help and only advertises the eight user commands', t => {
+  const f = fixture();
+  t.after(f.clean);
+  const help = f.ok('--help').stdout;
+  const empty = f.run();
+  assert.equal(empty.status, 1);
+  assert.equal(empty.stderr, help);
+  const commands = [...help.matchAll(/^  ([a-z-]+)(?:\|| )/gm)].map(row => row[1]).filter(name => name !== 'help');
+  assert.deepEqual(commands.sort(), ['doctor', 'ls', 'resume', 'setup', 'start', 'status', 'stop', 'update']);
+  assert.match(help, /Sessions:[\s\S]*Environment:/);
+  assert.match(help, /recovery or approvals/);
+  for (const name of ['worker', 'attach', 'approve', 'acknowledge-retrospective', 'verify', 'candidate',
+    'record-checks', 'request-approval', 'dispatch', '_view', '_view-env']) {
+    assert.ok(f.ok(name, '--help').stdout.includes('Usage: dsq ' + name));
+  }
+  assert.deepEqual(f.calls(), []);
+});
+
+test('the interactive project picker creates, continues, resumes and cancels without duplicate launches', t => {
+  const f = fixture();
+  t.after(f.clean);
+  // Use the bundled picker and command handlers. Simulate only the external terminal.
+  const terminal = path.join(f.root, 'tty.mjs');
+  writeFileSync(terminal, `
+    for (const io of [process.stdin, process.stdout]) Object.defineProperty(io, 'isTTY', { value: true });
+    process.stdout.columns = 110;
+    process.stdout.rows = 30;
+    process.stdin.setRawMode = () => {};
+  `);
+  function choose(input: string, ...args: string[]) {
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(terminal).href, f.cli, ...args],
+      { env: f.env, cwd: f.workspace, shell: false, encoding: 'utf8', timeout: 15000, input });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const calls = f.calls();
+  assert.match(choose('\x03'), /selection cancelled/i);
+  assert.deepEqual(f.calls(), calls);
+  assert.equal(f.ok('ls', '--json').stdout.trim(), '[]');
+  assert.match(choose('\r'), /New session/);
+  const [entry] = JSON.parse(f.ok('ls', '--json').stdout);
+  assert.equal(entry.activity, 'live');
+  const files = () => ['session.json', 'runtime.json', 'events.jsonl'].map(file => readFileSync(path.join(entry.dir, file), 'utf8'));
+  const before = files();
+  assert.match(choose('\x03'), /Continue/);
+  assert.deepEqual(files(), before);
+  const [advisor] = f.terminals();
+  assert.match(choose('\r'), /Continue/);
+  assert.deepEqual(f.terminals(), [advisor]);
+  f.ok('stop', entry.sessionId, '--include-advisor');
+  assert.match(choose('\r'), /Resume/);
+  assert.equal(f.terminals().length, 1);
+  assert.equal(f.terminals()[0].labels.ds_session, entry.sessionId);
+  assert.notEqual(f.terminals()[0].address, advisor.address);
+  assert.equal(f.calls().filter(row => row[0] === 'run').length, 2);
+  const resumed = files();
+  f.stub('hc', 'process.exit(7)');
+  assert.match(choose('\r'), /Activity: unknown/);
+  assert.deepEqual(files(), resumed);
+});
+
+test('status reports the running and installed versions only in details, with read-only three-state Core diagnostics', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const runtime = path.join(dir, 'runtime.json');
+  const before = readFileSync(runtime, 'utf8');
+  const calls = f.calls().length;
+  assert.match(f.ok('status', '--local', '--details').stdout, /DSQ running: .* · installed: \d+\.\d+\.\d+/);
+  assert.equal(f.calls().length, calls);
+  assert.doesNotMatch(f.ok('status').stdout, /DSQ running:/);
+  assert.match(f.ok('status').stdout, /Activity: live/);
+  f.env.DSQ_TEST_CORE_PID = String(process.pid + 1);
+  f.ok('status', '--all', '--details');
+  assert.equal(readFileSync(runtime, 'utf8'), before, 'status must not reconcile the Core pid');
+  f.env.DSQ_TEST_CORE_PID = String(process.pid);
+  f.ok('stop', 'task', '--include-advisor');
+  assert.match(f.ok('status').stdout, /Activity: stopped/);
+  assert.equal(JSON.parse(f.ok('ls', '--json').stdout)[0].activity, 'stopped');
+  f.stub('hc', 'process.exit(7)');
+  assert.match(f.ok('status').stdout, /Activity: unknown/);
+  assert.equal(JSON.parse(f.ok('ls', '--json').stdout)[0].activity, 'unknown');
+  assert.match(f.ok('sessions').stdout, /task · unknown/);
+});
 
 test('role names match across CLI help, session overrides, workers and the review plan', () => {
   const f = fixture();
@@ -339,7 +430,7 @@ test('M11 resume restores explicit sessions, rejects non-TTY selection and confi
   try {
     assert.match(f.run('resume').stderr, /No sessions.*run dsq start/);
     f.ok('setup', '--preset', 'agy-codex', '--yes'); const { dir } = f.start();
-    assert.match(f.run('resume').stderr, /Specify a session ID.*dsq sessions/);
+    assert.match(f.run('resume').stderr, /Specify a session ID.*dsq ls/);
     f.ok('stop', 'task', '--include-advisor'); assert.equal(f.terminals().length, 0);
     assert.match(f.ok('resume', 'task').stdout, /Session: task\nSession dir:/); assert.equal(f.terminals().length, 1);
     f.ok('stop', 'task', '--include-advisor'); unlinkSync(path.join(dir, 'runtime.json'));
@@ -388,6 +479,33 @@ function approvalFixture(f: ReturnType<typeof fixture>, dir: string) {
   writePlan();
   return { ctx, plan, writePlan, request, approve, status };
 }
+
+test('pending checks keep a session bound while preflighting, waiting, running or missing an owner', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const session = loadSession(f.workspace, 'task', f.env);
+  const root = path.join(dir, 'control');
+  mkdirSync(root, { recursive: true });
+  assert.equal(hasPendingVerification(session), false);
+  for (const name of ['preflight', 'verification']) {
+    const file = path.join(root, name + '.json');
+    function request(status: string, until: number, owner?: number) {
+      const candidate = name === 'verification' ? 'candidate' : undefined;
+      const bytes = JSON.stringify({ id: randomUUID(), candidate, status, owner, until });
+      writeFileSync(file, bytes);
+      const pending = hasPendingVerification(session);
+      assert.equal(readFileSync(file, 'utf8'), bytes);
+      return pending;
+    }
+    assert.equal(request('waiting', Date.now() + 15000), true);
+    assert.equal(request('waiting', 1), false);
+    assert.equal(request('running', 1, process.pid), true);
+    assert.equal(request('running', 1), true);
+    assert.equal(request('passed', 1), false);
+  }
+});
 
 test('the built CLI reports the package version', t => {
   const f = fixture();
@@ -698,6 +816,10 @@ test('approval instructions keep the active CLI and quote the actual workspace f
     const dirArg = "'" + control.ctx.workspace.replaceAll("'", escape) + "'";
     const command = result.stdout.trim().split('\n').at(-1)!;
     assert.equal(command, advisor.env.DELTASQUAD_DSQ_BIN + ' approve --session task --request ' + id + ' --dir ' + dirArg);
+    assert.ok(f.ok('status', 'task', '--local').stdout.includes(command));
+    assert.ok(!f.ok('status', 'task', '--json').stdout.includes('approve --session'));
+    writeFileSync(path.join(dir, '01-requirements.md'), 'Updated requirements');
+    assert.ok(!f.ok('status', 'task', '--local').stdout.includes('approve --session'));
     assert.ok(command.includes(f.cli));
     if (process.platform === 'win32') assert.ok(command.startsWith("& '"));
   } finally { f.clean(); }

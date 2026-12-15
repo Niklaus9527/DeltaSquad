@@ -1,10 +1,11 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, canonicalWorkspace, withStateLock, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
+import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
 import { getAdapter, validateRoleConfig } from '../adapters/index.js';
 import { planTemplate, sessionDocumentTemplates } from '../control/approvals.js';
 import { modelFingerprint, sha256 } from '../shared/hash.js';
 import { isSlotText, isWorkspaceHash } from '../shared/validation.js';
+import { readRuntime, withSessionState } from './binding.js';
 import type { Terminal } from '../hc.js';
 import type { Session, SessionRoles, RoleOverrides, RuntimeHc } from './types.js';
 
@@ -30,7 +31,7 @@ export function effectiveRoles(global: Record<RoleId, RoleConfig>, saved?: Recor
 }
 // A bucket is trustworthy only after checking every readable workspace claim,
 // even the ones whose session ID or role configuration is otherwise invalid.
-function readBucket(root: string, workspace?: string, strict = false) {
+function readBucket(root: string, workspace?: string, strict: boolean | 'update' = false) {
   const records = new Map<string, Session>();
   // Check components below the configured state root, which may itself be an alias.
   const bucket = lstatSync(root, { throwIfNoEntry: false });
@@ -41,6 +42,7 @@ function readBucket(root: string, workspace?: string, strict = false) {
       if (strict && entry.isSymbolicLink()) throw new Error(`Redirected session: ${entry.name}`);
       continue;
     }
+    if (strict === 'update' && !lstatSync(path.join(root, entry.name, 'runtime.json'), { throwIfNoEntry: false })) continue;
     const metadata = path.join(root, entry.name, 'session.json');
     let data: Session;
     try {
@@ -61,60 +63,66 @@ function readBucket(root: string, workspace?: string, strict = false) {
 function previousSessionError(id: string) {
   return new Error(`Session ${id} uses the previous role schema. Open it with its original version or choose a new session name.`);
 }
-function sessionFrom(data: Session, id: string, root: string, env: NodeJS.ProcessEnv): Session | undefined {
+function sessionFrom(data: Session, id: string, root: string, env: NodeJS.ProcessEnv, mode: 'load' | 'route' | 'update' = 'load'): Session | undefined {
   const dir = path.join(root, validateSessionId(id));
   if (data.sessionId !== id || data.ws6 !== path.basename(root) || ws6(data.workspace) !== data.ws6 || !data.createdAt || !data.updatedAt) {
     throw new Error('Session metadata does not match the requested workspace and ID');
   }
+  if (mode === 'update') return { ...data, dir };
   if (data.version === 1 && hasPreviousRoles(data.roles)) return;
   validateConfig({ version: data.version, roles: data.roles });
+  if (mode === 'route') return { ...data, dir };
   return { ...data, roles: effectiveRoles(data.roles, undefined, {}, env), dir };
 }
-export function loadExistingSession(workspace: string, id: string, env = process.env): Session | undefined {
+export function loadExistingSession(workspace: string, id: string, env = process.env, mode: 'load' | 'route' = 'load'): Session | undefined {
   const canonical = canonicalWorkspace(workspace);
   const root = path.join(stateRoot(env), ws6(canonical));
   const dir = path.join(root, validateSessionId(id));
   const data = readBucket(root, canonical).get(id);
   if (data) {
-    const session = sessionFrom(data, id, root, env);
+    const session = sessionFrom(data, id, root, env, mode);
     if (!session) throw previousSessionError(id);
     return session;
   }
   // A malformed, incomplete or redirected entry still occupies its name.
   if (lstatSync(dir, { throwIfNoEntry: false })) throw new Error(`Unreadable session metadata: ${id}`);
 }
-export function loadSession(workspace: string, id: string, env = process.env): Session {
-  const session = loadExistingSession(workspace, id, env);
+export function loadSession(workspace: string, id: string, env = process.env, mode: 'load' | 'route' = 'load'): Session {
+  const session = loadExistingSession(workspace, id, env, mode);
   if (!session) throw new Error(`No session named ${id} for this workspace`);
   return session;
 }
 // Re-open the session on every transition. Do not hold the lock over a
 // terminal interaction, provider call or verification process.
 export function withCurrentSession<T>(session: Session, action: (current: Session) => T) {
-  return withStateLock(path.join(session.dir, '.state.lock'), async () => action(loadSession(session.workspace, session.sessionId)));
+  return withSessionState(session, async () => action(loadSession(session.workspace, session.sessionId)));
 }
 export interface SessionSummary extends Session {
+  activity: 'live' | 'stopped' | 'unknown';
   live: boolean;
   liveRoles: string[];
 }
 // Keep the original configuration for resume. A command-backed role stores
 // its entire command in model, while other adapters use a displayable ID.
 export function publicSessionSummary(summary: SessionSummary) {
-  const { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, live, liveRoles } = summary;
+  const { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, activity, live, liveRoles } = summary;
   const entries = roleIds.map(name => {
     const { cli, model, isolation } = summary.roles[name];
-    const visible = getAdapter(cli).commandModel ? 'sha256-' + modelFingerprint(model) : model;
+    let visible = 'sha256-' + modelFingerprint(model);
+    try { if (!getAdapter(cli).commandModel) visible = model; }
+    catch { /* A retained adapter may no longer be installed in the current build. */ }
     return [name, { cli, model: visible, isolation }] as const;
   });
-  return { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, live, liveRoles, roles: Object.fromEntries(entries) };
+  return { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, activity, live, liveRoles, roles: Object.fromEntries(entries) };
 }
 const newestFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId);
-export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: 'latest' | 'batch' } = {}): Session[] {
+export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: 'latest' | 'batch' | 'update'; route?: boolean } = {}): Session[] {
   const root = stateRoot(env);
   if (!existsSync(root)) return [];
   const canonical = canonicalWorkspace(workspace);
   const buckets = options.all
-    ? readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && isWorkspaceHash(entry.name)).map(entry => entry.name)
+    ? readdirSync(root, { withFileTypes: true }).filter(entry =>
+      isWorkspaceHash(entry.name) && (entry.isDirectory() || options.strict === 'update' && entry.isSymbolicLink())).map(entry => entry.name)
     : [ws6(canonical)];
   const sessions: Session[] = [];
   let previous: Session | undefined;
@@ -122,7 +130,7 @@ export function listStoredSessions(workspace = process.cwd(), env = process.env,
     const directory = path.join(root, bucket);
     let records;
     // A history listing may skip broken records. Never silently select an older target for a mutation.
-    try { records = readBucket(directory, options.all ? undefined : canonical, !!options.strict); }
+    try { records = readBucket(directory, options.all ? undefined : canonical, options.strict === 'update' ? 'update' : !!options.strict); }
     catch (error) {
       if (options.strict) throw error;
       continue;
@@ -131,7 +139,8 @@ export function listStoredSessions(workspace = process.cwd(), env = process.env,
       try {
         if (typeof data.createdAt !== 'string' || typeof data.updatedAt !== 'string'
           || !Number.isFinite(Date.parse(data.createdAt)) || !Number.isFinite(Date.parse(data.updatedAt))) throw new Error('Invalid session timestamps');
-        const session = sessionFrom(data, id, directory, env);
+        const mode = options.strict === 'update' ? 'update' : options.route ? 'route' : 'load';
+        const session = sessionFrom(data, id, directory, env, mode);
         if (session) sessions.push(session);
         else if (!previous || newestFirst(data, previous) < 0) previous = data;
       } catch (cause) {
@@ -146,20 +155,25 @@ export function listStoredSessions(workspace = process.cwd(), env = process.env,
   }
   return sessions;
 }
-export async function listSessions(workspace = process.cwd(), env = process.env, hc?: Pick<RuntimeHc, 'listTerminals'>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
-  const summaries = listStoredSessions(workspace, env, options).map<SessionSummary>(session => ({
-    ...session, live: false, liveRoles: [],
+export async function listSessions(workspace = process.cwd(), env = process.env, hc?: Pick<RuntimeHc, 'listTerminals'> & Partial<Pick<RuntimeHc, 'coreIdentity'>>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
+  const summaries = listStoredSessions(workspace, env, { ...options, route: true }).map<SessionSummary>(session => ({
+    ...session, activity: 'unknown', live: false, liveRoles: [],
   }));
   if (hc && summaries.length) {
     try {
-      const rows = await hc.listTerminals(options.all ? {} : { ds_ws: ws6(workspace) });
+      const [rows, core] = await Promise.all([hc.listTerminals(options.all ? {} : { ds_ws: ws6(workspace) }), hc.coreIdentity?.()]);
       for (const summary of summaries) {
+        let runtime;
+        try { runtime = readRuntime(summary); } catch { continue; }
+        if (runtime && core && runtime.coreId !== core.id) continue;
         summary.liveRoles = [...new Set(rows.filter(row => isLive(row) && row.labels.ds_ws === summary.ws6
           && row.labels.ds_session === summary.sessionId && roleIds.includes(row.labels.ds_role as RoleId)
           && isSlotText(row.labels.ds_slot)
           && (!row.labels.ds_project || row.labels.ds_project === sha256(canonicalWorkspace(summary.workspace))))
           .map(row => `${row.labels.ds_role}/${row.labels.ds_slot}`))].sort();
         summary.live = summary.liveRoles.length > 0;
+        if (summary.live) summary.activity = 'live';
+        else if (runtime && !runtime.stopping && !Object.keys(runtime.providers ?? {}).length) summary.activity = 'stopped';
       }
     } catch { /* hc is optional for historical session discovery */ }
   }
