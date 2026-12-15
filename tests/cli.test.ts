@@ -241,6 +241,7 @@ test('status reports the running and installed versions only in details, with re
   assert.equal(f.calls().length, calls);
   assert.doesNotMatch(f.ok('status').stdout, /DSQ running:/);
   assert.match(f.ok('status').stdout, /Activity: live/);
+  assert.match(f.ok('status').stdout, /Advisor input: disconnected.*\nReconnect with dsq attach task --write/);
   f.env.DSQ_TEST_CORE_PID = String(process.pid + 1);
   f.ok('status', '--all', '--details');
   assert.equal(readFileSync(runtime, 'utf8'), before, 'status must not reconcile the Core pid');
@@ -414,7 +415,9 @@ test('M11 sessions and ls discover current/all workspaces with JSON and clear em
     const rows = JSON.parse(f.ok('sessions', '--json').stdout);
     assert.equal(rows.length, 1); assert.equal(rows[0].sessionId, 'task'); assert.equal(rows[0].live, true);
     assert.deepEqual(rows[0].liveRoles, ['advisor/1']);
+    assert.equal(rows[0].advisorInput, 'disconnected');
     const text = f.ok('ls').stdout;
+    assert.match(text, /input disconnected/);
     assert.match(text, /task.*live.*advisor\/1/); assert.match(text, /agy\/codex\/codex/); assert.ok(text.includes(rows[0].updatedAt));
     const other = path.join(f.root, 'other'); mkdirSync(other); f.ok('start', 'elsewhere', '--dir', other);
     assert.equal(JSON.parse(f.ok('sessions', '--json').stdout).length, 1);
@@ -825,7 +828,7 @@ test('approval instructions keep the active CLI and quote the actual workspace f
   } finally { f.clean(); }
 });
 
-test('model preflight covers resume, prewarm and effective dispatch without probing receipt recovery', () => {
+test('model preflight probes cold launches but skips verified live workers and receipt recovery', () => {
   const f = fixture();
   try {
     f.ok('setup', '--preset', 'agy-codex', '--yes');
@@ -840,22 +843,23 @@ test('model preflight covers resume, prewarm and effective dispatch without prob
     control.writePlan();
     control.approve(1);
     control.approve(2);
-    const handoff = () => {
+    const handoff = (slot = 1) => {
       const id = randomUUID();
-      writeFileSync(path.join(dir, 'handoffs', 'b1.md'), 'assignment_id: ' + id + '\nrole: builder\nslot: 1\nfiles: ["change-1.ts"]\n');
+      writeFileSync(path.join(dir, 'handoffs', `b${slot}.md`), `assignment_id: ${id}\nrole: builder\nslot: ${slot}\nfiles: ["change-1.ts"]\n`);
       return id;
     };
+    const queries = readFileSync(log, 'utf8');
     const id = handoff();
     const first = f.ok('dispatch', ...workerArgs);
-    assert.match(first.stderr, /override-model/);
     assert.equal(JSON.parse(first.stdout).state, 'completed');
-    const queries = readFileSync(log, 'utf8');
     f.ok('dispatch', ...workerArgs);
     f.ok('dispatch', '--session', 'task', '--status', id);
-    assert.equal(readFileSync(log, 'utf8'), queries);
     assert.equal(f.calls().filter(args => args[0] === 'send').length, 1);
     handoff();
-    assert.match(f.ok('dispatch', ...workerArgs, '--model', 'override-model').stderr, /override-model/);
+    f.ok('dispatch', ...workerArgs, '--model', 'override-model');
+    assert.equal(readFileSync(log, 'utf8'), queries);
+    handoff(2);
+    assert.match(f.ok('dispatch', ...workerArgs, '--slot', '2').stderr, /override-model/);
     assert.equal(readFileSync(log, 'utf8'), queries + 'debug models\n');
   } finally { f.clean(); }
 });

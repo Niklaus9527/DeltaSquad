@@ -98,9 +98,9 @@ the first assignment.
 | `evidence/index.json`, `evidence/` | Baselines, candidates, check references, sealed report bytes, findings and acknowledged retrospectives |
 | `handoffs/b1.md`, `handoffs/r1.md` | Advisor's editable instructions for slot 1 of each worker role |
 | `handoffs/dispatch-<uuid>.md` | Sealed copy of that assignment's handoff |
-| `handoffs/input-<instance>.md` | Builder's read-only view of the handoff and approved documents, refreshed by the coordinator |
+| `handoffs/input-<instance>.md` | Read-only handoff and approved documents for one worker, plus the evidence manifest and eligible logs for review |
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
-| `handoffs/evidence-<sha256>.json` | Candidate and mandatory check results supplied to the Reviewer |
+| `handoffs/evidence-<sha256>.json` | Candidate and required check results, plus worktree coverage and changes for new candidates |
 | `logs/<uuid>.log` | Output streamed by the coordinator for one check |
 | `runtime.json` | Execution build and generation, Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
@@ -228,6 +228,11 @@ it before editing. If the full list would exceed the message limit, the
 Builder reads and hashes the original snapshots. The coordinator never
 truncates a scope. A combined input also works without native file rules.
 
+For review, the coordinator adds the candidate's evidence manifest and up
+to 16 KiB of complete, digest-checked UTF-8 logs from its own checks.
+The original paths remain authoritative. Imported logs stay separate.
+Older candidates retain their original manifest bytes and coverage.
+
 For [single-file submission](docs/adapters.md#when-can-a-reviewer-submit-without-a-prompt),
 the coordinator chooses the file at launch, before a round exists. The
 instance ID and tool arguments bind the choice to that process. A handoff
@@ -267,9 +272,10 @@ intent, uncertainty and a block.
   out. A Core notification or idle terminal cannot establish completion.
   Recovery by UUID skips new dispatch preparation. A repeat dispatch with
   a changed role, slot or handoff digest conflicts with the existing record.
-- **During a wait**, a live instance reporting `blocked` after the terminal
-  read can return `cliBlocked: true`. The collector checks identity before
-  and after the read and checks disk again for a late receipt. The hint
+- **During a wait**, a CLI prompt leaves the original deadline intact.
+  A failed send to a blocked CLI surfaces immediately after checking for
+  a receipt. The collector checks identity before and after reading the
+  terminal and checks disk again for a late reply. The `cliBlocked` hint
   lives only on the response. A worker's own blocked reply is persisted.
 - **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
   numeric slot and status. It prefers a definitive saved reply and otherwise
@@ -328,14 +334,28 @@ A transfer requests revocation, then waits for release. The writer watches
 `runtime.json` and checks ownership every second as a fallback. This controls
 input to a terminal. Separately, dispatch checks the file paths declared
 in each Builder handoff.
-Closing a viewer and stopping an agent are separate operations.
+The stop barrier serializes launches and dispatches. An attached writer
+checks the Advisor's own phase, execution, Core, instance and lease.
+Stopping a Builder or Reviewer cannot revoke the Advisor's input.
+A [worker view](src/session/worker-input.ts) on macOS or Linux can
+temporarily take input for an outstanding assignment. The coordinator
+binds it to a single view, worker instance and UUID. The worker cannot
+accept another assignment until input detaches. Other views keep observing.
+
+A GUI row represents the attached view even when the provider publishes
+no activity. The session list reports the input lease separately from
+process liveness. Live status also checks the physical views.
 If the original GUI space disappears, the coordinator can rebind the
 session after verifying the new caller, the providers and the release
 of the previous writer. A live or ambiguous space keeps its binding.
 
 ## Who runs verification?
 
-The Advisor requests verification by candidate ID. The [writable view](src/control/verification.ts)
+The Advisor requests verification by candidate ID. Missing input returns
+`undelivered`. An unclaimed request expires after 15 seconds. Neither case
+opens an approval prompt. Once claimed, the request records when user input
+is needed, and only check evidence proves success.
+The [writable view](src/control/verification.ts)
 resolves the checks from the approved plan and launches short-lived child
 processes independently of the Builder. No push or CI service is required.
 The coordinator retains any restrictions imposed by its own launch environment.

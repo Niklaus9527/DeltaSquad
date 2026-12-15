@@ -120,10 +120,12 @@ Decide this **before the first Builder dispatch**. Each assignment records
 the declared provider at dispatch. Editing the plan later cannot fill in
 missing declarations for earlier Builders on the same worktree.
 
-A live, verified prewarmed slot can be reused without overrides. Supplying
-a dispatch override resolves any omitted fields from the session defaults.
-The resulting role and worktree must still match the approved plan.
-See the [CLI reference](cli.md) for details.
+Dispatch uses the approved role and worktree by default. A matching
+prewarmed worker stays in place. If an idle worker conflicts with the
+plan, the Advisor can prepare a handoff for a free slot. Explicit overrides
+use the session defaults for omitted fields and must still match the plan.
+For custom commands and manifest adapters, explicitly pass changed settings
+when starting a new worker. See [worker overrides](cli.md#worker-overrides).
 
 ## Locate settings and state
 

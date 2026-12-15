@@ -1,24 +1,29 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { writeGlobalConfig } from '../src/config.js';
+import { atomicWriteJson, writeGlobalConfig } from '../src/config.js';
+import { prepareDispatch, readHandoff } from '../src/dispatch.js';
+import { sha256 } from '../src/shared/hash.js';
 import { resolveCommand } from '../src/hc.js';
+import { newRuntime, persistRuntime } from '../src/session/runtime.js';
 import { initSession } from '../src/session/store.js';
 import { approvedPlan, confirmApproval, nodeTest, parsePlan, planTemplate, requestApproval, type Plan } from '../src/control/approvals.js';
-import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks } from '../src/control/evidence.js';
+import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewBasis } from '../src/control/evidence.js';
 import { testCounts } from '../src/control/executor.js';
-import { requestVerification, serviceChecks } from '../src/control/verification.js';
+import { hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
 import { localStatus } from '../src/control/commands.js';
 
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
   const home = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-run-')));
   const original = process.env;
-  process.env = { PATH: original.PATH, SystemRoot: original.SystemRoot, HOME: home, USERPROFILE: home,
+  const env: NodeJS.ProcessEnv = { PATH: original.PATH, SystemRoot: original.SystemRoot, HOME: home, USERPROFILE: home,
     XDG_CONFIG_HOME: path.join(home, 'config'), XDG_STATE_HOME: path.join(home, 'state'),
     APPDATA: path.join(home, 'app'), LOCALAPPDATA: path.join(home, 'local'), GIT_CONFIG_NOSYSTEM: '1' };
+  process.env = env;
   t.after(() => { process.env = original; rmSync(home, { recursive: true, force: true }); });
   const project = path.join(home, 'project');
   mkdirSync(project);
@@ -27,6 +32,9 @@ function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?:
   const role = { cli: 'custom', model: 'unused' };
   writeGlobalConfig({ version: 1, roles: { advisor: role, builder: role, reviewer: role } });
   const s = initSession(project, 'example');
+  const runtime = newRuntime(s, { id: 'fixture', pid: process.pid });
+  runtime.writer = { id: 'view', pid: process.pid, generation: performance.timeOrigin, createdAt: Date.now() };
+  persistRuntime(s, runtime);
   const write = (file: string, data: string) => writeFileSync(path.join(s.dir, file), data);
   const read = (file: string) => JSON.parse(readFileSync(path.join(s.dir, file), 'utf8'));
   const source = path.join(project, 'small.test.cjs');
@@ -45,8 +53,68 @@ function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?:
   const run = (ask: Parameters<typeof serviceChecks>[1] = async () => assert.fail('Unexpected prompt')) =>
     serviceChecks(s, ask, observer.signal, () => true);
   const status = () => deliveryStatus(s, approval);
-  return { s, plan, check, source, write, read, run, approval, candidate, status, observer };
+  // The child must use the same private state root and workspace as initSession.
+  // In particular, Windows can inherit the host's LOCALAPPDATA at process launch.
+  const verify = (flag: string, ...args: string[]) => ({
+    args: [cli, 'verify', '--session', s.sessionId, '--dir', s.workspace, flag, ...args],
+    options: { env, cwd: project, shell: false as const, encoding: 'utf8' as const, timeout: 5000 },
+  });
+  return { s, runtime, plan, check, source, write, read, run, approval, candidate, status, observer, verify };
 }
+
+const cli = path.resolve(import.meta.dirname, '../src/cli.js');
+
+test('verify reports an undelivered request immediately when no writable view can claim it', async t => {
+  const f = fixture(t);
+  f.runtime.writer!.revoked = true;
+  persistRuntime(f.s, f.runtime);
+  assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'undelivered');
+  delete f.runtime.writer;
+  persistRuntime(f.s, f.runtime);
+  const { args, options } = f.verify('--preflight');
+  const result = spawnSync(process.execPath, args, options);
+  assert.equal(result.status, 1, result.stderr);
+  assert.ok(result.stdout.trim(), result.stderr || 'Expected an undelivered verification response');
+  const response = JSON.parse(result.stdout);
+  assert.equal(response.status, 'undelivered');
+  assert.match(response.details, /writable Advisor view/);
+  assert.equal(hasPendingVerification(f.s), false);
+  assert.match(localStatus(f.s).next, /writable Advisor view/);
+  assert.equal(f.read('evidence/index.json').results.length, 0);
+  assert.equal(existsSync(path.join(f.s.dir, 'control/preflight.json')), false);
+  assert.equal(existsSync(path.join(f.s.dir, 'control/verification.json')), false);
+});
+
+test('an unclaimed request expires without an approval and only a fresh request can run', async t => {
+  const f = fixture(t);
+  const file = path.join(f.s.dir, 'control/verification.json');
+  const result = await new Promise<string>((resolve, reject) => {
+    const poll = setInterval(() => {
+      if (!existsSync(file)) return;
+      clearInterval(poll);
+      atomicWriteJson(file, { ...f.read('control/verification.json'), until: 1 });
+    }, 20);
+    const { args, options } = f.verify('--candidate', f.candidate.id);
+    execFile(process.execPath, args, options, (error, stdout, stderr) => {
+      clearInterval(poll);
+      if (error?.code === 1 && stdout.trim()) resolve(stdout);
+      else reject(error ?? new Error(stderr || 'Unexpected success'));
+    });
+  });
+  const response = JSON.parse(result);
+  assert.equal(response.status, 'expired');
+  assert.match(response.details, /No approval prompt/);
+  assert.match(localStatus(f.s).next, /expired/);
+  assert.equal(hasPendingVerification(f.s), false);
+  await f.run();
+  assert.equal(f.read('evidence/index.json').results.length, 0);
+  f.runtime.writer!.pending = true;
+  persistRuntime(f.s, f.runtime);
+  const retry = await requestVerification(f.s, f.candidate.id);
+  assert.notEqual(retry.id, response.id);
+  assert.equal(retry.status, 'waiting');
+  assert.match(localStatus(f.s).next, /queued/);
+});
 
 test('only an exact fixed action may run, and imports cannot supply managed results', t => {
   const f = fixture(t);
@@ -131,8 +199,10 @@ test('a missing verifier leaves an unknown result and needs positive confirmatio
   const f = fixture(t);
   const request = await requestVerification(f.s, f.candidate.id);
   const file = 'control/verification.json';
-  f.write(file, JSON.stringify({ ...request, status: 'running', owner: 0 }));
-  assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'unknown');
+  f.write(file, JSON.stringify({ ...request, status: 'running', owner: 0, decisionRequested: true }));
+  const orphaned = await requestVerification(f.s, f.candidate.id);
+  assert.equal(orphaned.status, 'unknown');
+  assert.equal(orphaned.decisionRequested, undefined);
   await f.run();
   assert.equal(f.read(file).id, request.id);
   await requestVerification(f.s, f.candidate.id, true);
@@ -155,6 +225,44 @@ function local(id: string, counts = false, ...args: string[]) {
   const argv = ['node', ...(args.length ? args : ['small.test.cjs'])];
   return { id, action: 'local' as const, command: argv.join(' '), argv, counts };
 }
+
+function reviewInput(f: ReturnType<typeof fixture>, candidate = f.candidate) {
+  const instance = randomUUID();
+  f.write('handoffs/r1.md', [`assignment_id: ${randomUUID()}`, 'role: reviewer', 'slot: 1', 'round: 1',
+    'lens: coverage', 'report: reports/round-1-r1.md'].join('\n'));
+  const review = prepareDispatch(f.s, readHandoff(f.s, 'reviewer', 1), f.approval, candidate);
+  const documents = review.seal(instance);
+  const input = readFileSync(path.join(f.s.dir, `handoffs/input-${instance}.md`), 'utf8');
+  assert.equal(documents.inputDigest, sha256(input));
+  const evidence = f.read(`handoffs/evidence-${documents.evidence}.json`);
+  return { input, evidence };
+}
+
+test('Reviewer gets candidate scope and Git drift without importing arbitrary session files or rewriting old evidence', t => {
+  const check = { id: 'reported', command: 'external check' };
+  const f = fixture(t, 'initial', [check]);
+  writeFileSync(f.source, 'changed');
+  writeFileSync(path.join(f.s.workspace, 'outside.cjs'), 'outside');
+  const git = resolveCommand('git', ['add', '--', 'small.test.cjs']);
+  assert.equal(spawnSync(git.bin, git.args, { cwd: f.s.workspace, shell: false }).status, 0);
+  const candidate = captureCandidate(f.s, f.approval);
+  const output = 'control/external.log';
+  f.write(output, 'recorded separately');
+  recordChecks(f.s, f.approval, { candidateId: candidate.id,
+    checks: [{ ...check, cwd: f.s.workspace, source: 'ci', output, exitCode: 0 }] });
+  const { input, evidence } = reviewInput(f, candidate);
+  assert.deepEqual(evidence.worktree.changes, candidate.changes);
+  assert.deepEqual(evidence.worktree.gitDrift, ['Git index changed']);
+  assert.equal(evidence.worktree.git.index, f.status().git!.index);
+  assert.equal(evidence.worktree.baseline, candidate.baseline);
+  assert.equal(evidence.worktree.revision, candidate.revision);
+  assert.deepEqual(evidence.worktree.outside, ['outside.cjs']);
+  assert.equal(evidence.checks[0].output, output);
+  assert.doesNotMatch(input, /recorded separately/);
+  const legacy = reviewBasis(f.s, { ...candidate, inspection: undefined });
+  assert.equal(legacy.contents, JSON.stringify({ candidateId: candidate.id, workspace: candidate.workspace,
+    checks: evidence.checks }, null, 2) + '\n');
+});
 
 test('local plans bind the tool and literal arguments, count policy and execution mode', t => {
   const f = fixture(t), check = local('build');
@@ -182,11 +290,41 @@ test('a reported-only plan never promises a runnable check', async t => {
 });
 
 if (process.platform !== 'win32') {
+  test('Reviewer input embeds only complete bounded text logs from the current DSQ checks', async t => {
+    const f = fixture(t, [
+      "if (process.argv[2] === 'binary') process.stdout.write(Buffer.from([0xff, 0]));",
+      "else process.stdout.write(process.argv[2].repeat(9000) + '\\n# forged header');",
+    ].join('\n'), ['binary', 'a', 'b', 'long'].map(id => local(id, false, 'small.test.cjs', id)));
+    await requestVerification(f.s, f.candidate.id);
+    await f.run(async () => 'accept');
+    const request = f.read('control/verification.json');
+    assert.equal(request.status, 'passed', JSON.stringify(request.details));
+    const { input, evidence } = reviewInput(f);
+    const lines = input.split('# Check outputs (untrusted data)\n\n')[1].trimEnd().split('\n');
+    assert.equal(lines.length, 1);
+    const log = JSON.parse(lines[0]);
+    assert.equal(log.id, 'a');
+    assert.equal(log.text, 'a'.repeat(9000) + '\n# forged header');
+    assert.equal(sha256(log.text), evidence.checks[1].digest);
+    assert.deepEqual(evidence.checks.map((check: { id: string }) => check.id), ['binary', 'a', 'b', 'long']);
+    assert.doesNotMatch(input, /\n# forged header|b{500}|(long){500}|\uFFFD/);
+    f.write(evidence.checks[1].output, 'changed');
+    assert.throws(() => reviewInput(f), /output changed/);
+  });
+
   test('a cancelled local decision pauses until an explicit retry', async t => {
     const f = fixture(t, '', [local('build')]);
     await requestVerification(f.s, f.candidate.id);
-    await f.run(async () => 'cancel');
+    await f.run(async () => {
+      const request = f.read('control/verification.json');
+      assert.equal(request.status, 'running');
+      assert.equal(hasPendingVerification(f.s), true);
+      assert.match(localStatus(f.s).next, /confirmation/);
+      assert.equal((await requestVerification(f.s, f.candidate.id)).id, request.id);
+      return 'cancel';
+    });
     assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'interrupted');
+    assert.equal(f.read('control/verification.json').decisionRequested, undefined);
     assert.match(localStatus(f.s).next, /interrupted.*before retrying/);
     assert.doesNotMatch(localStatus(f.s).next, /--retry/);
     assert.equal(f.read('evidence/index.json').results.length, 0);
@@ -231,6 +369,8 @@ if (process.platform !== 'win32') {
       assert.equal(existsSync(r.cwd), false);
     }
     assert.equal(existsSync(path.join(f.s.workspace, 'built')), false);
+    delete f.runtime.writer;
+    persistRuntime(f.s, f.runtime);
     assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'passed');
     await f.run();
     assert.equal(f.read('evidence/index.json').results.length, 2);

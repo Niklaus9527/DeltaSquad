@@ -50,7 +50,7 @@ export interface RolePolicy {
   sessionDir: string;
   reportDir: string;
   reportDraft?: string;
-  /** Opt in to the fixed Advisor drafts or a Builder's own read-only input. */
+  /** Opt in to the fixed Advisor drafts or a worker's own read-only input. */
   fileRuleInstance?: string;
 }
 export interface BuildRequest extends RolePolicy {

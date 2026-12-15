@@ -5,7 +5,7 @@ import { atomicWriteText, canonicalWorkspace, configDir, resolveAssetsDir, ROLE_
 import { getAdapter, buildAdapterCommand, launchDirectory, type BuiltCommand } from '../adapters/index.js';
 import { HcClient, workerName, isTerminalNotFound, type Terminal, closeView } from '../hc.js';
 import { modelFingerprint, sha256 } from '../shared/hash.js';
-import { advisorDrafts, builderInputPath, draftPath, handoffPath } from '../shared/assignment-paths.js';
+import { advisorDrafts, workerInputPath, draftPath, handoffPath } from '../shared/assignment-paths.js';
 import { localPath } from '../control/candidate.js';
 import { appendEvent, effectiveRoles, isLive } from './store.js';
 import { listRuntime, prepareTransition, providerKey, inspectProvider, terminalProof, tryTerminalIdentity, tryTerminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider } from './runtime.js';
@@ -49,16 +49,16 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   const reportDraft = role === 'reviewer' && adapter.canUseRoleFiles && matching?.reportDraft
     ? roleFile(session, draftPath(matching.instance)) : undefined;
   if (reportDraft && provider?.phase === 'running' && !existsSync(reportDraft)) throw new Error('Missing Reviewer draft');
-  const fileRuleInstance = role !== 'reviewer' && matching?.sessionFiles === 'rules' ? matching.instance : undefined;
-  const builderInput = role === 'builder' && matching?.sessionFiles
-    ? roleFile(session, builderInputPath(matching.instance)) : undefined;
+  const fileRuleInstance = matching?.sessionFiles === 'rules' ? matching.instance : undefined;
+  const workerInput = role !== 'advisor' && matching?.sessionFiles
+    ? roleFile(session, workerInputPath(matching.instance)) : undefined;
   const access: RolePolicy = { role, writeScope: ROLE_DEFS[role].writeScope, sessionDir: session.dir, reportDir, reportDraft, fileRuleInstance };
   const policy = adapter.toolPolicy?.(access);
   // An empty grant list must not match older processes whose identity omitted grants.
   if (policy) identity.push(...(policy.length ? policy : ['[]']));
-  if (builderInput && !policy) identity.push(builderInput);
+  if (workerInput && !fileRuleInstance) identity.push(workerInput);
   const selection = sha256(JSON.stringify(identity));
-  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection, access, policy, builderInput };
+  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection, access, policy, workerInput };
 }
 
 export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: string, env = process.env, overrides: Partial<WorkerOptions> = {}): BuiltCommand {
@@ -66,7 +66,7 @@ export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: str
   return roleCommand(session, role, resolved, overrides.slot ?? 1, dsqCommand, env);
 }
 
-function roleCommand(session: Session, role: RoleId, { selected, adapter, workspace, access, builderInput }: ReturnType<typeof resolveRole>,
+function roleCommand(session: Session, role: RoleId, { selected, adapter, workspace, access, workerInput }: ReturnType<typeof resolveRole>,
   slot: number, dsqCommand: string, env = process.env): BuiltCommand {
   if (!dsqCommand.trim()) throw new Error('A runnable command entrypoint is required');
   const contract = roleContract(role, env);
@@ -75,7 +75,7 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
   const prompt = [
     contract.text, `Workspace: ${workspace}`, `Session: ${session.sessionId}`, `Session directory: ${session.dir}`,
     `Report directory: ${reportDir}`, `Role: ${role}`, `CLI: ${selected.cli} (${selected.isolation})`,
-    ...(builderInput ? [`Assignment input: ${builderInput}`] : []),
+    ...(workerInput ? [`Assignment input: ${workerInput}`] : []),
     ...(reportDraft ? [`Submission file: ${reportDraft}`,
       'On each dispatch replace only this file with the complete report. DSQ publishes it to the report path.'] : []),
     handoff ? `Slot: ${slot}\nHandoff path: ${handoff}` : `DeltaSquad command: ${dsqCommand}`, '',
@@ -123,8 +123,7 @@ function acceptReview(session: Session, task: Assignment): string | undefined {
     return;
   }
   try {
-    sealReport(session, { id, slot, report, candidateId, approvalId, round, lens, documents, digest,
-      draftInstance: provider?.reportDraft ? provider.instance : undefined });
+    sealReport(session, { id, slot, report, candidateId, approvalId, round, lens, documents, digest, provider });
   } catch (error) {
     if (!provider?.reportDraft) throw error;
     // A bad submission can be corrected in place. Do not wedge explicit stop.
@@ -191,14 +190,17 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
       cliBlocked = after.live && after.terminal.status === 'blocked';
       return output;
     }));
-  if (!reply && !final && !absent && !cliBlocked) return { task: prior, stopWaiting: false };
+  // A permission prompt can clear while the same dispatch is waiting.
+  // Only a receipt, loss of the original terminal or the deadline ends that wait.
+  if (!reply && !final && !absent) {
+    return { task: cliBlocked ? { ...prior, cliBlocked: true as const } : prior, stopWaiting: false };
+  }
   const task = await updateRuntime<DispatchResult>(session, hc, async runtime => {
     const task = runtime.assignments[id];
     if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
       || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
     if (!pending(task)) return task;
-    // A live CLI observation can shorten this wait, never complete a task.
-    if (reply || final || absent) applyReceipt(session, task, reply, absent);
+    applyReceipt(session, task, reply, absent);
     const current = runtime.providers[key];
     if (cliBlocked && (task.state === 'intent' || task.state === 'dispatch_unknown') && runtime.core === snapshot.core
       && current?.phase === 'running' && current.instance === provider.instance && current.address === provider.address) {
@@ -263,7 +265,8 @@ async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, 
   };
   await finalize(0);
 }
-export async function reconcileRole(session: Session, role: RoleId, slot: number, options: WorkerOptions, hc: RuntimeHc = new HcClient(options.env)): Promise<Terminal> {
+export async function reconcileRole(session: Session, role: RoleId, slot: number, options: WorkerOptions & { preserveLive?: boolean },
+  hc: RuntimeHc = new HcClient(options.env)): Promise<Terminal> {
   const key = providerKey(role, slot);
   return withStateLock(slotLock(session, key), async () => {
     const state = await updateRuntime(session, hc, async runtime => runtime);
@@ -282,6 +285,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       return true;
     };
     if (record?.phase === 'stopping') {
+      if (options.preserveLive) throw new Error(`Complete the stop of ${key} before dispatching new work.`);
       await finishProviderStop(session, hc, key);
       record = undefined;
     }
@@ -306,11 +310,14 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       let terminal: Terminal | undefined;
       try { terminal = await verifyProvider(session, hc, state, key, record, true); }
       catch (error) { if (!isTerminalNotFound(error)) throw error; }
-      if (terminal && isLive(terminal) && record.cli === selected.cli && record.model === model && record.cwd === cwd
-        && (record.workspace ?? record.cwd) === workspace) {
-        if (role === 'advisor' && record.sessionFiles) checkAdvisorDrafts(session);
-        if (record.selection === resolved.selection || (!record.selection && role === 'advisor' && !resolved.policy)) return terminal;
-        if (role === 'advisor') throw new Error('Advisor permissions changed. Attach to the existing session or explicitly stop it before restarting.');
+      if (terminal && isLive(terminal)) {
+        if (record.cli === selected.cli && record.model === model && record.cwd === cwd && (record.workspace ?? record.cwd) === workspace) {
+          if (role === 'advisor' && record.sessionFiles) checkAdvisorDrafts(session);
+          if (record.selection === resolved.selection || (!record.selection && role === 'advisor' && !resolved.policy)) return terminal;
+          if (role === 'advisor') throw new Error('Advisor permissions changed. Attach to the existing session or explicitly stop it before restarting.');
+        }
+        // Another caller can prewarm this slot between dispatch preflight and the slot lock.
+        if (options.preserveLive) throw new Error(`Worker ${key} changed before startup. Check the slot against the approved plan.`);
       }
       await finishProviderStop(session, hc, key);
       record = undefined;
@@ -325,9 +332,9 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       } else {
         record = { address: '', instance: randomUUID(), cli: selected.cli, model, cwd, workspace, phase: 'starting' };
         if (await canUseFiles()) {
+          record.sessionFiles = 'rules';
           if (role === 'reviewer') record.reportDraft = true;
-          else record.sessionFiles = 'rules';
-        } else if (role === 'builder' && realpathSync(session.dir) === session.dir) {
+        } else if (role !== 'advisor' && realpathSync(session.dir) === session.dir) {
           record.sessionFiles = 'input-only';
         }
         resolved = resolveRole(session, role, options, record);
@@ -347,7 +354,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     if (role !== 'advisor' && !parent?.address) throw new Error('A managed Advisor is required before worker startup');
     if (parent) await verifyProvider(session, hc, state, 'advisor/1', parent);
     if (record.reportDraft) roleFile(session, draftPath(record.instance), true);
-    if (record.sessionFiles && role === 'builder') roleFile(session, builderInputPath(record.instance), true);
+    if (record.sessionFiles && role !== 'advisor') roleFile(session, workerInputPath(record.instance), true);
     if (record.sessionFiles && role === 'advisor') checkAdvisorDrafts(session);
     const built = roleCommand(session, role, resolved, slot, options.dsqCommand, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');

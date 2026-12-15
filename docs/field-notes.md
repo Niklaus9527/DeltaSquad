@@ -40,7 +40,8 @@ you learn something new. Track elapsed time separately.
 - Elapsed time, waiting time, model usage and verified cost if available
 - Repeated explanations, terminal switches, worker takeovers, prompts to continue
 - External help, manual reruns, copied results, duplicate dispatches
-- Extra permission decisions and what happened after a refusal
+- Extra prompts by role and cause (workspace trust, file tool, command,
+  DSQ verification or unknown), whether a prompt appeared, outcome
 - Rework after seven days, minutes and reopened defects
 - Would I choose this workflow again for a similar task? Why?
 - One change to try next, and the observation that would justify keeping it
@@ -56,6 +57,7 @@ running version. Focus on one question at a time.
 | v0.9.0 | After a break or a change of plan, which decisions survived? What work was repeated or delivered twice? |
 | v0.10.0 | Which assumption changed after review? Count manual relays, extra tool prompts and takeovers separately from human decisions. Did a serious defect escape review? |
 | v0.11.0 | Could you reopen a task with `dsq`? During an update, did the active roles keep working? Record both versions and any lost, duplicated or manually recovered work. |
+| v0.11.1 | After a worker stopped, could you send a message and see the next decision in the same Advisor view? Separate time spent on dispatch, model work, permissions, checks and review retries when observable. |
 
 For comparisons, use similar tasks with the same acceptance checks, starting
 context, model capabilities and budget. Count time spent clarifying the

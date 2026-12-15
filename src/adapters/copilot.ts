@@ -6,8 +6,7 @@ function toolPolicy(req: RolePolicy) {
   const files = roleFiles(req);
   if (!files.length && req.role !== 'reviewer') return;
   // --add-dir also trusts skills and agents in that directory.
-  const tool = req.role === 'builder' ? 'read' : 'write';
-  return files.map(file => `--allow-tool=${tool}(${file})`);
+  return files.map(({ file, access }) => `--allow-tool=${access}(${file})`);
 }
 export const copilot: Adapter = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',

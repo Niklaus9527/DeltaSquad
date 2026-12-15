@@ -6,12 +6,14 @@ import { HcClient, HcError, isTerminalNotFound, type Terminal } from './hc.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
 import { dispatchScope, prepareDispatch, readHandoff } from './dispatch.js';
+import { handoffPath } from './shared/assignment-paths.js';
+import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { appendEvent, isLive } from './session/store.js';
-import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider } from './session/runtime.js';
+import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider, workerInputActive } from './session/runtime.js';
 import { collectTaskReceipt, reconcileRole, resolveRole } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
-import type { AttachOptions, DispatchResult, ProviderRecord, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
+import type { AttachOptions, DispatchResult, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
 
 export type * from './session/types.js';
 export * from './session/store.js';
@@ -23,31 +25,54 @@ type DispatchOptions = (AttachOptions | WorkerOptions) & {
   preflight?: (role: WorkerRole, selection: RoleConfig) => Promise<void>;
 };
 
-function verifyTarget(session: Session, role: WorkerRole, plan: Plan, provider: ProviderRecord, env = process.env) {
-  const expected = resolveRole(session, role, { ...plan.roles[role], cwd: plan.workspace, env }, provider);
-  if (provider.cli !== expected.selected.cli || provider.model !== expected.model || provider.selection !== expected.selection
-    || provider.workspace !== plan.workspace || provider.cwd !== expected.cwd) {
-    throw new Error('Worker instance differs from the approved role or worktree. Check the prewarmed slot and plan.json.');
+function verifyTarget(session: Session, role: WorkerRole, key: string, runtime: Runtime, expected: ReturnType<typeof resolveRole>) {
+  const provider = runtime.providers[key];
+  const difference = provider.cli !== expected.selected.cli ? `expected CLI ${expected.selected.cli}` : provider.model !== expected.model ? 'model'
+    : provider.workspace !== expected.workspace || provider.cwd !== expected.cwd ? 'worktree'
+    : provider.selection !== expected.selection ? 'launch policy' : undefined;
+  if (!difference) return;
+  // The UUID, handoff and report bind the slot. Suggest a free one without moving any work.
+  const message = `Worker instance differs from the approved role or worktree (${key}, ${difference}).`;
+  const busy = new Set(Object.values(runtime.assignments).filter(pending).map(a => providerKey(a.role, a.slot)));
+  if (busy.has(key)) throw new Error(`${message} Resolve its outstanding assignment first.`);
+  for (let slot = 1; isSlotNumber(slot); slot++) {
+    const alternate = providerKey(role, slot);
+    const file = handoffPath(role, slot);
+    if (runtime.providers[alternate] || busy.has(alternate) || existsSync(path.join(session.dir, file))) continue;
+    const report = role === 'reviewer' ? ` and a fresh report ending in -r${slot}.md` : '';
+    throw new Error(`${message} Prepare ${file} with slot: ${slot}${report}. Dispatch with --role ${role} --slot ${slot}.`);
   }
+  throw new Error(`${message} Check existing slots and handoffs before reusing one.`);
 }
 
 async function resolveWorker(session: Session, role: WorkerRole, key: string, options: WorkerOptions,
-  plan: Plan, runtime: Runtime, hc: RuntimeHc): Promise<Terminal | undefined> {
+  plan: Plan, runtime: Runtime, hc: RuntimeHc) {
+  const { cli, model } = plan.roles[role];
+  const launch = { ...options, cli, model, cwd: plan.workspace, preserveLive: true };
+  const override = options.cwd !== undefined || options.cli !== undefined || options.model !== undefined;
   const prior = runtime.providers[key];
-  if (options.cwd === undefined && options.cli === undefined && options.model === undefined && prior?.phase === 'running') {
+  let worker: Terminal | undefined;
+  if (prior?.phase === 'running') {
     try {
-      const worker = await verifyProvider(session, hc, runtime, key, prior, true);
-      if (isLive(worker)) {
-        verifyTarget(session, role, plan, prior, options.env);
-        return worker;
-      }
+      const row = await verifyProvider(session, hc, runtime, key, prior, true);
+      if (isLive(row)) worker = row;
     } catch (error) { if (!isTerminalNotFound(error)) throw error; }
   }
-  // Any override selects a fresh combination based on the session defaults.
-  const { selected, workspace } = resolveRole(session, role, options);
-  if (workspace !== plan.workspace || selected.cli !== plan.roles[role].cli || selected.model !== plan.roles[role].model) {
+  // Partial overrides still inherit session defaults. With no flags, follow the approved plan.
+  const expected = resolveRole(session, role, override ? options : launch, worker ? prior : undefined);
+  if (expected.workspace !== plan.workspace || expected.selected.cli !== cli || expected.selected.model !== model) {
     throw new Error('Effective worker configuration or worktree is outside the approved plan');
   }
+  if (worker) verifyTarget(session, role, key, runtime, expected);
+  else if (!override && (expected.adapter.commandModel || !expected.adapter.builtin)) {
+    // A command or manifest can interpret a model as a program or resolve a
+    // script relative to cwd. A plan fingerprint cannot select a new executable.
+    if (cli !== session.roles[role].cli || model !== session.roles[role].model) {
+      throw new Error('A different worker command requires explicit --model. Include --cli when changing adapters.');
+    }
+    if (expected.workspace !== session.workspace) throw new Error('A different command worktree requires explicit --cwd.');
+  }
+  return { worker, launch };
 }
 
 function existingTask(runtime: Runtime, handoff: ReturnType<typeof readHandoff>) {
@@ -81,7 +106,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const { workspace } = plan;
   dispatchScope(approval, handoff);
   const initial = await updateRuntime(session, hc, async runtime => runtime);
-  const worker = await resolveWorker(session, role, key, options, plan, initial, hc);
+  const { worker, launch } = await resolveWorker(session, role, key, options, plan, initial, hc);
   const commitReservation = await prepareTransition(session, hc);
   const reserve = () => commitReservation(async runtime => {
     if (runtime.core !== initial.core) throw new Error('Core changed before reservation');
@@ -90,6 +115,9 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     const fresh = recheckApproval('before reservation');
     const scope = dispatchScope(fresh, handoff);
     const tasks = Object.values(runtime.assignments);
+    if (runtime.providers[key] && workerInputActive(runtime, runtime.providers[key].instance)) {
+      throw new Error('Worker input is still attached. Wait for observation to resume before dispatching.');
+    }
     if (tasks.some(a => pending(a) && (providerKey(a.role, a.slot) === key
       || a.scope.some(file => scope.some(other => overlaps(file, other)))))) {
       throw new Error('Worker slot or Builder file scope is busy');
@@ -110,10 +138,9 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
 
   let deadline = 0;
   try {
-    // resolveWorker matched this selection to the live slot or explicit overrides.
-    // Probe only new assignments, outside the reservation and runtime locks.
-    await options.preflight?.(role, plan.roles[role]);
-    const provider = worker ?? await reconcileRole(session, role, slot, options, hc);
+    // A matching live generation has already launched. A catalog query only informs a new launch.
+    if (!worker) await options.preflight?.(role, plan.roles[role]);
+    const provider = worker ?? await reconcileRole(session, role, slot, launch, hc);
     const target = await prepareTransition(session, hc);
     const snapshot: Runtime = JSON.parse(readFileSync(runtimePath(session), 'utf8'));
     const selected = snapshot.providers[key];
@@ -128,7 +155,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
         || record.address !== provider.address || record.instance !== provider.labels.ds_instance) {
         throw new Error('Provider changed before dispatch intent');
       }
-      verifyTarget(session, role, plan, record, options.env);
+      verifyTarget(session, role, key, runtime, resolveRole(session, role, launch, record));
       const fresh = recheckApproval('during startup');
       if (role === 'builder') assertCanBuild(session, fresh);
       if (role === 'reviewer' && captureCandidate(session, fresh).id !== assignment.candidateId) {
@@ -145,7 +172,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     deadline = performance.now() + timeout;
     const [sent] = await Promise.all([
       hc.sendAssignment(provider.address, task.message),
-      'viewerArgv' in options && syncSessionViews(session, { ...options, reopenRole: key }, hc, false)
+      'viewerArgv' in options && syncSessionViews(session, { ...options, reopenRole: key }, hc)
         .catch(error => appendEvent(session, 'view_failed', { role, slot, message: String(error) })),
     ]);
     if (!sent.ok) throw new Error('Dispatch acknowledgement unavailable');
@@ -162,14 +189,18 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (!result) throw error;
     if (result.state !== 'dispatch_unknown') return result;
     if (options.noWait) throw error;
-    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now());
-    if (recovered.state === 'dispatch_unknown') throw error;
+    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now(), 'failed-send');
+    if (recovered.state === 'dispatch_unknown') {
+      if (recovered.cliBlocked) throw new Error(`${String(error)}. ${key} is blocked. Check --status ${id} before any further dispatch.`);
+      throw error;
+    }
     return recovered;
   }
   return recoverAssignment(session, id, hc, deadline - performance.now());
 }
 
-export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0): Promise<DispatchResult> {
+export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0,
+  mode: 'recover' | 'failed-send' = 'recover'): Promise<DispatchResult> {
   const deadline = performance.now() + timeoutMs;
   let interval = 1000;
   let useSignal = true;
@@ -179,6 +210,9 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
     try {
       const result = await readAssignment(session, id, hc, final);
       task = result.task;
+      // Core may have rejected delivery to an already blocked worker.
+      // An explicit status wait can still collect a late receipt by UUID.
+      if (mode === 'failed-send' && task.cliBlocked) return task;
       if (result.stopWaiting || final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
     } catch (error) {
       if (final || !(error instanceof HcError) || isTerminalNotFound(error)) throw error;

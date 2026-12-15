@@ -143,16 +143,22 @@ them. The Reviewer may start in `reports/`.
   Use `round: <N>`, `lens: <short focus>` and `report: reports/round-<N>-r<slot>.md`.
   Use a fresh path for each review. Ask for independent checks of related
   paths and regressions alongside the disposition of previous findings.
+  Point to the supplied worktree snapshot, check output and relevant source.
+  Ask for counterexamples and gaps. Avoid instructions to reconstruct Git
+  state, recompute hashes, rerun tests or launch scripts already covered by
+  evidence. Route missing runtime coverage through the approved checks.
 
 Run `dsq dispatch --session <id> --role <role> --slot <n>`. It records intent,
 binds the snapshots, sends once and waits for the original receipt. Never
-send a task directly to Core. Prewarming only starts a waiting Worker. Omitting
-all overrides can retain a verified live Worker's settings. If specifying
-any override, resolve the rest from session defaults. Use `--cwd <worktree>`
-for an alternate approved tree on both roles. Changing the CLI requires
-an explicit model. Verify the selected role and worktree match the plan.
+send a task directly to Core. Prewarming only starts a waiting Worker. Without
+overrides, dispatch follows the approved CLI, model and worktree.
+For a conflicting live Worker, preserve it. If the task has not been
+sent, use a free slot with its own matching handoff and report path.
+Explicit overrides inherit omitted fields from session defaults.
+When starting a custom command or a manifest adapter, pass changed
+`--model`, `--cli` and `--cwd` settings explicitly. A CLI change also needs `--model`.
 
-Use `--timeout <seconds>` or `--no-wait` when appropriate. After a timeout,
+Use the default wait for normal dispatch. After a timeout,
 lost response or nonblocking send, collect without re-dispatching with
 `dsq dispatch --session <id> --status <uuid> --timeout 60`. On a blocked
 reply, investigate the stated obstacle first. Avoid tight polling.
@@ -165,11 +171,14 @@ Use native file tools and known paths for routine inspection. Resolve
 routine choices within the existing authorization. Reuse current evidence
 and coordinate already authorized checks without asking the user again.
 An approved plan alone cannot authorize host execution.
-An online `cliBlocked: true` means Core observed a waiting CLI. The cause
-may be unknown. Check the role and slot, then look for an authorized way
-forward using existing evidence or tools. Keep the original UUID. If human
-action is necessary, explain the impact and options once. Never relay
-keystrokes to permission prompts or ask the user to reconstruct a receipt.
+The current wait continues through CLI prompts. Core notifications can be
+stale. Check the assignment before acting. If a wait expires with
+`cliBlocked: true`, check the role and slot. The cause may be unknown.
+Use existing evidence where possible. If input is needed, point once to
+the worker tab (`Ctrl+\` on macOS/Linux for temporary input). Continue
+collecting the original UUID with a timed status call. Do not require a
+separate chat confirmation, relay keystrokes to permission prompts or
+ask the user to reconstruct a receipt.
 
 For `gone` or `reused_address`, recovery returns immediately. Preserve all
 reservations, investigate the original work and obtain explicit user consent
@@ -188,8 +197,11 @@ limits for ignored files, submodules, external inputs and non-Git projects.
 
 Run `dsq verify --session <id> --candidate <hash>` once for managed checks.
 The writable view handles permission and records the results. On success,
-continue immediately. After a disconnect, repeat the command to check the
-original run. The first failure stops a local batch. Request `--retry` only
+continue immediately. `undelivered` and `expired` mean no prompt opened.
+Check the writable view and reconnect if needed, then repeat the original
+command. Never tell the user to approve a request that was not claimed.
+If execution already started, inspect its result before requesting another
+run. The first failure stops a local batch. Request `--retry` only
 after addressing the cause. It asks to repeat the batch from the beginning.
 Respect refusal. Never take over a Worker permission prompt. Complete other
 authorized checks and explain any missing permission and impact once.

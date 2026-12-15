@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { escapeTerminalText as clean } from '../shared/validation.js';
 
 type Choice = 'accept' | 'revise' | 'cancel';
-type Panel = { summary: string; details: string; accept?: string; decline?: string };
+type Panel = { summary: string; details: string; accept?: string; decline?: string; recovery?: string };
 export type Ask = (panel: Panel, valid?: () => boolean) => Promise<Choice>;
 
 export function requireHuman() {
@@ -130,9 +130,18 @@ export class ContinuityMenu {
   }
 }
 
-export async function showContinuityPanel(input: MenuInput, panel: { summary: string; details: string }, signal: AbortSignal,
+export async function showContinuityPanel(input: MenuInput, panel: Panel, signal: AbortSignal,
   valid: () => boolean = () => true): Promise<void> {
   await showMenu(panel, signal, valid, new ContinuityMenu(input));
+}
+
+export function workerInputMenu(input: MenuInput, signal: AbortSignal, worker: string, assignment: string, valid: () => boolean) {
+  return showMenu({
+    summary: `${worker} · observing\nCheck the prompt before responding. Ctrl+\\ ends control. Esc here detaches the view.`,
+    details: `Assignment ${assignment}\nTemporary input goes directly to the worker CLI. It ends when you detach or this assignment ends. The Advisor keeps its own input.`,
+    accept: 'Take temporary control', decline: 'Continue observing',
+    recovery: 'Reconnect to the session and open the worker view again.\r\n',
+  }, signal, valid, new DecisionMenu(input));
 }
 
 async function showMenu(panel: Panel, signal: AbortSignal, valid: () => boolean, menu: DecisionMenu | ContinuityMenu) {
@@ -143,13 +152,13 @@ async function showMenu(panel: Panel, signal: AbortSignal, valid: () => boolean,
     if (menu instanceof DecisionMenu && menu.paused) {
       output.write('\x1b[2J\x1b[HDecision paused. A paste may still be in progress.\r\n' +
         'If this persists, press Ctrl+C to leave the request undecided.\r\n' +
-        'In another terminal run dsq attach --write, then press Enter to continue.\r\n' +
-        'Ask the Advisor to reopen the request or retry the checks.\r\n');
+        (panel.recovery ?? ('In another terminal run dsq attach --write, then press Enter to continue.\r\n' +
+        'Ask the Advisor to reopen the request or retry the checks.\r\n')));
       return;
     }
     const { details, selected } = menu;
     const toggle = details ? 'Show summary' : 'View details';
-    const options = readOnly ? ['Continue to Advisor', toggle]
+    const options = readOnly ? [panel.accept ?? 'Continue to Advisor', toggle]
       : [panel.accept ?? 'Approve and continue', toggle, panel.decline ?? 'Return to discussion'];
     const lines = screenLines(details ? panel.details : panel.summary, (output.columns || 80) - 1);
     const size = Math.max(1, (output.rows || 24) - (readOnly ? 6 : 8));

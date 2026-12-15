@@ -44,6 +44,8 @@ either a name or `--all`. Without either, they select the latest session there.
 
 In `ls --json`, use `activity` to distinguish `live`, `stopped` and `unknown`.
 The legacy `live` flag is false for both stopped and unknown sessions.
+When the Advisor is live, `advisorInput` describes its input lease.
+Use `dsq status <session>` to check the actual connected view.
 A custom command appears as a `sha256-` fingerprint in the role's `model`
 field. Ordinary model IDs remain visible.
 
@@ -178,14 +180,19 @@ string for the CLI default where supported. See [adapters](adapters.md) for
 custom command syntax.
 
 An available CLI can still reject a model for the current account.
-Startup and resume check the session models. Worker startup and new
-dispatches check the effective selection, including overrides. An unlisted
-model triggers a warning when the CLI provides a live catalog. Recovery by
-UUID skips this check. Diagnostics never run inference or switch models.
+Startup and resume check the session models. New worker launches check the
+effective model against the CLI catalog when available. Dispatch to a
+verified live worker and receipt recovery skip the catalog lookup.
+Diagnostics never run inference or switch models.
 After changing an approved role, have the Advisor check the
 [plan](workflow.md#approve-the-design-and-plan) and request fresh approval.
 
 ## Advanced recovery
+
+`live` means Core still has a role process. `dsq ls` also shows the
+Advisor's input state. `dsq status feature-search` checks the corresponding
+views and lists terminal IDs. With disconnected input, attach to the
+existing session before asking for a local verification.
 
 `dsq attach feature-search` connects to an existing session. It observes
 when another view owns Advisor input. To transfer input, use
@@ -199,6 +206,11 @@ fails if none is live.
 The Advisor normally starts workers on first dispatch. These commands
 address individual Builder or Reviewer slots. Specify
 `--session` to avoid selecting the latest session by accident.
+
+Worker tabs normally observe. On macOS and Linux, press `Ctrl+\` in a
+worker tab for [temporary input](troubleshooting.md#a-worker-is-waiting-or-a-slot-is-busy)
+while awaiting its receipt. Only one DSQ view can control that worker.
+Changing Advisor input with `--write` is separate.
 
 | Command | Behavior |
 | --- | --- |
@@ -219,20 +231,21 @@ consecutive slots starting at 1. Workers wait for an explicit assignment.
 
 Both `worker start` and `dispatch` accept `--cli <id>`, `--model <model>` and
 `--cwd <path>`. An override affects the worker instance and leaves the saved
-session roles unchanged. A matching live instance can be reused. A change
-can replace an idle worker, while an unresolved assignment can block replacement.
+session roles unchanged. Dispatch reuses a matching live worker. A conflict
+leaves it untouched and suggests a free slot for the unsent task. Only
+`worker start` can deliberately replace an idle worker.
 
-- Omit **all three** overrides on dispatch to retain a verified live worker's
-  settings, including a separate working directory.
+- Omit **all three** overrides on dispatch to use the approved CLI, model
+  and worktree. When starting a custom command or a manifest adapter,
+  explicitly pass each changed setting. The model can name a program,
+  and the worktree can change where a relative script resolves.
 - Supply **any one** and DeltaSquad resolves the remaining settings from the
   session. For example, passing only `--model` can return a worker to the
   session workspace. Changing `--cli` requires `--model`.
 
-For a new assignment, the effective CLI, model and worktree must match
-`plan.json`, including any settings inherited from a waiting worker.
-`--dir` always locates the session. If you approve a separate worktree,
-pass its absolute path as `--cwd` on both Builder and Reviewer dispatches.
-Builder file paths resolve from that worktree. Depending on the
+Each assignment must match `plan.json`. `--dir` locates the session even
+when the approved worktree is elsewhere. Builder file paths resolve from
+that worktree. Depending on the
 [adapter](adapters.md#what-protects-the-review-workspace), the Reviewer
 process may start in the session's report directory.
 
@@ -288,10 +301,11 @@ to collect immediately, or add `--timeout <seconds>` to wait for the reply.
 Recovery needs no role and never sends another assignment. It checks saved
 receipts first. A missing or reused terminal ends the wait immediately,
 even with `--timeout`. The assignment stays reserved without a final receipt.
-Inspect the returned JSON `state` before acting on the result. An online
-wait can also return `cliBlocked: true` for a live CLI reported as blocked.
-This observation does not identify the cause. Retry `--status` with the
-original UUID. A worker's own `state: "blocked"` carries a separate reply.
+Inspect the returned JSON `state` before acting on the result. A timed
+wait continues through a CLI prompt. An immediate status check or expired
+wait can return `cliBlocked: true`. If sending failed while the CLI was
+blocked, check `--status` with the original UUID before deciding how to
+recover. A worker's own `state: "blocked"` carries a separate reply.
 An earlier UUID remains recoverable when documents or approvals change.
 See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 

@@ -12,11 +12,12 @@ export const dispatchPath = (id: string) => `handoffs/dispatch-${id}.md`;
 export const documentPath = (kind: 'requirements' | 'design', digest: string) => `handoffs/${kind}-${digest}.md`;
 export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.json`;
 
+// Keep the usual slot and one alternative available without a directory grant.
 export const advisorDrafts = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
-  handoffPath('builder', 1), handoffPath('reviewer', 1)] as const;
+  ...[1, 2].flatMap(slot => [handoffPath('builder', slot), handoffPath('reviewer', slot)])] as const;
 
-export function builderInputPath(instance: string): string {
-  if (!isUuid(instance)) throw new Error('Invalid Builder instance');
+export function workerInputPath(instance: string): string {
+  if (!isUuid(instance)) throw new Error('Invalid worker instance');
   return `handoffs/input-${instance}.md`;
 }
 
