@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { sha256 } from './shared/hash.js';
 import { roleIds } from './config.js';
 import { escapeTerminalText, isSlotNumber, isWorkspaceHash } from './shared/validation.js';
@@ -27,7 +27,13 @@ export function workerName(ws: string, session: string, role: string, slot: numb
   // Adjacent fixed-width hashes keep even reviewer slot 99 within 24 characters.
   return `${role}-${ws}${sha256(session).slice(0, 6)}-${slot}`;
 }
-export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
+function outsideProject(file: string, project: string) {
+  return [file, realpathSync(file)].every(candidate => {
+    const relative = path.relative(project, candidate);
+    return relative.startsWith('..' + path.sep) || path.isAbsolute(relative);
+  });
+}
+function locate(bin: string, env = process.env, platform = process.platform): { file: string; project?: string } | undefined {
   if (!bin || /[\0\r\n]/.test(bin)) return undefined;
   const win = platform === 'win32';
   const key = env.PATH !== undefined ? 'PATH' : Object.keys(env).find(k => k.toUpperCase() === 'PATH');
@@ -38,11 +44,22 @@ export function resolveExecutable(bin: string, env: NodeJS.ProcessEnv = process.
     try {
       if (statSync(candidate).isFile()) {
         accessSync(candidate, win ? constants.F_OK : constants.X_OK);
-        return candidate;
+        return { file: candidate };
       }
     } catch { /* next PATH candidate */ }
   }
-  return undefined;
+  // Some Advisor tools reset PATH before calling DSQ. Recover only the
+  // original Core client, never its siblings or a workspace executable.
+  const { DELTASQUAD_ROLE: role, DELTASQUAD_HC_BIN: client, DELTASQUAD_PROJECT_DIR: project } = env;
+  if (bin !== 'hc' || role !== 'advisor' || !client || !project || !path.isAbsolute(client)
+    || !path.isAbsolute(project) || !extensions.some(ext => path.basename(client) === 'hc' + ext)) return;
+  try {
+    const workspace = realpathSync(project);
+    if (outsideProject(client, workspace) && locate(client, env, platform)) return { file: client, project: workspace };
+  } catch { /* Missing or inaccessible client or project. */ }
+}
+export function resolveExecutable(bin: string, env = process.env, platform = process.platform) {
+  return locate(bin, env, platform)?.file;
 }
 export async function binaryCheck(bin: string, env = process.env) {
   const path = resolveExecutable(bin, env);
@@ -51,8 +68,9 @@ export async function binaryCheck(bin: string, env = process.env) {
 export function resolveCommand(bin: string, args: string[], opts: ProcessOptions = {}): { bin: string; args: string[] } {
   const platform = opts.platform ?? process.platform;
   const requested = opts.cwd && /[/\\]/.test(bin) && !path.isAbsolute(bin) ? path.resolve(opts.cwd, bin) : bin;
-  const found = resolveExecutable(requested, opts.env, platform);
-  if (!found) throw new Error(`Executable not found: ${bin}`);
+  const location = locate(requested, opts.env, platform);
+  if (!location) throw new Error(`Executable not found: ${bin}`);
+  const { file: found, project } = location;
   if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(found)) return { bin: found, args };
   const shim = readFileSync(found, 'utf8');
   const matches = [...shim.matchAll(/"((?:%dp0%|%~dp0)[^"\r\n]*\.(?:[cm]?js|exe))"\s+%\*\s*$/gim)];
@@ -62,7 +80,8 @@ export function resolveCommand(bin: string, args: string[], opts: ProcessOptions
   }
   const target = path.resolve(path.dirname(found), ...targets[0].split(/[/\\]/));
   if (!statSync(target).isFile()) throw new Error(`Missing shim target: ${target}`);
-  const runtime = resolveExecutable('node', opts.env, platform) || process.execPath;
+  if (project && !outsideProject(target, project)) throw new Error('Refusing a project-local hc shim target');
+  const runtime = project ? process.execPath : resolveExecutable('node', opts.env, platform) || process.execPath;
   if (/\.(?:cmd|bat)$/i.test(runtime)) throw new Error(`Unsupported Node runtime wrapper: ${runtime}`);
   return /\.[cm]?js$/i.test(target) ? { bin: runtime, args: [target, ...args] } : { bin: target, args };
 }
@@ -277,6 +296,10 @@ export class HcClient {
     const inheritedPathKey = Object.keys(this.env).find(key => key.toUpperCase() === 'PATH');
     const builtPathKey = Object.keys(input.env).find(key => key.toUpperCase() === 'PATH');
     const childEnv: Record<string, string> = { ...input.env };
+    if (childEnv.DELTASQUAD_ROLE === 'advisor') {
+      const client = resolveExecutable('hc', this.env);
+      if (client) childEnv.DELTASQUAD_HC_BIN = client;
+    }
     const childPath = builtPathKey ? input.env[builtPathKey] : inheritedPathKey ? this.env[inheritedPathKey] : undefined;
     if (childPath !== undefined) {
       for (const key of Object.keys(childEnv).filter(key => key.toUpperCase() === 'PATH')) delete childEnv[key];
@@ -486,9 +509,10 @@ export async function createView(context: Frontend, input: { label: string; argv
   return { context, tab: pane.tab_id, pane: pane.pane_id, terminal: pane.terminal_id,
     marker: input.marker, managed: true, argv, processId };
 }
-export async function getView(view: ViewRecord, env = process.env): Promise<boolean> {
+export async function getView(view: ViewRecord, env = process.env, expectedLabel?: string): Promise<boolean> {
   if (view.context.kind === 'gui') {
     const tab = guiTabs(await frontendCall(view.context, ['ls'], env)).find(tab => tab.id === view.tab && tab.space === view.context.container);
+    if (expectedLabel !== undefined && (tab?.name !== expectedLabel || tab.terminals?.length !== 1)) return false;
     if (!tab?.terminals?.some((terminal: UiObject) => terminal.pane === view.pane && terminal.terminal === view.terminal)) return false;
     const terminal = await new HcClient(env).getTerminal(view.terminal);
     const foreground = terminal.foreground as { pid?: number; argv?: string[] } | undefined;
@@ -506,8 +530,8 @@ export async function getView(view: ViewRecord, env = process.env): Promise<bool
     throw error;
   }
 }
-export async function renameView(view: ViewRecord, label: string, env = process.env): Promise<void> {
-  if (!await getView(view, env)) throw new Error('View ownership changed before rename');
+export async function renameView(view: ViewRecord, label: string, env = process.env, expectedLabel?: string): Promise<void> {
+  if (!await getView(view, env, expectedLabel)) throw new Error('View ownership changed before rename');
   if (view.context.kind === 'gui') await frontendCall(view.context, ['do', 'tab.rename', JSON.stringify({ id: view.tab, name: label })], env);
   else await frontendCall(view.context, ['pane', 'report-metadata', view.pane, '--source', `${view.marker}-display`,
     '--applies-to-source', view.marker, '--display-agent', label, '--seq', String(Date.now())], env);
@@ -521,7 +545,8 @@ export async function closeView(view: ViewRecord, env = process.env): Promise<vo
 // One report source spans the recovery panel, attachment and any temporary
 // detach for a human decision. Only the outer viewer releases that source.
 export async function startViewerReporting(target: ViewerTarget, frontend: Frontend | undefined,
-  use: (controller: AbortController, attach: (signal: AbortSignal) => Promise<number>) => Promise<number>, observe = true): Promise<number> {
+  use: (controller: AbortController, attach: (signal: AbortSignal) => Promise<number>) => Promise<number>,
+  observe = true, guiStatus?: (state: string) => void): Promise<number> {
   const controller = new AbortController();
   const hc = new HcClient();
   const targetCore = target.core.split('/pid-')[0];
@@ -533,19 +558,27 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
   let failed = false;
   let active = true;
   const verify = async () => {
+    let terminal: Terminal;
     try {
-      const terminal = await hc.getTerminal(target.address);
-      if (terminal.labels.ds_instance !== target.instance) throw new Error('Viewer provider instance mismatch');
-      return terminal;
+      terminal = await hc.getTerminal(target.address);
     } catch (error) {
+      // Retry one transport outage against the same Core. Mixed output,
+      // malformed replies and identity failures must never trigger a retry.
+      if (!(error instanceof HcError)) throw error;
+      const { stderr, stdout } = error.result;
+      const streams = [stderr, stdout].filter(s => s.trim());
+      if (streams.length !== 1 || errorKinds(streams, target.address)[0] !== 'unavailable') throw error;
       if ((await hc.coreIdentity()).id !== targetCore) throw new Error('Viewer core identity changed');
-      throw error;
+      terminal = await hc.getTerminal(target.address);
     }
+    if (terminal.labels.ds_instance !== target.instance) throw new Error('Viewer provider instance mismatch');
+    return terminal;
   };
   const report = async () => {
     const terminal = await verify();
     if (!active) return;
     const state = terminal.status || 'unknown';
+    if (context?.kind !== 'tui') guiStatus?.(state);
     if (state === previous) return;
     previous = state;
     if (context?.kind === 'tui') {
@@ -554,10 +587,11 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
         '--agent', 'dsq', '--state', ['idle', 'working', 'blocked'].includes(lifecycle) ? lifecycle : 'unknown', '--seq', String(++seq)]);
       if (target.label && seq === 1) await frontendCall(context, ['pane', 'report-metadata', context.caller,
         '--source', `${source}-display`, '--applies-to-source', source, '--display-agent', target.label, '--seq', String(Date.now())]);
-    } else if (['idle', 'working', 'done', 'blocked', 'error'].includes(state)) {
-      process.stdout.write(`\x1b]7501;state=${state}:app=dsq-view\x1b\\`);
     } else {
-      process.stdout.write('\x1b]7501;state=clear\x1b\\\r\nDSQ viewer: provider status is unknown. This GUI cannot list unknown-status providers in Agents.\r\n');
+      // The GUI row belongs to the connected viewer. Some CLIs never
+      // publish their activity. Keep the view reachable in that case.
+      const display = ['idle', 'working', 'done', 'blocked', 'error'].includes(state) ? state : 'idle';
+      process.stdout.write(`\x1b]7501;state=${display}:app=dsq-view\x1b\\`);
     }
   };
   let reporting: Promise<void> | undefined;
@@ -584,6 +618,7 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
     active = false;
     clearInterval(timer);
     await reporting;
+    if (context?.kind === 'gui') process.stdout.write('\x1b]7501;state=clear\x1b\\');
     if (context?.kind === 'tui' && seq) await frontendCall(context, ['pane', 'release-agent', context.caller,
       '--source', source, '--agent', 'dsq', '--seq', String(++seq)]).catch(() => {});
   }

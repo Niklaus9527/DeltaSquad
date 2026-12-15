@@ -3,7 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -45,6 +46,7 @@ let coreTouched = false;
 let crossCoreTouched = false;
 let tuiTouched = false;
 let guiProcess;
+let inputDispatch;
 let parserRoot;
 let productionHc;
 let approvals;
@@ -143,6 +145,11 @@ async function attachGui(target, count = 1) {
   dsq(target.directory, ['attach', 'login'], { HC_TERMINAL_ID: created.terminal });
   await waitUntil(() => guiRows(created.space).length === count, 'GUI Advisor role row');
 }
+function verifyView(directory) {
+  const probe = JSON.parse(dsq(directory, ['verify', '--session', 'login', '--preflight']));
+  assert.equal(probe.status, 'available');
+  return probe.id;
+}
 function approve(directory) {
   const docs = { '01-requirements.md': '# Isolated requirements fixture\n', '02-design.md': '# Isolated design fixture\n' };
   const dest = sessionDir(directory);
@@ -157,10 +164,7 @@ function approve(directory) {
     plan.checks.push({ id: 'unit', action, command });
   }
   writeFileSync(path.join(dest, 'plan.json'), JSON.stringify(plan));
-  if (process.platform === 'darwin') {
-    const probe = JSON.parse(dsq(directory, ['verify', '--session', 'login', '--preflight']));
-    assert.equal(probe.status, 'available');
-  }
+  if (process.platform === 'darwin') verifyView(directory);
   for (const gate of ['1', '2']) {
     const request = JSON.parse(dsq(directory, ['request-approval', '--session', 'login', '--gate', gate, '--json']));
     assert.equal(request.approved, false);
@@ -171,15 +175,90 @@ function approve(directory) {
     assert.ok(decision.approved);
   }
 }
-function handoff(directory, role, slot) {
+function handoff(directory, role, slot, note = '') {
   const id = randomUUID();
   const fields = role === 'builder' ? `files: ["slot-${slot}.txt"]\n` : `round: 1\nlens: behavior\nreport: reports/round-1-r${slot}.md\n`;
   writeFileSync(path.join(sessionDir(directory), 'handoffs', `${role === 'builder' ? 'b' : 'r'}${slot}.md`),
-    `assignment_id: ${id}\nrole: ${role}\nslot: ${slot}\n${fields}\nReturn this task's unique assignment marker.\n`);
+    `assignment_id: ${id}\nrole: ${role}\nslot: ${slot}\n${fields}\nReturn this task's unique assignment marker.\n${note}`);
+  return id;
+}
+// Only the disposable echo process accepts this nonce. No CLI or Gate
+// permission prompt is part of the input transfer test.
+async function testWorkerInput(target, provider) {
+  const { directory } = target;
+  const id = handoff(directory, 'builder', 1, 'QA_INPUT');
+  const before = runtime(directory);
+  const kind = gui ? 'gui' : 'tui';
+  const [key, binding] = Object.entries(before.views).find(([, view]) =>
+    view.frontend.kind === kind && view.provider.instance === provider.instance && !view.closed);
+  const { terminal, pane } = binding.view;
+  const screen = () => gui ? execute('hc', ['read', terminal])
+    : execute('herdr', ['--session', name, 'pane', 'read', pane, '--source', 'visible', '--raw']);
+  const press = key => gui ? execute('hc', ['keys', terminal, key]) : tui(['pane', 'send-keys', pane, key]);
+  const current = () => runtime(directory).views[key];
+  const owner = () => runtime(directory).workerInputs?.[provider.instance];
+  inputDispatch = promisify(execFile)(process.execPath, [cli, 'dispatch', '--dir', directory,
+    '--session', 'login', '--role', 'builder', '--slot', '1', '--timeout', '60'],
+  { env, shell: false, timeout: 75000 }).catch(error => ({ error }));
+  await waitUntil(() => screen().includes('WAITING FOR TEST MARKER'), 'Worker awaiting test input');
+  assert.match(dsq(directory, ['status', 'login']), /activity blocked.*input options/);
+  const tabHas = text => guiRows(target.space).some(row => row.terminal === terminal && row.label.includes(text));
+  if (gui) await waitUntil(() => tabHas('Builder 1 · Ctrl+\\ input · Blocked'), 'GUI worker input hint');
+  press('ctrl+\\');
+  await waitUntil(() => screen().includes('Take temporary control'), 'Input options in the worker view');
+  assert.equal(owner(), undefined);
+  if (gui) appDo('agent.focus', { terminal });
+  await new Promise(resolve => setTimeout(resolve, 350));
+  if (gui) execute('herdr-app', ['shot', path.join(evidence, 'input-options.png')]);
+  press('down');
+  await waitUntil(() => screen().includes('▸ Take temporary control'), 'Temporary control selection');
+  press('enter');
+  await waitUntil(() => owner()?.assignment === id && screen().includes('WAITING FOR TEST MARKER'), 'Worker input active');
+  assert.equal(owner().view, key);
+  assert.deepEqual(runtime(directory).writer, before.writer);
+  passed('worker-temporary-control', { kind, id });
+  if (gui) {
+    const other = Object.values(before.views).find(view => view.frontend.kind === 'tui'
+      && view.provider.instance === provider.instance && !view.closed).view;
+    tui(['pane', 'send-keys', other.pane, 'ctrl+\\']);
+    await waitUntil(() => execute('herdr', ['--session', name, 'pane', 'read', other.pane, '--source', 'visible', '--raw'])
+      .includes('already has input'), 'Concurrent observer sees the current owner');
+    assert.equal(owner().view, key);
+    await new Promise(resolve => setTimeout(resolve, 350));
+    tui(['pane', 'send-keys', other.pane, 'enter']);
+    passed('worker-exclusive-across-frontends', id);
+  }
+  // Core refuses to send text to a blocked terminal. Let the fixture
+  // return to ordinary input before testing its data path.
+  writeFileSync(path.join(sessionDir(directory), 'resume-probe'), id);
+  await waitUntil(() => screen().includes('READING TEST MARKER'), 'Ready for ordinary input');
+  if (gui) {
+    await waitUntil(() => tabHas('Ctrl+\\ observe · Activity unknown'), 'GUI distinguishes missing activity from idle');
+    assert.match(dsq(directory, ['status', 'login']), /activity unknown.*input options/);
+    passed('worker-missing-activity-hint', id);
+  }
+  const marker = JSON.stringify({ probe: id });
+  if (gui) execute('hc', ['send', terminal, marker]);
+  else { tui(['pane', 'send-text', pane, marker]); press('enter'); }
+  const reply = await inputDispatch;
+  if (reply.error) throw reply.error;
+  const task = JSON.parse(reply.stdout);
+  assert.equal(task.id, id);
+  assert.equal(task.state, 'completed');
+  await waitUntil(() => !owner() && screen().includes('MARK builder/1 ' + id), 'Worker returns to observation');
+  const probe = randomUUID();
+  execute('hc', ['send', provider.address, JSON.stringify({ writer_probe: probe })]);
+  await waitUntil(() => screen().includes('WRITER_MARK ' + probe), 'Fresh output reaches the same observer');
+  if (gui) await waitUntil(() => guiRows(target.space).some(row =>
+    row.terminal === terminal && row.label === binding.target.label), 'Original GUI label restored');
+  assert.ok(current().target.observe && !current().closed);
+  assert.deepEqual(runtime(directory).writer, before.writer);
+  passed('worker-receipt-resumes-observation', { kind, id });
   return id;
 }
 async function dispatch(target, role, slot, count) {
   const id = handoff(target.directory, role, slot);
+  const started = performance.now();
   const assignment = JSON.parse(dsq(target.directory, ['dispatch', '--session', 'login', '--role', role, '--slot', String(slot)]));
   assert.equal(assignment.id, id);
   assert.equal(assignment.state, 'completed');
@@ -195,7 +274,7 @@ async function dispatch(target, role, slot, count) {
   const views = Object.values(state.views).filter(view => view.role === role && view.slot === slot);
   assert.ok(views.every(view => view.target.address === provider.address && view.target.instance === provider.instance));
   save(`dispatch-${role}-${slot}.json`, { assignment, tui: agentRows(target.workspace), gui: gui ? guiRows(target.space) : [], provider, views });
-  passed(`dispatch-${role}-${slot}`, { id, provider: provider.address, tui: count, gui: gui ? count : undefined });
+  passed(`dispatch-${role}-${slot}`, { id, elapsedMs: Math.round(performance.now() - started), provider: provider.address, tui: count, gui: gui ? count : undefined });
   return { id, provider };
 }
 
@@ -224,11 +303,29 @@ const dir = process.env.DELTASQUAD_SESSION_DIR;
 const snapshot = name => readFileSync(path.join(dir, name), 'utf8');
 const hash = text => createHash('sha256').update(text).digest('hex');
 const status = s => process.stdout.write('\\x1b]7501;state=' + s + ':app=dsq-test\\x1b\\\\');
-status('idle');
+// The Advisor intentionally never advertises a provider status.
+if (role !== 'advisor') status('idle');
+let pending;
 console.log('READY ' + role + '/' + slot);
 createInterface({ input: process.stdin }).on('line', line => {
   try {
-    const task = JSON.parse(line);
+    let task = JSON.parse(line);
+    if (pending && task.probe === pending.assignment_id) {
+      task = pending;
+      pending = undefined;
+    } else if (task.assignment_id && snapshot(task.handoff).includes('QA_INPUT')) {
+      pending = task;
+      console.log('WAITING FOR TEST MARKER');
+      status('blocked');
+      const timer = setInterval(() => {
+        try { if (snapshot('resume-probe') !== pending.assignment_id) return; }
+        catch { return; }
+        clearInterval(timer);
+        status('clear');
+        console.log('READING TEST MARKER');
+      }, 100);
+      return;
+    }
     if (task.writer_probe) { console.log('WRITER_MARK ' + task.writer_probe); return; }
     if (!task.assignment_id) return;
     status('working');
@@ -283,6 +380,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   approve(project);
   const b1 = await dispatch(target, 'builder', 1, 2);
   await dispatch(target, 'builder', 2, 3);
+  if (process.platform !== 'win32') b1.id = await testWorkerInput(target, b1.provider);
   const candidate = JSON.parse(dsq(project, ['candidate', '--session', 'login']));
   const beforeReview = JSON.parse(dsq(project, ['status', 'login', '--json'])).delivery;
   assert.equal(beforeReview.ready, false, 'Unrecorded test evidence must prevent delivery');
@@ -411,6 +509,20 @@ createInterface({ input: process.stdin }).on('line', line => {
   assert.equal(JSON.parse(execute('hc', ['get', '--json', advisor.address])).pid, advisorBefore.pid);
   const former = tui(['pane', 'get', target.pane]).result.pane;
   assert.equal(former.pane_id, target.pane, 'The original borrowed pane survives takeover');
+  async function probeWriter(terminal = writerView.view.terminal) {
+    const probe = randomUUID();
+    const input = JSON.stringify({ writer_probe: probe });
+    if (gui) execute('hc', ['send', terminal, input]);
+    else {
+      tui(['pane', 'send-text', writePane, input]);
+      tui(['pane', 'send-keys', writePane, 'enter']);
+    }
+    await waitUntil(() => execute('hc', ['read', '--lines', '100', advisor.address]).includes(`WRITER_MARK ${probe}`), 'Input reaches the original Advisor');
+    return probe;
+  }
+  const otherAdvisor = runtime(secondProject).providers['advisor/1'];
+  const otherBefore = JSON.parse(execute('hc', ['get', '--json', otherAdvisor.address]));
+  const b2Before = JSON.parse(execute('hc', ['get', '--json', runtime(project).providers['builder/2'].address]));
   if (process.platform !== 'win32') {
     // Observe the real writable frontend without sending any approval input.
     const screen = () => gui ? execute('hc', ['read', writerView.view.terminal])
@@ -425,6 +537,26 @@ createInterface({ input: process.stdin }).on('line', line => {
     else tui(['pane', 'send-keys', writePane, 'enter']);
     await waitUntil(() => screen().includes('READY advisor/1'), 'Attached Advisor before approval');
     passed('writer-continuity-panel', { frontend: writerView.frontend.kind });
+    for (const role of ['reviewer', 'builder']) {
+      dsq(project, ['worker', 'stop', '--session', 'login', '--role', role, '--slot', '1']);
+      const state = runtime(project);
+      assert.equal(state.providers[role + '/1'], undefined);
+      assert.deepEqual(state.writer, newState.writer);
+      assert.deepEqual(state.views[state.writer.id].view, writerView.view);
+      const live = dsq(project, ['status', 'login']);
+      assert.match(live, /Advisor input: writable/);
+      if (gui) {
+        assert.ok(live.includes('GUI ' + writerView.view.terminal), live);
+        assert.equal(guiRows(target.space).filter(t => t.label.startsWith('α Advisor')).length, 1);
+      }
+      passed('writer-after-stop-' + role, { probe: await probeWriter(), terminal: writerView.view.terminal });
+    }
+    if (process.platform === 'darwin') {
+      const request = verifyView(project);
+      assert.equal(runtime(project).writer.pid, newState.writer.pid);
+      passed('verification-after-worker-stops', { request });
+    }
+    if (gui) appDo('agent.focus', { terminal: writerView.view.terminal });
     const request = spawn(process.execPath, [cli, 'request-approval', '--session', 'login', '--dir', project,
       '--gate', '3', '--wait', '--timeout', '5', '--json'], {
       env: { ...env, DELTASQUAD_ROLE: 'advisor' }, shell: false, stdio: ['ignore', 'pipe', 'pipe'],
@@ -435,6 +567,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const closed = once(request, 'close');
     await waitUntil(() => request.exitCode !== null || screen().includes('Approve and continue'), 'Approval panel');
     const visible = request.exitCode === null;
+    if (gui && visible) execute('herdr-app', ['shot', path.join(evidence, 'after-stops.png')]);
     const [code] = await closed;
     assert.equal(code, 1, error);
     const decision = JSON.parse(response);
@@ -448,19 +581,51 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(runtime(project).writer.pid, newState.writer.pid);
     passed('writable-approval-timeout', { frontend: writerView.frontend.kind, request: decision.id });
   }
-  const probe = randomUUID();
-  const input = JSON.stringify({ writer_probe: probe });
-  if (gui) execute('hc', ['send', writerView.view.terminal, input]);
-  else {
-    tui(['pane', 'send-text', writePane, input]);
-    tui(['pane', 'send-keys', writePane, 'enter']);
-  }
-  await waitUntil(() => execute('hc', ['read', '--lines', '100', advisor.address]).includes(`WRITER_MARK ${probe}`), 'Input reaches the original Advisor through the new writer');
+  const probe = await probeWriter();
   save('writer-transfer.json', { oldWriter, writer: newState.writer, viewer: writerView.view,
     provider: newState.providers['advisor/1'], originalPane: former, probe });
   passed('real-write-transfer', { from: 'tui', to: gui ? 'gui' : 'tui', provider: advisor.address, probe });
   if (gui) {
     const originalSpace = target.space;
+    const tab = writerView.view;
+    execute('hc', ['keys', tab.terminal, 'ctrl+\\']);
+    await waitUntil(() => !runtime(project).writer, 'Detached GUI releases input');
+    const tabs = () => app(['ls']).spaces.find(space => space.id === originalSpace).tabs;
+    await waitUntil(() => tabs().some(t => t.id === tab.tab && t.name === 'Detached · ' + tab.terminal),
+      'Only the original viewer retires its tab label');
+    assert.match(dsq(project, ['status', 'login']), /Advisor input: disconnected/);
+    if (process.platform === 'darwin') {
+      const file = path.join(sessionDir(project), 'control/preflight.json');
+      const previous = readFileSync(file, 'utf8');
+      assert.throws(() => verifyView(project), error =>
+        error.status === 1 && JSON.parse(error.stdout.toString()).status === 'undelivered');
+      assert.equal(readFileSync(file, 'utf8'), previous, 'No stale request queued for the next writer');
+      passed('disconnected-verification-not-queued', tab.terminal);
+    }
+    dsq(project, ['attach', 'login'], { HC_TERMINAL_ID: target.launcher });
+    await waitUntil(() => {
+      const { views, writer } = runtime(project);
+      const current = writer && views[writer.id]?.view;
+      return current?.context.kind === 'gui' && !writer.pending && current.terminal !== tab.terminal;
+    }, 'Same GUI space reconnects the original Advisor');
+    const again = runtime(project);
+    const connected = again.views[again.writer.id].view.terminal;
+    assert.equal(again.providers['advisor/1'].instance, advisor.instance);
+    // Claiming input precedes the first GUI status report. Observe both
+    // independently, then verify that no second Advisor remains.
+    await waitUntil(() => guiRows(originalSpace).some(row => row.terminal === connected && row.label.startsWith('α Advisor')),
+      'Reconnected Advisor visible in GUI Agents');
+    assert.equal(tabs().filter(t => t.name?.startsWith('α Advisor')).length, 1);
+    assert.equal(guiRows(originalSpace).filter(t => t.label.startsWith('α Advisor')).length, 1);
+    const screen = () => execute('hc', ['read', connected]);
+    await waitUntil(() => screen().includes('Continue to Advisor'), 'Reconnected Advisor recovery panel');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    execute('hc', ['keys', connected, 'enter']);
+    await waitUntil(() => screen().includes('READY advisor/1'), 'Reconnected Advisor ready');
+    const reply = await probeWriter(connected);
+    if (process.platform === 'darwin') verifyView(project);
+    assert.equal(runtime(project).writer.pid, again.writer.pid);
+    passed('GUI-detach-and-reattach', { from: tab.terminal, to: connected, pid: advisorBefore.pid, reply });
     appDo('space.close', { id: originalSpace, confirmed: true });
     await waitUntil(() => {
       const writer = runtime(project).writer;
@@ -468,11 +633,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       try { process.kill(writer.pid, 0); return false; }
       catch (error) { return error.code === 'ESRCH'; }
     }, 'Vanished GUI writer exits');
-    await attachGui(target, 4);
+    const survivors = runtime(project).providers;
+    await attachGui(target, Object.keys(survivors).length);
     assert.notEqual(target.space, originalSpace);
     const state = runtime(project);
     assert.equal(state.frontends.find(item => item.kind === 'gui').container, target.space);
-    assert.deepEqual(state.providers, original.providers);
+    assert.deepEqual(state.providers, survivors);
     assert.deepEqual(state.execution, original.execution);
     assert.equal(state.views[state.writer.id].frontend.container, target.space);
     passed('recover-vanished-GUI-space', { from: originalSpace, to: target.space });
@@ -507,10 +673,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(JSON.parse(execute('hc', ['get', '--json', advisor.address])).pid, advisorBefore.pid);
     passed('managed-writer-long-continuity-panel', { pane, pid: advisorBefore.pid });
   }
-  const otherAdvisor = runtime(secondProject).providers['advisor/1'];
-  const otherBefore = JSON.parse(execute('hc', ['get', '--json', otherAdvisor.address]));
-  const b2Before = JSON.parse(execute('hc', ['get', '--json', runtime(project).providers['builder/2'].address]));
-  dsq(project, ['worker', 'stop', '--session', 'login', '--role', 'builder', '--slot', '1']);
+  if (process.platform === 'win32') dsq(project, ['worker', 'stop', '--session', 'login', '--role', 'builder', '--slot', '1']);
   assert.equal(runtime(project).providers['builder/1'], undefined);
   assert.equal(JSON.parse(execute('hc', ['get', '--json', b2Before.address])).pid, b2Before.pid);
   assert.equal(JSON.parse(execute('hc', ['get', '--json', otherAdvisor.address])).pid, otherBefore.pid);
@@ -531,11 +694,18 @@ createInterface({ input: process.stdin }).on('line', line => {
     try { dsq(target.directory, ['stop', 'login', '--include-advisor']); cleanup.push({ directory: target.directory, stopped: true }); }
     catch (error) { cleanup.push({ directory: target.directory, error: String(error) }); process.exitCode = 1; }
   }
-  if (guiProcess) { try { appDo('app.quit', {}); } catch { guiProcess.kill('SIGTERM'); } }
+  // A failed interaction can leave a collector polling. Drain it before
+  // stopping Core so another status read cannot restart the private server.
+  await inputDispatch;
+  if (guiProcess) {
+    try { appDo('app.quit', {}); } catch { guiProcess.kill('SIGTERM'); }
+    try { await waitUntil(() => guiProcess.exitCode !== null || guiProcess.signalCode, 'Private GUI exit'); }
+    catch (error) { cleanup.push({ gui: String(error) }); process.exitCode = 1; }
+  }
   if (tuiTouched) { try { tui(['server', 'stop']); } catch (error) { cleanup.push({ tui: String(error) }); process.exitCode = 1; } }
   if (coreTouched) { try { execute('hc', ['server', 'stop']); } catch (error) { cleanup.push({ core: String(error) }); process.exitCode = 1; } }
   if (crossCoreTouched) { try { execute('hc', ['server', 'stop'], { HC_SESSION: `${name}-other`, HC_SOCKET: path.join(scratch, 'other.sock') }); } catch (error) { cleanup.push({ crossCore: String(error) }); process.exitCode = 1; } }
-  if (cleanup.some(item => item.error || item.tui || item.core || item.crossCore)) {
+  if (cleanup.some(item => item.error || item.gui || item.tui || item.core || item.crossCore)) {
     results.push({ test: 'owned-resource-cleanup', status: 'fail', detail: cleanup });
   }
   save('summary.json', { gui, packageVersion: JSON.parse(readFileSync(path.join(repository, 'package.json'), 'utf8')).version,

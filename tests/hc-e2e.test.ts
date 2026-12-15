@@ -58,6 +58,21 @@ test('safe Windows npm shims run Node directly and reject arbitrary batch comman
   assert.equal(existsSync(join(scratch, 'bad')), false);
 });
 
+test('Advisor fallback validates the target of a Windows hc shim outside the project', async () => {
+  const workspace = join(scratch, 'shim-project'), shim = join(scratch, 'hc.cmd');
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, 'client.cjs'), 'console.log("workspace")');
+  writeFileSync(shim, '@echo off\r\n"%_prog%" "%dp0%\\shim-project\\client.cjs" %*\r\n');
+  const nested = { ...env, PATH: '', PATHEXT: '.CMD', DELTASQUAD_ROLE: 'advisor',
+    DELTASQUAD_PROJECT_DIR: workspace, DELTASQUAD_HC_BIN: shim };
+  const result = await execSafe('hc', [], { env: nested, platform: 'win32' });
+  assert.equal(result.ok, false);
+  assert.equal(result.stdout, '');
+  writeFileSync(join(scratch, 'external.cjs'), 'console.log("external")');
+  writeFileSync(shim, '@echo off\r\n"%_prog%" "%dp0%\\external.cjs" %*\r\n');
+  assert.equal((await execSafe('hc', [], { env: nested, platform: 'win32' })).stdout.trim(), 'external');
+});
+
 test('execSafe preserves argv and returns structured process errors', async () => {
   const value = '$HOME `literal` ; | >';
   const result = await execSafe(process.execPath, ['-e', 'console.log(process.argv[1]);process.exit(7)', value]);
@@ -80,15 +95,31 @@ else if(a[0]==='run')console.log(JSON.stringify({address:'t-stub'}));`;
   assert.equal(listed.length, 1); assert.equal(listed[0].status, 'idle');
   assert.equal(listed[0].labels.ds_session, 'unit');
   assert.deepEqual(await stub.listTerminals({ ds_ws: 'ffffff' }, true), []);
-  const launched = await stub.runWorker({ name: 'unit-worker', cwd: scratch, labels: { ds_ws: 'abcdef' },
-    argv: [process.execPath, '-e', '0'], env: { LITERAL: 'a b="c"' } });
+  const project = join(scratch, 'advisor-workspace');
+  mkdirSync(project);
+  const launched = await stub.runWorker({ name: 'unit-worker', cwd: project, labels: { ds_ws: 'abcdef' },
+    argv: [process.execPath, '-e', '0'], env: { LITERAL: 'a b="c"', DELTASQUAD_ROLE: 'advisor', DELTASQUAD_PROJECT_DIR: project } });
   assert.equal(launched.address, 't-stub');
   const calls: string[][] = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   const run = calls.find(args => args[0] === 'run')!;
   assert.ok(run.includes('--outlive-parent'));
   const launch = run.slice(run.indexOf('--') + 1);
-  if (process.platform === 'win32') assert.equal(JSON.parse(launch[3]).LITERAL, 'a b="c"');
-  else assert.equal(launch[1], 'LITERAL=a b="c"');
+  const forwarded = process.platform === 'win32' ? JSON.parse(launch[3])
+    : Object.fromEntries(launch.slice(1, launch.indexOf(process.execPath)).map(item => {
+      const split = item.indexOf('=');
+      return [item.slice(0, split), item.slice(split + 1)];
+    }));
+  assert.equal(forwarded.LITERAL, 'a b="c"');
+  const nested = { ...env, ...forwarded, PATH: '' };
+  assert.equal(nested.DELTASQUAD_HC_BIN, resolveExecutable('hc', stub.env));
+  assert.equal((await new HcClient(nested).getTerminal('t-stub')).address, 't-stub');
+  assert.equal(resolveExecutable('hc.cjs', nested), undefined);
+  assert.equal(resolveExecutable('hc', { ...nested, DELTASQUAD_ROLE: 'builder' }), undefined);
+  assert.equal(resolveExecutable('hc', { ...nested, DELTASQUAD_PROJECT_DIR: scratch }), undefined);
+  assert.equal(resolveExecutable('hc', { ...nested, DELTASQUAD_HC_BIN: process.execPath }), undefined);
+  const selected = join(project, process.platform === 'win32' ? 'hc.exe' : 'hc');
+  writeFileSync(selected, 'alternate', { mode: 0o700 });
+  assert.equal(resolveExecutable('hc', { ...nested, PATH: project }), selected);
   await stub.killAndRemove('t-stub');
 });
 
@@ -149,20 +180,17 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   assert.equal(assignment.state, 'intent');
   const saved = async () => (await listRuntime(session, client))!.assignments[assignment.id];
   const beforeWait = await saved();
-  const waiting = await recoverAssignment(session, assignment.id, client, 10000);
-  assert.equal(waiting.cliBlocked, true);
-  assert.equal(waiting.state, 'intent');
-  assert.deepEqual(await saved(), beforeWait);
-  // Keep the blocked signal visible. A wrapped receipt must take precedence.
-  writeFileSync(join(scratch, 'continue'), '');
   const deadline = Date.now() + 10000;
-  // The terminal echoes "Emit DSQ_RESULT JSON." before the worker replies.
-  // Wait for the end of the fixture's JSON, even if the terminal wraps it.
-  while (!(await client.readOutput(drifted.address)).replace(/[\r\n]/g, '').includes('"status":"completed"}')) {
-    assert.ok(Date.now() < deadline, 'Fixture did not publish the wrapped reply');
+  while ((await client.getTerminal(drifted.address)).status !== 'blocked') {
+    assert.ok(Date.now() < deadline, 'Fixture did not enter the blocked state');
     await delay(50);
   }
-  const recovered = await recoverAssignment(session, assignment.id, client, 10000);
+  const waiting = recoverAssignment(session, assignment.id, client, 10000);
+  await delay(500);
+  assert.deepEqual(await saved(), beforeWait);
+  // The same wait must collect a wrapped reply, even if Core still reports blocked.
+  writeFileSync(join(scratch, 'continue'), '');
+  const recovered = await waiting;
   assert.equal(recovered.cliBlocked, undefined);
   assert.equal(recovered.state, 'completed', await client.readOutput(drifted.address));
   const other = initSession(scratch, 'other', {}, env);

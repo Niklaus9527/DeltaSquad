@@ -5,7 +5,7 @@ import { getAdapter, validateRoleConfig } from '../adapters/index.js';
 import { planTemplate, sessionDocumentTemplates } from '../control/approvals.js';
 import { modelFingerprint, sha256 } from '../shared/hash.js';
 import { isSlotText, isWorkspaceHash } from '../shared/validation.js';
-import { readRuntime, withSessionState } from './binding.js';
+import { advisorInput, readRuntime, withSessionState } from './binding.js';
 import type { Terminal } from '../hc.js';
 import type { Session, SessionRoles, RoleOverrides, RuntimeHc } from './types.js';
 
@@ -99,6 +99,7 @@ export function withCurrentSession<T>(session: Session, action: (current: Sessio
 }
 export interface SessionSummary extends Session {
   activity: 'live' | 'stopped' | 'unknown';
+  advisorInput?: ReturnType<typeof advisorInput>;
   live: boolean;
   liveRoles: string[];
 }
@@ -113,7 +114,8 @@ export function publicSessionSummary(summary: SessionSummary) {
     catch { /* A retained adapter may no longer be installed in the current build. */ }
     return [name, { cli, model: visible, isolation }] as const;
   });
-  return { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, activity, live, liveRoles, roles: Object.fromEntries(entries) };
+  return { version, sessionId, workspace, ws6, createdAt, updatedAt, dir, activity, live, liveRoles,
+    advisorInput: summary.advisorInput, roles: Object.fromEntries(entries) };
 }
 const newestFirst = (a: Session, b: Session) => b.updatedAt.localeCompare(a.updatedAt) || b.sessionId.localeCompare(a.sessionId);
 export function listStoredSessions(workspace = process.cwd(), env = process.env, options: { all?: boolean; strict?: 'latest' | 'batch' | 'update'; route?: boolean } = {}): Session[] {
@@ -172,6 +174,11 @@ export async function listSessions(workspace = process.cwd(), env = process.env,
           && (!row.labels.ds_project || row.labels.ds_project === sha256(canonicalWorkspace(summary.workspace))))
           .map(row => `${row.labels.ds_role}/${row.labels.ds_slot}`))].sort();
         summary.live = summary.liveRoles.length > 0;
+        if (summary.liveRoles.includes('advisor/1')) {
+          const advisor = runtime?.providers?.['advisor/1'];
+          summary.advisorInput = advisor?.phase === 'running' && advisor.instance && rows.some(t => t.address === advisor.address
+            && t.labels.ds_instance === advisor.instance && isLive(t)) ? advisorInput(runtime?.writer) : 'unknown';
+        }
         if (summary.live) summary.activity = 'live';
         else if (runtime && !runtime.stopping && !Object.keys(runtime.providers ?? {}).length) summary.activity = 'stopped';
       }

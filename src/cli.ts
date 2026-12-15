@@ -6,6 +6,7 @@ import path from 'node:path';
 import { isWorkerRole, roleIds, squadRoles, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
 import { HcClient, HcError, HcResponseError, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
 import { inspectProvider } from './session/runtime.js';
+import { hasWorkerView, observeWorker, workerTabHint } from './session/worker-input.js';
 import { readRuntime, withinSession, type Binding } from './session/binding.js';
 import { checkUpdate, prepareLaunch, resumeSession } from './session/continuity.js';
 import { currentInstallation, getInstallation, resolveBuild } from './installation.js';
@@ -13,7 +14,7 @@ import {
   resolveRole, loadSession, loadExistingSession, listStoredSessions,
   appendEvent, type RoleOverrides, type Runtime, type Session, type SessionSummary,
   reconcileRole, dispatchAssignment, recoverAssignment, listSessions, publicSessionSummary, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
-  roleDisplayLabel, verifiedAdvisorAddress,
+  advisorConnection, roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
@@ -36,7 +37,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.11.0');
+  .version('0.11.1');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -70,7 +71,7 @@ function printTerminals(terminals: Terminal[]) {
   console.log(JSON.stringify(rows, diagnosticField, 2));
 }
 
-async function probeLiveRoles(session: Session) {
+async function probeLiveRoles(session: Session, inspectViews = false) {
   const runtime = readRuntime(session);
   if (!runtime) return { lines: ['Activity: unknown · no runtime record'] };
   try {
@@ -97,19 +98,34 @@ async function probeLiveRoles(session: Session) {
       return { ...base, state: 'unavailable', error: coreDiagnostic(error), live: 'Core unavailable' };
     }
   }));
-  const lines = providers.map(provider => escapeTerminalText(`${provider.label} · ${provider.live}`));
+  const lines = providers.map(provider => {
+    const label = `${provider.label} · ${provider.live}`;
+    if (!('status' in provider) || provider.live !== 'live') return escapeTerminalText(label);
+    const activity = provider.status || 'unknown';
+    const help = ['blocked', 'unknown'].includes(activity) && process.platform !== 'win32' && hasWorkerView(runtime, provider.instance)
+      ? ' · Ctrl+\\ in the worker view for input options during a task' : '';
+    return escapeTerminalText(`${label} · activity ${activity}${help}`);
+  });
+  if (inspectViews && providers.some(p => p.role === 'advisor' && p.live === 'live')) {
+    const { input, views } = await advisorConnection(runtime);
+    lines.push(escapeTerminalText(`Advisor input: ${input} · View: ${views.join(', ') || 'none confirmed'}`));
+    if (input === 'disconnected') lines.push(`Reconnect with dsq attach ${session.sessionId} --write`);
+    if (input === 'unverified') lines.push(`Check the original view before transferring input with dsq attach ${session.sessionId} --write`);
+  }
   const activity = providers.some(p => p.live === 'live') ? 'live'
     : providers.some(p => p.live === 'Core unavailable' || p.live === 'identity mismatch') ? 'unknown' : 'stopped';
   return { lines: [`Activity: ${activity}`, ...lines], runtime: { ...runtime, providers } };
 }
 
-async function attachment(sessionDir: string, id: string, address: string, observe: boolean,
+async function attachment(session: Session, id: string, address: string, observe: boolean,
   run: (signal: AbortSignal) => Promise<number>, controller = new AbortController()): Promise<number> {
-  const expected: Runtime = JSON.parse(readFileSync(path.join(sessionDir, 'runtime.json'), 'utf8'));
-  if (observe && expected.views[id] && expected.views[id].role !== 'advisor') return run(controller.signal);
-  const metadata: Session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8'));
-  const session = loadSession(metadata.workspace, metadata.sessionId);
-  if (session.dir !== sessionDir || expected.providers['advisor/1']?.address !== address) throw new Error('Approval view session mismatch');
+  const sessionDir = session.dir;
+  const expected = readRuntime(session);
+  if (!expected) throw new Error('Missing view session');
+  if (observe && expected.views[id] && expected.views[id].role !== 'advisor') {
+    return observeWorker(session, id, expected, hc, controller.signal, run);
+  }
+  if (expected.providers['advisor/1']?.address !== address) throw new Error('Approval view session mismatch');
   const input = new MenuInput();
   const ownsInput = () => {
     try { return !controller.signal.aborted && isSessionWriter(sessionDir, id, expected); }
@@ -170,23 +186,31 @@ async function plainAttachment(session: Session, takeover = false): Promise<numb
   const lease = await claimSessionWriter(session, hc, undefined, takeover);
   try {
     const address = await verifiedAdvisorAddress(session, hc);
-    return await attachment(session.dir, lease.id, address, lease.observe, signal => hc.attach(address, lease.observe, signal));
+    return await attachment(session, lease.id, address, lease.observe, signal => hc.attach(address, lease.observe, signal));
   } finally {
     await releaseViewerTarget(session.dir, lease.id);
   }
 }
-async function viewAttachment(sessionDir: string, id: string, target: ViewerTarget, frontend?: Frontend): Promise<number> {
+async function viewAttachment(session: Session, id: string, target: ViewerTarget, frontend?: Frontend): Promise<number> {
+  // Release after the final input reader exits, before slow status cleanup.
+  // A failed initial probe also needs to return the reserved lease.
+  let released: Promise<void> | undefined;
+  const hint = target.observe && process.platform !== 'win32' ? workerTabHint(session, id) : undefined;
+  const release = () => released ??= (async () => {
+    await hint?.close();
+    await releaseViewerTarget(session.dir, id);
+  })();
   try {
     return await startViewerReporting(target, frontend, (controller, attach) =>
-      attachment(sessionDir, id, target.address, target.observe ?? true, attach, controller));
+      attachment(session, id, target.address, target.observe ?? true, attach, controller).finally(release), true, hint?.update);
   } finally {
-    await releaseViewerTarget(sessionDir, id);
+    await release();
   }
 }
 async function attachAdvisor(session: Session, address: string | undefined, write = false): Promise<void> {
   const attached = await attachSession(session, { dsqCommand: invocation(), viewerArgv, env: process.env, write }, hc);
   if (attached?.target) {
-    process.exitCode = await viewAttachment(session.dir, attached.target.marker!.replace(/^dsq-/, ''), attached.target, attached.frontend);
+    process.exitCode = await viewAttachment(session, attached.target.marker!.replace(/^dsq-/, ''), attached.target, attached.frontend);
   } else if (!attached) {
     if (!address) throw new Error('No live Advisor to attach');
     process.exitCode = await plainAttachment(session, write);
@@ -214,7 +238,8 @@ function sessionTools(session: Session): string {
   return roleIds.map(role => session.roles[role].cli).join('/');
 }
 function activityLabel(session: SessionSummary): string {
-  return session.live ? `live (${session.liveRoles.join(', ')})` : session.activity ?? 'unknown';
+  const input = session.advisorInput ? ' · input ' + session.advisorInput : '';
+  return session.live ? `live (${session.liveRoles.join(', ')})${input}` : session.activity ?? 'unknown';
 }
 
 function sessionHint(session: SessionSummary): string {
@@ -403,7 +428,11 @@ async function openViewer(sessionDir: string, id: string) {
   // Viewers are launched with the exact pinned entrypoint, never a PATH alias.
   const binding = { dir: sessionDir, execution: readRuntime({ dir: sessionDir, workspace: session.workspace })?.execution };
   if ((await runtimeApi(binding)).launch !== launch) throw new Error('Viewer build changed. Reconnect to the session.');
-  return withinSession(binding, async () => viewAttachment(sessionDir, id, await readViewerTarget(sessionDir, id)));
+  return withinSession(binding, async () => {
+    const loaded = loadSession(session.workspace, session.sessionId);
+    if (loaded.dir !== sessionDir) throw new Error('View session mismatch');
+    return viewAttachment(loaded, id, await readViewerTarget(sessionDir, id));
+  });
 }
 program.command('_view <sessionDir> <binding>', { hidden: true })
   .action(async (sessionDir: string, binding: string) => {
@@ -484,7 +513,7 @@ program.command('status [session]')
         console.log(escapeTerminalText(`DSQ running: ${running} · installed: ${installedVersion()}`));
       }
       if (options.local) continue;
-      const live = await probeLiveRoles(session);
+      const live = await probeLiveRoles(session, true);
       console.log('Live (Core)\n' + live.lines.join('\n'));
       if (live.mismatch) throw new Error('Core identity mismatch. Connect to the original Core.');
       if (live.runtime && !live.runtime.stopping && live.runtime.providers.length && live.runtime.providers.every(row =>

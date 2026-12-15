@@ -38,30 +38,30 @@ Markdown cannot grant tools.
 
 | Role | Routine work | Optional file rules in agy, Claude Code and Copilot |
 | --- | --- | --- |
-| Advisor | Read supplied paths directly and reuse the current status | Write the three numbered drafts, `plan.json`, `handoffs/b1.md` and `handoffs/r1.md` |
+| Advisor | Read supplied paths directly and reuse the current status | Write the three numbered drafts, `plan.json`, the Builder and Reviewer handoffs for slots 1 and 2 |
 | Builder | Read one input per assignment and check the exact dispatched files before editing | Read only its instance's input file through the added rule |
-| Reviewer | Check named snapshots and report findings | Write one submission file per instance |
+| Reviewer | Read one input with the handoff, documents and evidence manifest, then check the raw logs and code | Read its own input and write one submission file per instance |
 
 The coordinator verifies the inputs when dispatching and collecting work.
 An oversized Builder file list keeps the original pre-edit hash check.
 Prewarming grants no extra source writes. A Builder may still need the
-CLI's permission for edits or commands. Additional slots use the CLI's
+CLI's permission for edits or commands. Handoff slots above 2 use the CLI's
 defaults for their handoff drafts. No role can approve a human gate.
 
 For agy, the session option [overrides CLI settings](https://antigravity.google/docs/settings/?tab=cli).
 If you already have an allow list, Advisor and Builder keep it and omit
-the optional grants. A Builder can still read the combined input with
-its existing permissions. Custom tools receive the role guidance through
-`{PROMPT}` and use their own flags. DeltaSquad never guesses a permission mode.
+the optional grants. The [Reviewer](#when-can-a-reviewer-submit-without-a-prompt)
+uses its own scoped list when supported. Custom tools receive role
+guidance through `{PROMPT}` and use their own flags.
 
 ### What protects the review workspace?
 
 | Adapter | Declared isolation | Reviewer launch behavior |
 | --- | --- | --- |
-| `agy` | `soft-policy` | Requires plan mode. Requests a session rule for one file when supported. |
+| `agy` | `soft-policy` | Requires plan mode. Requests exact file permissions when supported. |
 | `codex` | `os-sandbox` | Passes `-C` with the report directory, requests workspace writes and disables sandbox network access. |
 | `claude` | `tool-policy` | Requests reads, specific Git commands and an [Edit rule](https://code.claude.com/docs/en/permissions#read-and-edit) for edits and writes to the submission file. Disallows NotebookEdit. |
-| `copilot` | `tool-policy` | Requests `write` for the instance's submission file without adding a trusted directory. |
+| `copilot` | `tool-policy` | Requests `read` for the instance's input and `write` for its submission file without adding a trusted directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
 New [Codex](https://developers.openai.com/codex/cli/reference/) Builders and Reviewers use `-a never`. They should report a
@@ -89,8 +89,9 @@ also trusts skills and agents, so DeltaSquad leaves it off.
 Changing the model or installing a CLI update does not by itself disable
 submission. For `agy`, a new Reviewer checks `--help` for plan mode and
 [`--settings`](https://antigravity.google/docs/settings/?tab=cli).
-The session rule replaces this process's allow list with one `write_file`
-target. It grants no shell commands. The CLI must support plan mode even
+The session rule replaces this process's allow list with `read_file` for
+its input and `write_file` for its submission. It grants no shell commands.
+The CLI must support plan mode even
 when the optional session rule is unavailable. Advisor and Builder only
 need the settings switch for their optional rules.
 

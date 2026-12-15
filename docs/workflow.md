@@ -94,9 +94,10 @@ you explicitly choose different ones.
 }
 ```
 
-- **Workspace and scope.** Use the canonical Git worktree root. If the
-  session started in a subdirectory, pass that root to `dispatch --cwd`
-  for both workers. A nested repository needs its own plan. List
+- **Workspace and scope.** Use the canonical Git worktree root. With no
+  overrides, built-in model adapters use that approved root even if the
+  session started in a subdirectory. When starting a custom command or a
+  manifest adapter in a different worktree, pass `--cwd` explicitly. A nested repository needs its own plan. List
   each file to edit or create relative to that root. Avoid directories,
   globs, duplicate paths and link aliases. For a different worktree, check
   the [worker overrides](cli.md#worker-overrides).
@@ -368,7 +369,10 @@ dsq dispatch --session feature-search --role reviewer --slot 1
 
 All required checks must pass before dispatch. For new reviews, DSQ verifies
 the sealed inputs and mandatory logs at dispatch and receipt. The Reviewer
-checks the assignment, scope, code and original logs independently. Older
+checks the assignment, scope, code and original logs independently. New
+candidates include the worktree coverage, changed paths and Git drift.
+The worker input can include complete short logs from DSQ checks. For
+any missing or truncated log, read the path in the evidence manifest. Older
 dispatches and projects requiring independent hashes still need manual
 digest verification by the Reviewer. The Reviewer writes the assigned
 report under `reports/`, including evidence and exactly one `DSQ_REVIEW` line

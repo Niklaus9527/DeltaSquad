@@ -7,9 +7,9 @@ const readTools = `${fileTools},Bash(git status),Bash(git diff),Bash(git diff --
 function toolPolicy(req: RolePolicy) {
   if (req.writeScope === 'readonly') return ['--disallowedTools', 'Edit,Write,NotebookEdit', '--allowedTools', readTools];
   // Edit covers both edits and writes. A leading // anchors the rule at the filesystem root.
-  const rules = roleFiles(req).map(file => {
+  const rules = roleFiles(req).map(({ file, access }) => {
     const absolute = file.replace(/\\/g, '/').replace(/^([a-z]):\//i, (_, drive: string) => '/' + drive.toLowerCase() + '/');
-    return `${req.role === 'builder' ? 'Read' : 'Edit'}(/${absolute})`;
+    return `${access === 'read' ? 'Read' : 'Edit'}(/${absolute})`;
   });
   if (req.role === 'builder' && !rules.length) return;
   if (req.role !== 'builder') rules.unshift(readTools);

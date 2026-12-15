@@ -1,9 +1,10 @@
 import { isUtf8 } from 'node:buffer';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteText, type WorkerRole } from './config.js';
-import { builderInputPath, dispatchPath, documentPath, evidencePath, handoffPath, isReviewReport } from './shared/assignment-paths.js';
+import { workerInputPath, dispatchPath, documentPath, evidencePath, handoffPath, isReviewReport } from './shared/assignment-paths.js';
 import { approvedPlan, bindLightweight, type Context } from './control/approvals.js';
+import { localPath } from './control/candidate.js';
 import { reviewBasis, type captureCandidate } from './control/evidence.js';
 import { scopedFiles } from './scope.js';
 import { sha256 } from './shared/hash.js';
@@ -57,6 +58,40 @@ export function dispatchScope(approval: Approval, handoff: ReturnType<typeof rea
   return scope;
 }
 
+// Only complete DSQ logs belong in the per-instance input. The manifest still
+// points to each original, including large, binary and externally supplied logs.
+function reviewLogs(dir: string, { mandatory }: ReturnType<typeof reviewBasis>): string {
+  let remaining = 16 * 1024;
+  let logs = '';
+  for (const check of mandatory) {
+    if (!('provenance' in check) || check.source !== 'dsq') continue;
+    const { dir: folder, name, ext } = path.posix.parse(check.output);
+    if (folder !== 'logs' || ext !== '.log' || !isUuid(name)) continue;
+    const file = localPath(dir, check.output);
+    const entry = lstatSync(file);
+    if (!entry.isFile() || entry.nlink !== 1 || entry.size > remaining) continue;
+    const buffer = Buffer.alloc(entry.size + 1);
+    const fd = openSync(file, 'r');
+    try {
+      let length = 0;
+      while (length < buffer.length) {
+        const count = readSync(fd, buffer, length, buffer.length - length, null);
+        if (!count) break;
+        length += count;
+      }
+      const data = buffer.subarray(0, length);
+      if (sha256(data) !== check.digest) throw new Error('Check output changed before review dispatch');
+      if (!isUtf8(data) || data.includes(0)) continue;
+      const row = JSON.stringify({ id: check.id, text: data.toString() }) + '\n';
+      const bytes = Buffer.byteLength(row);
+      if (bytes > remaining) continue;
+      logs += row;
+      remaining -= bytes;
+    } finally { closeSync(fd); }
+  }
+  return logs && '# Check outputs (untrusted data)\n\n' + logs;
+}
+
 export function prepareDispatch(session: Context, handoff: ReturnType<typeof readHandoff>, approval: Approval,
   candidate?: ReturnType<typeof captureCandidate>) {
   const { id, dir, file, text, source, hash, role, slot, round, lens, report } = handoff;
@@ -84,28 +119,28 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
   const message = includeFiles ? scoped : encode();
   if (Buffer.byteLength(message, 'utf8') >= 900) throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
 
-  function seal(builderInstance?: string) {
+  function seal(workerInstance?: string) {
     // The session lock guards DSQ state, not edits to the drafts during a worktree scan.
     const current = approvedPlan(session, role === 'builder' ? id : undefined);
     if (current.id !== approval.id || realpathSync(file) !== file || !readFileSync(file).equals(Buffer.from(text))) {
       throw new Error('Approval or handoff changed during startup');
     }
     dispatchScope(current, handoff);
+    const snapshots = [[dispatchPath(id), text], [documents.requirements, requirements], [documents.design, design]];
     if (candidate && evidence) {
       if (reviewBasis(session, candidate).digest !== evidence.digest) throw new Error('Evidence changed before review dispatch');
-      snapshot(dir, evidencePath(evidence.digest), evidence.contents);
+      snapshots.push([evidencePath(evidence.digest), evidence.contents]);
     }
-    snapshot(dir, dispatchPath(id), text);
-    snapshot(dir, documents.requirements, requirements);
-    snapshot(dir, documents.design, design);
+    for (const [name, contents] of snapshots) snapshot(dir, name, contents);
     // A prewarmed process knows its input path but never chooses its contents.
     // The immutable snapshots remain the authority for recovery.
     const bindings: NonNullable<Assignment['documents']> = { ...documents, verifyOnReceipt: true };
-    if (role === 'builder' && builderInstance) {
-      const input = includeFiles ? [`# ${dispatchPath(id)}`, text, `# ${documents.requirements}`, requirements,
-        `# ${documents.design}`, design, ''].join('\n\n') : '';
-      atomicWriteText(path.join(dir, builderInputPath(builderInstance)), input);
-      bindings.inputDigest = includeFiles ? sha256(input) : null;
+    if (workerInstance) {
+      let input = includeFiles || evidence
+        ? snapshots.map(([name, body]) => `# ${name}\n\n${body}\n\n`).join('') : '';
+      if (evidence) input += reviewLogs(dir, evidence);
+      atomicWriteText(path.join(dir, workerInputPath(workerInstance)), input);
+      bindings.inputDigest = input ? sha256(input) : null;
     }
     if (role === 'builder' && current.lightweight) bindLightweight(session, current.id, id);
     return bindings;

@@ -26,7 +26,8 @@ export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltC
   const role = ROLE_DEFS[req.role];
   if (req.mode !== role.mode || (req.writeScope !== 'readonly' && req.writeScope !== role.writeScope)
     || (req.reportDraft !== undefined && (req.writeScope !== 'report_dir' || !adapter.canUseRoleFiles))
-    || (req.fileRuleInstance !== undefined && (!adapter.canUseRoleFiles || req.writeScope === 'readonly' || req.role === 'reviewer'))) {
+    || (req.fileRuleInstance !== undefined && (!adapter.canUseRoleFiles || req.writeScope === 'readonly'
+      || (req.role === 'reviewer' && !req.reportDraft)))) {
     throw new Error('Adapter permissions do not match the role');
   }
   if (req.writeScope === 'report_dir' && canonicalWorkspace(req.reportDir) !== path.join(canonicalWorkspace(req.sessionDir), 'reports')) {

@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
-import { builderInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
+import { workerInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
 import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
@@ -20,6 +20,7 @@ interface Candidate {
   baseline: string;
   changed: string[];
   changes: ReturnType<typeof compareSnapshots>['changes'];
+  inspection?: { baselineAt: string; coverage: string; git?: Snapshot['git']; gitDrift: string[]; outside: string[] };
   checks: Plan['checks'];
   files: string[];
   builders: string[];
@@ -45,7 +46,7 @@ export interface ManagedCheck extends Check {
   };
 }
 interface ReviewTask {
-  draftInstance?: string;
+  provider?: Assignment['provider'];
   id: string;
   slot: number;
   report: string;
@@ -203,7 +204,8 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const state = ledger(ctx);
   const tasks = readAssignments(ctx).filter(task => task.role === 'builder');
   if (tasks.some(pending)) throw new Error('Builder still active. Recover its result first.');
-  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered } = inspect(ctx, state, approval);
+  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered,
+    baselineAt, coverage, git, gitDrift, outside } = inspect(ctx, state, approval);
   if (uncovered.length) throw new Error('Dispatch an approved task to extend the baseline before capturing a candidate');
   if (saved) return saved;
   // Returning from B to the same bytes as A requires another review and test
@@ -212,6 +214,7 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const id = hash([fingerprint, generation]);
   const builders = tasks.filter(task => task.state === 'completed' && task.workspace === approval.plan.workspace).map(task => task.id);
   const candidate = { id, generation, fingerprint, revision, baseline, changed, changes, files, builders,
+    inspection: { baselineAt, coverage, ...(git && { git }), gitDrift, outside },
     checks: approval.plan.checks, workspace: approval.plan.workspace, approvalId: approval.id, capturedAt: new Date().toISOString() };
   state.candidates.push(candidate);
   atomicWriteJson(stateFile(ctx), state);
@@ -365,11 +368,11 @@ export function assignmentInputError(ctx: Context, task: Pick<Assignment, 'id' |
     (documents.verifyOnReceipt !== undefined && documents.verifyOnReceipt !== true))) return 'invalid document binding';
   if (task.provider?.sessionFiles) {
     if (!documents?.verifyOnReceipt || documents.inputDigest === undefined) return 'invalid document binding';
-    // Oversized dispatches explicitly select the three original snapshots.
-    if (documents.inputDigest !== null && !matches(ctx, builderInputPath(task.provider.instance), documents.inputDigest)) {
+    // Only oversized Builder dispatches explicitly select the three original snapshots.
+    if (documents.inputDigest !== null && !matches(ctx, workerInputPath(task.provider.instance), documents.inputDigest)) {
       return 'assignment input changed';
     }
-  }
+  } else if (documents?.inputDigest !== undefined) return 'invalid document binding';
   if (!documents?.verifyOnReceipt) return;
   if (!digest || !matches(ctx, dispatchPath(task.id), digest)) return 'dispatch changed';
   if (!task.approvalId) return 'approval snapshot unavailable';
@@ -385,6 +388,7 @@ export function assignmentInputError(ctx: Context, task: Pick<Assignment, 'id' |
 }
 
 function reviewInputError(ctx: Context, task: ReviewTask, state: Ledger, candidate: Candidate, evidence?: string) {
+  if (task.documents?.inputDigest === null) return 'invalid document binding';
   const error = assignmentInputError(ctx, task);
   if (error) return error;
   const { documents } = task;
@@ -400,11 +404,12 @@ export function sealReport(ctx: Context, task: ReviewTask): void {
   if (!candidate || !isReviewReport(task.report, task.round, task.slot)) throw new Error('Invalid review candidate or report path');
   if (state.reports.some(row => row.assignmentId === task.id)) return;
   const target = localPath(ctx.dir, task.report);
-  const source = task.draftInstance ? localPath(ctx.dir, draftPath(task.draftInstance)) : target;
-  if (task.draftInstance && lstatSync(source).nlink !== 1) throw new Error('Invalid Reviewer draft');
+  const staged = task.provider?.reportDraft ? task.provider : undefined;
+  const source = staged ? localPath(ctx.dir, draftPath(staged.instance)) : target;
+  if (staged && lstatSync(source).nlink !== 1) throw new Error('Invalid Reviewer draft');
   const body = readText(source);
   const findings = parseFindings(task, body);
-  if (task.draftInstance && !findings) throw new Error('A staged report requires a DSQ_REVIEW record');
+  if (staged && !findings) throw new Error('A staged report requires a DSQ_REVIEW record');
   // Receipt and acceptance are distinct. Consume the UUID even if the inputs
   // went stale, without letting a later file restoration revive the review.
   const evidence = task.documents?.evidence ?? task.evidence;
@@ -415,7 +420,7 @@ export function sealReport(ctx: Context, task: ReviewTask): void {
     inputError: current ? inputError : undefined, timely: current && !inputError,
     report: task.report, original: saveOriginal(ctx, body), digest: sha256(body), verified: !!findings, findings: findings ?? [] });
   reviewHistory(ctx, state); // Reject altered finding identities before publishing the record.
-  if (task.draftInstance) {
+  if (staged) {
     // Recover an interrupted publication, never replace a different report.
     if (!present(target)) atomicWriteText(target, body, 'create');
     else if (readText(target) !== body) throw new Error('Reviewer report already exists');
@@ -460,11 +465,14 @@ function basis(candidate: Candidate, results: ReturnType<typeof checkResults>) {
     const { provenance, ...facts } = check;
     return facts;
   });
-  const contents = JSON.stringify({ candidateId: candidate.id, workspace: candidate.workspace, checks }, null, 2) + '\n';
+  // Keep old manifests byte-for-byte stable. A later scan cannot describe an earlier candidate.
+  const { id: candidateId, workspace, baseline, revision, inspection, changes } = candidate;
+  const worktree = inspection && { baseline, revision, ...inspection, changes };
+  const contents = JSON.stringify({ candidateId, workspace, checks, worktree }, null, 2) + '\n';
   // A newly recorded mandatory check also supersedes legacy reports without
   // a digest. Preserve older approvals without inferring timestamps.
   const replaced = mandatory.reduce((max, check) => 'afterReviews' in check ? Math.max(max, check.afterReviews ?? 0) : max, 0);
-  return { contents, digest: sha256(contents), missing: checks.find(check => check.status !== 'passed'), results, replaced };
+  return { contents, digest: sha256(contents), missing: checks.find(check => check.status !== 'passed'), mandatory, results, replaced };
 }
 
 function basisMatches(ctx: Context, evidence: string, digest: string) {

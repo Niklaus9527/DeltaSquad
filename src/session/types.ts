@@ -90,6 +90,7 @@ export interface Runtime {
   providers: Record<string, ProviderRecord>;
   assignments: Record<string, Assignment>;
   views: Record<string, StoredView>;
+  workerInputs?: Record<string, { view: string; assignment: string; pid: number }>;
   writer?: { id: string; pid: number; createdAt: number; generation: number; pending?: boolean; revoked?: boolean };
   frontends: Frontend[];
 }
@@ -107,6 +108,5 @@ export interface StoredView {
 export interface AttachOptions extends WorkerOptions {
   viewerArgv: (sessionDir: string, id: string) => string[];
   write?: boolean;
-  writeFrontend?: string;
   reopenRole?: string;
 }

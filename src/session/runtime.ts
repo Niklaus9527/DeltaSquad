@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { existsSync } from 'node:fs';
-import { runtimePath, readRuntime, withSessionState } from './binding.js';
-export { runtimePath, readRuntime } from './binding.js';
+import { runtimePath, readRuntime, withSessionState, processExists } from './binding.js';
+export { runtimePath, readRuntime, processExists, writerActive } from './binding.js';
 import { atomicWriteJson, canonicalWorkspace, roleIds, type RoleId } from '../config.js';
 import { HcClient, HcResponseError, HcTargetError, formatCoreIdentity, isTerminalNotFound, type CoreIdentity, type Terminal } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
@@ -21,6 +21,10 @@ export function persistRuntime(session: Session, runtime: Runtime): void {
 export function hasUnresolved(runtime: Runtime, record: ProviderRecord) {
   return Object.values(runtime.assignments).some(task => task.provider?.address === record.address
     && task.provider.instance === record.instance && ['intent', 'dispatch_unknown', 'blocked'].includes(task.state));
+}
+export function workerInputActive(runtime: Runtime, instance: string) {
+  const owner = runtime.workerInputs?.[instance];
+  return !!owner && processExists(owner.pid);
 }
 export function discardProvider(runtime: Runtime, key: string): void {
   const record = runtime.providers[key];
@@ -210,19 +214,6 @@ export async function verifyProvider(session: Session, hc: RuntimeHc, runtime: R
     throw new Error(`Provider ownership or liveness mismatch: ${key}`);
   }
   return result.terminal;
-}
-export function processExists(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    return true;
-  }
-}
-// A pending child can still claim its reservation after its launcher exits.
-export function writerActive(writer: Runtime['writer']): boolean {
-  return !!writer && (!Number.isSafeInteger(writer.pid) || writer.pid < 1 || processExists(writer.pid)
-    || !!writer.pending && (!Number.isSafeInteger(writer.createdAt) || Date.now() - writer.createdAt < 30000));
 }
 export async function listRuntime(session: Session, hc: RuntimeHc = new HcClient()): Promise<Runtime | undefined> {
   if (!existsSync(runtimePath(session))) return undefined;

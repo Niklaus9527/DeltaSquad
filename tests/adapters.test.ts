@@ -335,6 +335,28 @@ test('submission grants use one absolute file, never a report directory or anoth
   }
 });
 
+test('a Reviewer can read only its own combined input through the added rule and still writes just the draft', () => {
+  const sessionDir = path.resolve('state Δ'), reportDir = path.join(sessionDir, 'reports');
+  const instance = randomUUID(), reportDraft = path.join(reportDir, '.incoming', instance + '.md');
+  const input = path.join(sessionDir, 'handoffs', 'input-' + instance + '.md');
+  const request = req({ sessionDir, reportDir, reportDraft, fileRuleInstance: instance });
+  const absolute = (file: string) => file.replace(/\\/g, '/').replace(/^([A-Z]):/i, (_, drive: string) => '/' + drive.toLowerCase());
+  const rules = adapters.claude.toolPolicy!(request)!;
+  assert.deepEqual(valueAfter(rules, '--allowedTools').split(',').filter(r => /^(Read|Edit)\(/.test(r)),
+    [`Edit(/${absolute(reportDraft)})`, `Read(/${absolute(input)})`]);
+  assert.deepEqual(adapters.copilot.toolPolicy!(request),
+    ['--allow-tool=write(' + reportDraft + ')', '--allow-tool=read(' + input + ')']);
+  if (path.sep === '/') {
+    const flags = adapters.agy.toolPolicy!(request)!;
+    assert.deepEqual(JSON.parse(valueAfter(flags, '--settings')).permissions.allow,
+      [`write_file(${reportDraft})`, `read_file(${input})`]);
+  }
+  for (const adapter of [adapters.claude, adapters.copilot, adapters.agy]) {
+    assert.throws(() => adapter.toolPolicy!({ ...request, fileRuleInstance: randomUUID() }), /Invalid Reviewer/);
+    assert.throws(() => adapter.toolPolicy!({ ...request, sessionDir: path.dirname(sessionDir) }), /Invalid Reviewer/);
+  }
+});
+
 test('role boundaries are checked before any adapter can request tools', () => {
   for (const adapter of Object.values(adapters)) {
     for (const request of [

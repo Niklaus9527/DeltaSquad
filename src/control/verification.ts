@@ -4,7 +4,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWriteJson } from '../config.js';
-import { processExists } from '../session/runtime.js';
+import { advisorInput, processExists, readRuntime } from '../session/binding.js';
 import { appendEvent, loadSession, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { isUuid } from '../shared/validation.js';
@@ -22,11 +22,19 @@ interface Request {
   candidate?: string;
   retry?: boolean;
   owner?: number;
+  decisionRequested?: true;
   until: number;
   status: string;
   details?: unknown;
 }
 const file = (s: Session, probe: boolean) => localPath(s.dir, probe ? 'control/preflight.json' : 'control/verification.json');
+const reconnect = 'Check the writable Advisor view, reconnect if needed, then ask the Advisor to request verification again.';
+const expired = 'Verification expired before a writable view claimed it. No approval prompt opened. ' + reconnect;
+function hasWriter(s: Session) {
+  const state = advisorInput(readRuntime(s)?.writer);
+  return state === 'writable' || state === 'connecting';
+}
+
 function read(s: Session, probe: boolean): Request | undefined {
   const name = file(s, probe), entry = lstatSync(name, { throwIfNoEntry: false });
   if (!entry) return;
@@ -34,15 +42,29 @@ function read(s: Session, probe: boolean): Request | undefined {
   const request: Request = JSON.parse(readFileSync(name, 'utf8'));
   if (!isUuid(request.id) || !Number.isSafeInteger(request.until)) throw new Error('Invalid verification request');
   if (probe !== (request.candidate === undefined)) throw new Error('Verification mode changed');
-  if (request.status === 'running' && !processExists(request.owner ?? 0)) request.status = 'unknown';
+  // Keep the on-disk protocol compatible with clients that also use until.
+  if (request.status === 'waiting' && request.until <= Date.now()) request.status = 'expired';
+  if (request.status === 'running' && !processExists(request.owner ?? 0)) {
+    request.status = 'unknown';
+    delete request.decisionRequested;
+  }
   return request;
+}
+
+function pending(request: Request) {
+  return request.status === 'waiting' || request.status === 'running';
+}
+
+function runningHint(request: Request) {
+  return request.decisionRequested
+    ? 'Human: check the writable Advisor view for a verification confirmation.'
+    : 'Advisor: collect the original verification ' + request.id;
 }
 
 export function hasPendingVerification(session: Session, includeUnknown = true): boolean {
   return [false, true].some(probe => {
     const request = read(session, probe);
-    return request?.status === 'running' || (includeUnknown && request?.status === 'unknown')
-      || (request?.status === 'waiting' && request.until > Date.now());
+    return request && (pending(request) || (includeUnknown && request.status === 'unknown'));
   });
 }
 
@@ -54,11 +76,13 @@ function target(s: Session, candidate: string) {
 
 export function verificationHint(s: Session, candidate: string, check: string) {
   const request = read(s, false);
-  if (request?.candidate !== candidate || (request.status === 'waiting' && request.until <= Date.now())) {
-    return 'Advisor: run ' + check + ' on the current candidate';
+  if (request?.candidate !== candidate) {
+    return hasWriter(s) ? 'Advisor: run ' + check + ' on the current candidate' : reconnect;
   }
+  if (request.status === 'expired') return expired;
+  if (request.status === 'waiting') return 'Verification queued for the writable Advisor view. No decision is due yet.';
+  if (request.status === 'running') return runningHint(request);
   if (request.status === 'declined') return 'Local verification declined. Discuss a different plan before continuing.';
-  if (['running', 'waiting'].includes(request.status)) return 'Advisor: collect the original verification ' + request.id;
   return `Advisor: inspect ${check} and the original verification (${request.status}) before retrying`;
 }
 
@@ -66,18 +90,23 @@ export async function requestVerification(s: Session, candidate?: string, retry 
   return withCurrentSession<Request>(s, current => {
     const probe = candidate === undefined;
     const prior = read(current, probe);
-    const request = { id: randomUUID(), candidate, retry, until: Date.now() + 15_000, status: 'waiting' };
-    if (prior && (prior.status === 'running' || (prior.status === 'waiting' && prior.until > Date.now()))) {
+    if (prior && pending(prior)) {
       if (prior.candidate === candidate) return prior;
       throw new Error('Another verification is pending. Inspect the original run first.');
     }
+    const response = (status: string, details?: unknown): Request => ({
+      id: randomUUID(), candidate, retry, status, details, until: Date.now() + (status === 'waiting' ? 15_000 : 0),
+    });
     if (!probe) {
       const { result, details } = target(current, candidate);
-      if (result.status === 'passed') return { ...request, status: result.status, details };
-      if (prior?.candidate === candidate && prior.status !== 'waiting' && prior.status !== 'passed'
+      if (result.status === 'passed') return response(result.status, details);
+      if (prior?.candidate === candidate && prior.status !== 'expired' && prior.status !== 'passed'
         && (!retry || prior.status === 'declined')) return prior;
-      if ('source' in result && !retry) return { ...request, status: result.status, details };
+      if ('source' in result && !retry) return response(result.status, details);
     }
+    if (!hasWriter(current)) return response('undelivered', 'No verification was queued. ' + reconnect);
+    // Workspace checks can be slow. Only the time after enqueue counts.
+    const request = response('waiting');
     atomicWriteJson(file(current, probe), request);
     return request;
   });
@@ -89,16 +118,17 @@ export async function requestVerification(s: Session, candidate?: string, retry 
 export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, ownsInput: () => boolean) {
   const active = () => !signal.aborted && ownsInput();
   const next = read(s, false);
-  const probe = next?.status !== 'waiting' || next.until <= Date.now();
+  const probe = next?.status !== 'waiting';
   const selected = probe ? read(s, true) : next;
-  if (!active() || selected?.status !== 'waiting' || selected.until <= Date.now()) return;
+  if (!active() || selected?.status !== 'waiting') return;
   const request = await withCurrentSession(s, current => {
-    const pending = read(current, probe);
-    if (!active() || !pending || pending.id !== selected.id || pending.status !== 'waiting' || pending.until <= Date.now()) return;
-    pending.status = 'running';
-    pending.owner = process.pid;
-    atomicWriteJson(file(s, probe), pending);
-    return pending;
+    if (!active()) return;
+    const queued = read(current, probe);
+    if (queued?.id !== selected.id || queued.status !== 'waiting') return;
+    queued.status = 'running';
+    queued.owner = process.pid;
+    atomicWriteJson(file(s, probe), queued);
+    return queued;
   });
   if (!request) return;
   const { candidate, id } = request;
@@ -122,6 +152,12 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     const tools = actions[0].action === 'local' ? localTools(approval.plan, s.dir) : undefined;
     const valid = () => active() && read(s, probe)?.id === id;
     if (tools || request.retry) {
+      // Keep running as the owner reservation until the decision completes.
+      // A prompt request alone cannot prove the terminal rendered the menu.
+      await withCurrentSession(s, () => {
+        if (!valid()) throw new Error('Verification owner or request changed');
+        atomicWriteJson(file(s, probe), { ...request, decisionRequested: true });
+      });
       const decision = await ask(tools ? {
         summary: [tools.scope, tools.workspace, candidate,
           request.retry ? 'Retry the entire batch in a fresh copy' : 'Run once in a temporary copy',
@@ -140,7 +176,11 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       if (approval.id !== fresh.approval.id || !valid()) throw new Error('Approval, owner or request changed');
       return fresh;
     };
-    const input = await withCurrentSession(s, recheck);
+    const input = await withCurrentSession(s, current => {
+      const fresh = recheck(current);
+      if (tools || request.retry) atomicWriteJson(file(s, probe), request);
+      return fresh;
+    });
     const record = (data: ManagedCheck) => withCurrentSession(s, current =>
       recordManagedCheck(current, recheck(current).approval, candidate, data).status === 'passed');
     if (tools) {
@@ -171,15 +211,23 @@ export function registerVerification(program: Command) {
       // ordered batch enough time, including when a caller reconnects.
       const steps = options.candidate ? approvedPlan(s).plan.checks.filter(c => c.action).length : 1;
       const deadline = Date.now() + 600_000 * steps + 20_000;
-      while (['waiting', 'running'].includes(request.status)) {
-        if (Date.now() >= (request.status === 'waiting' ? request.until : deadline)) {
-          throw new Error(`Verification ${request.id} ${request.status}. Check the writable view and original run before retrying.`);
-        }
-        await delay(250);
-        const update = read(s, options.preflight === true);
+      const refresh = (session: Session) => {
+        const update = read(session, options.preflight === true);
         if (update?.id !== request.id) throw new Error('Verification request replaced. Check status.');
-        request = update;
+        return update;
+      };
+      while (pending(request)) {
+        await delay(250);
+        request = refresh(s);
+        // A view may have claimed the request immediately before the deadline
+        // but not finished publishing its ownership yet.
+        if (request.status === 'expired') request = await withCurrentSession(s, refresh);
+        if (request.status === 'running' && Date.now() >= deadline) {
+          request.details = runningHint(request);
+          break;
+        }
       }
+      if (request.status === 'expired') request.details = expired;
       // A completed request is only a wake-up. A log, approval or candidate
       // might have changed before the waiting client had a chance to read it.
       if (request.status === 'passed' && options.candidate) {

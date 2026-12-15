@@ -152,9 +152,15 @@ Use `dsq worker list --session feature-search` to locate the role and slot.
 Prewarming loads a role contract and waits for the Advisor to dispatch work. Check
 the [handoff requirements](workflow.md) before starting more workers.
 
-- **Read-only pane.** Worker views are for observation. A GUI `view_warning`
-  can mean that Core did not report the provider's status. Inspect the
-  assignment and terminal independently. New [Codex workers](adapters.md#what-protects-the-review-workspace)
+- **A prompt ignores my keys.** Builder and Reviewer tabs open read-only.
+  On macOS and Linux, while waiting for a receipt, press `Ctrl+\` in the
+  worker tab. Select **Take temporary control** and press Enter. Check
+  the prompt yourself. Press `Ctrl+\` again to resume observing. Esc in
+  the input menu detaches the view. The Advisor keeps its own input.
+- **The GUI says idle.** If the tab says **Activity unknown**, Core has no
+  activity signal for that worker. Inspect the terminal before deciding
+  whether it needs input. **Blocked** alone cannot identify a permission
+  request. New [Codex workers](adapters.md#what-protects-the-review-workspace)
   cannot request sandbox escalation. An older live worker keeps its launch policy.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
@@ -179,8 +185,9 @@ the [handoff requirements](workflow.md) before starting more workers.
   Builder in this worktree. Recover the original assignment before trying
   again. For parallel sessions, use separate worktrees.
 - **Prewarmed slot differs.** Check the CLI, model, worktree and slot against
-  `plan.json`. Stop an idle mismatched worker or update the plan and seek
-  approval. Verify any `--cwd` against the approved worktree.
+  `plan.json`. Keep an existing worker intact and use the suggested free
+  slot for an unsent assignment. Match its handoff filename, slot and
+  report path. Changing the plan requires a new decision.
 - **Message too long.** Keep the serialized dispatch below 900 UTF-8 bytes.
   Shorten the review `lens` and put details in the handoff body.
 
@@ -197,7 +204,11 @@ resolve outside the target worktree.
   plan decision. Reported results cannot replace a managed check.
 - **Declined.** Respect the decision. Do not route the same command through
   a worker. Agree on another verification method if the check is required.
-- **Timeout or disconnect.** Repeat `dsq verify --session feature-search --candidate <id>`
+- **No prompt appeared.** `undelivered` means there was no writable view.
+  `expired` means no view claimed the request in time. Neither started
+  a batch. Reconnect the Advisor, then repeat the original verification
+  request without `--retry`. A live agent alone cannot display a decision.
+- **Timeout or disconnect during execution.** Repeat `dsq verify --session feature-search --candidate <id>`
   to inspect the original request. If its outcome is unknown, establish
   whether the process is still active before requesting another run.
 - **Failed.** Inspect the first failing log and counts. Once the cause is
@@ -251,11 +262,19 @@ decision](cli.md#review-a-pending-decision). Outstanding findings still require 
    `dsq status feature-search --details` before restarting anything.
 2. Use `dsq resume feature-search` to continue the saved task. To connect
    only if the role already exists, use `dsq attach feature-search`.
-3. Only one view can send input to the Advisor. To move control, run
+3. Only one view can send input to the Advisor. To move control or
+   recover from `Advisor input: disconnected`, run
    `dsq attach feature-search --write`. If the transfer times out, detach
    the previous input view and retry.
 
-Closing a window leaves the underlying role running. Restoring a task
+A running role can outlive its window. Check `dsq status feature-search`
+for the Advisor input state and connected terminal IDs. An unchanged GUI
+tab that returns to a shell can be labeled `Detached`. A connected view
+stays listed even when the agent publishes no activity. Its idle indicator
+describes the view in that case. Stopping a worker leaves Advisor input
+connected.
+
+Restoring a task
 preserves its saved documents, decisions and evidence. A new provider
 process may lack the prior CLI conversation or unsaved state.
 

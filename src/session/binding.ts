@@ -9,6 +9,28 @@ import type { Execution, Runtime, Session } from './types.js';
 
 export const runtimePath = (s: Pick<Session, 'dir'>) => path.join(s.dir, 'runtime.json');
 
+export function processExists(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    return true;
+  }
+}
+// A pending child can still claim its reservation after its launcher exits.
+export function writerActive(writer: Runtime['writer']): boolean {
+  return !!writer && (!Number.isSafeInteger(writer.pid) || writer.pid < 1 || processExists(writer.pid)
+    || !!writer.pending && (!Number.isSafeInteger(writer.createdAt) || Date.now() - writer.createdAt < 30000));
+}
+
+// A live provider, a GUI tab and a writer are independent observations.
+export function advisorInput(writer: Runtime['writer']) {
+  if (!writerActive(writer) || !writer) return 'disconnected';
+  if (!Number.isSafeInteger(writer.pid) || writer.pid < 1) return 'unknown';
+  if (writer.revoked) return 'releasing';
+  return writer.pending ? 'connecting' : 'writable';
+}
+
 // Inspection must never repair a stale launch, revoke a writer or persist changes.
 export function readRuntime(s: Pick<Session, 'dir' | 'workspace'>): Runtime | undefined {
   const file = runtimePath(s);

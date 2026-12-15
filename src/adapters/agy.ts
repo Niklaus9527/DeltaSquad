@@ -45,9 +45,9 @@ async function canUseRoleFiles(dir: string, env: NodeJS.ProcessEnv, role: RoleId
 function toolPolicy(req: RolePolicy) {
   const files = roleFiles(req);
   if (!files.length) return;
-  if (!files.every(exactTarget)) throw new Error('Invalid role file path');
-  const tool = req.role === 'builder' ? 'read_file' : 'write_file';
-  return ['--settings', JSON.stringify({ permissions: { allow: files.map(file => `${tool}(${file})`) } })];
+  if (!files.every(rule => exactTarget(rule.file))) throw new Error('Invalid role file path');
+  const allow = files.map(({ file, access }) => `${access}_file(${file})`);
+  return ['--settings', JSON.stringify({ permissions: { allow } })];
 }
 
 async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {

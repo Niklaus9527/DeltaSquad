@@ -23,6 +23,7 @@ const tab=()=>({id:'tab-own',space:'space-own',terminals:[{terminal:'t-view',pan
 if(tool==='hc'){
 if(args[0]==='server')output(state.coreStatus||{core:{id:'core-own'},pid:42});
 else if(args[0]==='run')output({address:'t-view'});
+else if(args[0]==='get'&&state.unavailable>0){state.unavailable--;console.error(JSON.stringify({error:{kind:'unavailable'}}));process.exitCode=7;}
 else if(args[0]==='get')output({address:'t-view',cwd:${JSON.stringify(dir)},state:'live',created_ms:1,argv:['/bin/zsh','-lic','wrapper',...state.viewerArgv],foreground:{pid:state.foregroundPid,argv:state.viewerArgv},labels:{ds_instance:'own'}});
 else if(args[0]==='read')console.log('DSQ_RESULT exact-output');
 else if(args[0]==='attach')setInterval(()=>{},1000);
@@ -293,6 +294,28 @@ test('a persistent core receives the new client tool PATH without receiving clie
     assert.equal(stopped.ok, true, stopped.stderr);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('viewer retries one structured outage on the same Core, never an instance mismatch', async () => {
+  const f = fixture();
+  const context = { kind: 'tui' as const, endpoint: path.join(path.dirname(f.stateFile), 'private.sock'), container: 'workspace-own', caller: 'pane-own' };
+  const target = { address: 't-view', instance: 'own', core: 'core-own/pid-42' };
+  const initial = f.read();
+  const attempts = () => f.read().calls.filter((args: string[]) => args[1] === 'get' || args[1] === 'server').map((args: string[]) => args[1]);
+  const report = (unavailable: number, instance = target.instance) => {
+    writeFileSync(f.stateFile, JSON.stringify({ ...initial, unavailable }));
+    return startViewerReporting({ ...target, instance }, context, async () => 0);
+  };
+  const previousPath = process.env.PATH;
+  process.env.PATH = f.env.PATH;
+  try {
+    assert.equal(await report(1), 0);
+    assert.deepEqual(attempts(), ['server', 'get', 'server', 'get']);
+    await assert.rejects(report(2), /hc get failed/);
+    assert.deepEqual(attempts(), ['server', 'get', 'server', 'get']);
+    await assert.rejects(report(0, 'other'), /instance mismatch/);
+    assert.deepEqual(attempts(), ['server', 'get']);
+  } finally { process.env.PATH = previousPath; }
 });
 
 test('SC-06: managed TUI readiness and writer survive a long recovery panel before attachment', { timeout: 30000 }, async () => {
