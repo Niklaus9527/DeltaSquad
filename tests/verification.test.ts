@@ -20,11 +20,10 @@ import { localStatus } from '../src/control/commands.js';
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
   const home = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-run-')));
   const original = process.env;
-  const system = Object.fromEntries(['PATH', 'PATHEXT', 'SystemRoot', 'WINDIR', 'COMSPEC'].flatMap(key =>
-    original[key] === undefined ? [] : [[key, original[key]]]));
-  process.env = { ...system, HOME: home, USERPROFILE: home, TEMP: home, TMP: home,
+  const env: NodeJS.ProcessEnv = { PATH: original.PATH, SystemRoot: original.SystemRoot, HOME: home, USERPROFILE: home,
     XDG_CONFIG_HOME: path.join(home, 'config'), XDG_STATE_HOME: path.join(home, 'state'),
     APPDATA: path.join(home, 'app'), LOCALAPPDATA: path.join(home, 'local'), GIT_CONFIG_NOSYSTEM: '1' };
+  process.env = env;
   t.after(() => { process.env = original; rmSync(home, { recursive: true, force: true }); });
   const project = path.join(home, 'project');
   mkdirSync(project);
@@ -54,7 +53,13 @@ function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?:
   const run = (ask: Parameters<typeof serviceChecks>[1] = async () => assert.fail('Unexpected prompt')) =>
     serviceChecks(s, ask, observer.signal, () => true);
   const status = () => deliveryStatus(s, approval);
-  return { s, runtime, plan, check, source, write, read, run, approval, candidate, status, observer };
+  // The child must use the same private state root and workspace as initSession.
+  // In particular, Windows can inherit the host's LOCALAPPDATA at process launch.
+  const verify = (flag: string, ...args: string[]) => ({
+    args: [cli, 'verify', '--session', s.sessionId, '--dir', s.workspace, flag, ...args],
+    options: { env, cwd: project, shell: false as const, encoding: 'utf8' as const, timeout: 5000 },
+  });
+  return { s, runtime, plan, check, source, write, read, run, approval, candidate, status, observer, verify };
 }
 
 const cli = path.resolve(import.meta.dirname, '../src/cli.js');
@@ -66,8 +71,8 @@ test('verify reports an undelivered request immediately when no writable view ca
   assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'undelivered');
   delete f.runtime.writer;
   persistRuntime(f.s, f.runtime);
-  const result = spawnSync(process.execPath, [cli, 'verify', '--session', f.s.sessionId, '--preflight'],
-    { cwd: f.s.workspace, shell: false, encoding: 'utf8', timeout: 5000 });
+  const { args, options } = f.verify('--preflight');
+  const result = spawnSync(process.execPath, args, options);
   assert.equal(result.status, 1, result.stderr);
   assert.ok(result.stdout.trim(), result.stderr || 'Expected an undelivered verification response');
   const response = JSON.parse(result.stdout);
@@ -89,12 +94,12 @@ test('an unclaimed request expires without an approval and only a fresh request 
       clearInterval(poll);
       atomicWriteJson(file, { ...f.read('control/verification.json'), until: 1 });
     }, 20);
-    execFile(process.execPath, [cli, 'verify', '--session', f.s.sessionId, '--candidate', f.candidate.id],
-      { cwd: f.s.workspace, shell: false, timeout: 5000 }, (error, stdout, stderr) => {
-        clearInterval(poll);
-        if (error?.code === 1 && stdout.trim()) resolve(stdout);
-        else reject(error ?? new Error(stderr || 'Unexpected success'));
-      });
+    const { args, options } = f.verify('--candidate', f.candidate.id);
+    execFile(process.execPath, args, options, (error, stdout, stderr) => {
+      clearInterval(poll);
+      if (error?.code === 1 && stdout.trim()) resolve(stdout);
+      else reject(error ?? new Error(stderr || 'Unexpected success'));
+    });
   });
   const response = JSON.parse(result);
   assert.equal(response.status, 'expired');
