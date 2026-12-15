@@ -1,8 +1,13 @@
 import { binaryCheck } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
+
+function reviewerPolicy(reportDir: string) {
+  if (/[()\r\n]/.test(reportDir)) throw new Error('Path cannot be represented safely in tool policy');
+  return ['--add-dir', reportDir, `--allow-tool=write(${reportDir})`];
+}
 export const copilot: Adapter = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',
-  builtin: true,
+  builtin: true, reviewerPolicy,
   install: {
     kind: 'npm', package: '@github/copilot', minimumNode: 22,
     hint: 'npm install -g @github/copilot',
@@ -14,11 +19,7 @@ export const copilot: Adapter = {
   async listModels() { return modelOptions(['claude-sonnet-4.5', 'gpt-5', 'gemini-2.5-pro']); },
   build(req) {
     const argv = ['copilot', ...(req.model ? ['--model', req.model] : []), '--mode', 'interactive'];
-    if (req.writeScope === 'report_dir') {
-      if (/[()\r\n]/.test(req.reportDir)) throw new Error('Path cannot be represented safely in tool policy');
-      argv.push('--add-dir', req.reportDir, `--allow-tool=write(${req.reportDir})`);
-      if (req.parentTerminalId && /^[a-zA-Z0-9/_-]+$/.test(req.parentTerminalId)) argv.push(`--allow-tool=shell(hc send ${req.parentTerminalId}:*)`);
-    }
+    if (req.writeScope === 'report_dir') argv.push(...reviewerPolicy(req.reportDir));
     argv.push('-i', req.prompt);
     return { argv, cwd: req.cwd, env: baseDeltaSquadEnv(req) };
   },

@@ -1,14 +1,20 @@
 import { binaryCheck, execSafe } from '../hc.js';
 import { baseDeltaSquadEnv, modelOptions, type Adapter } from '../config.js';
-const readTools = 'Read,Glob,Grep,LS,Bash(git status*),Bash(git diff*),Bash(git log*),Bash(hc read *),Bash(hc send *)';
+
+const fileTools = 'Read,Glob,Grep,LS';
+const readTools = `${fileTools},Bash(git status),Bash(git diff),Bash(git diff --cached),Bash(git log)`;
 const policyPath = (value: string) => {
   const normalized = value.replace(/\\/g, '/').replace(/\/$/, '');
   if (/[(),*?\[\]\r\n]/.test(normalized)) throw new Error('Path cannot be represented safely in tool policy');
   return normalized;
 };
+function reviewerPolicy(reportDir: string) {
+  const dir = policyPath(reportDir);
+  return ['--disallowedTools', 'NotebookEdit', '--allowedTools', `${readTools},Write(${dir}/**),Edit(${dir}/**)`];
+}
 export const claude: Adapter = {
   id: 'claude', displayName: 'Claude Code', familyHint: 'anthropic', isolation: 'tool-policy',
-  builtin: true,
+  builtin: true, reviewerPolicy,
   install: {
     kind: 'npm', package: '@anthropic-ai/claude-code', minimumNode: 22,
     hint: 'npm install -g @anthropic-ai/claude-code',
@@ -25,13 +31,12 @@ export const claude: Adapter = {
   async listModels() { return modelOptions(['claude-opus-5-5', 'claude-sonnet-5-5']); },
   build(req) {
     const argv = ['claude', ...(req.model ? ['--model', req.model] : []), '--append-system-prompt', req.prompt];
-    if (req.writeScope === 'report_dir') {
-      const dir = policyPath(req.reportDir);
-      argv.push('--disallowedTools', 'NotebookEdit', '--allowedTools', `${readTools},Write(${dir}/**),Edit(${dir}/**)`);
-    } else if (req.writeScope === 'readonly') argv.push('--disallowedTools', 'Edit,Write,NotebookEdit', '--allowedTools', readTools);
+    if (req.writeScope === 'report_dir') argv.push(...reviewerPolicy(req.reportDir));
+    else if (req.writeScope === 'readonly') argv.push('--disallowedTools', 'Edit,Write,NotebookEdit', '--allowedTools', readTools);
     else if (req.mode === 'advisor') {
       const dir = policyPath(req.sessionDir);
-      argv.push('--allowedTools', `${readTools},Bash(hc *),Bash(herdr *),Bash(dsq *),Bash(deltasquad *),Write(${dir}/**),Edit(${dir}/**)`);
+      const tools = `${fileTools},Bash(git status*),Bash(git diff*),Bash(git log*),Bash(hc *),Bash(herdr *),Bash(dsq *),Bash(deltasquad *)`;
+      argv.push('--allowedTools', `${tools},Write(${dir}/**),Edit(${dir}/**)`);
     }
     return { argv, cwd: req.cwd, env: baseDeltaSquadEnv(req) };
   },

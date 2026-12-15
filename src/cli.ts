@@ -30,7 +30,7 @@ if (Number(process.versions.node.split('.')[0]) < 24) {
 const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.`)
-  .version('0.9.0');
+  .version('0.10.0');
 prependManagedBinPath();
 const hc = new HcClient();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, path.resolve(process.argv[1]), '_view', sessionDir, id];
@@ -184,6 +184,7 @@ async function warnSessionModels(session: Session): Promise<void> {
 async function warnWorkerModel(role: RoleId, selected: RoleConfig): Promise<void> {
   const issue = await roleModelWarning(role, selected);
   if (issue) console.warn(issue);
+  if (role === 'reviewer') console.warn('Reviewer tool access depends on the running CLI and its settings. It may require input.');
 }
 function existing(dir: string, id?: string): Session {
   if (id) return loadSession(dir, id);
@@ -394,7 +395,7 @@ program.command('worker <action>')
       const override = { cli: options.cli as string | undefined, model: options.model as string | undefined };
       const { selected } = resolveRole(session, role, override);
       await warnWorkerModel(role, selected);
-      const terminal = await reconcileRole(session, role, slot, { dsqCommand: invocation(), parentTerminalId: process.env.HC_TERMINAL_ID,
+      const terminal = await reconcileRole(session, role, slot, { dsqCommand: invocation(),
         cwd: options.cwd as string | undefined, cli: selected.cli, model: selected.model }, hc);
       console.log(`${role}/${slot}: ${terminal.address}`);
     } else {

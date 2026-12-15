@@ -66,12 +66,17 @@ Try the request above. The Advisor checks project conventions,
 code and tests first, cites what they establish and brings open behavior
 choices to you before coding. The other roles start on demand.
 
-With v0.8.0, a writable Advisor view on a supported POSIX terminal can
+A writable Advisor view on a supported POSIX terminal can
 show the decision in place. Choose **Approve and continue**, **View details**
 or **Return to discussion**. If the window cannot take a decision, use the
 [separate terminal fallback](docs/cli.md). For a [small, reversible change](docs/workflow.md#lightweight-alternative)
 you can approve requirements and design together. Checks, review and final
 acceptance still apply.
+
+If a filter fails after you clear it, the squad checks related paths such
+as resetting the form and restoring a saved search. When a serious finding
+stays open across three reviewed revisions, the Advisor [revisits the
+assumption behind the fix](docs/workflow.md#resolve-findings).
 
 ## Pick up where you left off
 
@@ -82,7 +87,7 @@ acceptance still apply.
 | Return to the Advisor | `dsq resume feature-search` |
 | Stop all roles for this task | `dsq stop feature-search --include-advisor` |
 
-In v0.9.0, use `dsq attach feature-search` while the Advisor is live or
+Use `dsq attach feature-search` while the Advisor is live or
 `dsq resume feature-search` after a restart. The read-only brief separates
 **Persisted (offline)** decisions, work, changes and next steps from
 **Live (Core)** roles. Press Enter to continue or choose **View details**.

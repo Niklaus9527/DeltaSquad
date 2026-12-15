@@ -16,7 +16,6 @@ export interface Session {
 export interface WorkerOptions {
   dsqCommand: string;
   slot?: number;
-  parentTerminalId?: string;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   cli?: string;
@@ -69,11 +68,13 @@ export interface Assignment {
   candidateId?: string;
   lens?: string;
   round?: number;
-  documents?: { requirements: string; design: string; evidence?: string };
+  documents?: { requirements: string; design: string; evidence?: string; verifyOnReceipt?: true };
   state: 'preparing' | 'intent' | 'dispatch_unknown' | 'completed' | 'failed' | 'blocked' | 'interrupted';
   provider?: ProviderRecord;
   error?: string;
 }
+// A live observation is never part of the persisted assignment.
+export type DispatchResult = Assignment & { cliBlocked?: true };
 export interface Runtime {
   version: 1;
   project: string;

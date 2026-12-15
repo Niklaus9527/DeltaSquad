@@ -240,7 +240,7 @@ interface Progress {
   staleRequest?: string;
   priorLightweight: boolean;
   problem?: string;
-  delivery?: Pick<ReturnType<typeof deliveryStatus>, 'ready' | 'candidateId' | 'blocked' | 'issues'>;
+  delivery?: Pick<ReturnType<typeof deliveryStatus>, 'ready' | 'candidateId' | 'blocked' | 'issues' | 'persistentFindings'>;
   missingCheck?: string;
 }
 
@@ -261,7 +261,15 @@ export function nextAction(progress: Progress) {
   if (approvals.gate3) return 'Accepted. Git and release actions require separate permission.';
   if (delivery?.ready) return 'Advisor: request Gate 3';
   if (missingCheck && delivery?.candidateId && !delivery.blocked) return { candidate: delivery.candidateId, check: missingCheck };
+  // Unresolved findings already contribute one issue. All other issues take precedence.
+  if (delivery?.persistentFindings?.length && delivery.issues.length === 1 && !delivery.blocked) {
+    return 'Advisor: revisit the assumptions behind persistent findings before the next dispatch';
+  }
   return 'Advisor: ' + (delivery?.issues[0] || 'inspect evidence');
+}
+
+function publicDelivery({ persistentFindings, ...details }: ReturnType<typeof deliveryStatus>) {
+  return details;
 }
 
 export function localStatus(session: Session, events = recentEvents(session)) {
@@ -318,7 +326,8 @@ export function localStatus(session: Session, events = recentEvents(session)) {
     changes: { staleInputs, editedDrafts, draftChanges, planChanges, draftFiles, draftWorkspace, requiredGates, runtimeStopping, coreRestartedAt, ...drift },
     next,
   };
-  return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments, delivery: details ?? null, problem, next, continuity };
+  return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments,
+    delivery: details ? publicDelivery(details) : null, problem, next, continuity };
 }
 
 type Status = ReturnType<typeof localStatus>;
@@ -358,6 +367,7 @@ function summary(value: Status) {
       (delivery?.candidateId ? ' current' : ' historical'),
     delivery ? `Checks: ${passed}/${work.checks.length} passed · ${skipped} skipped · ${reviews} verified reviews · ${drift.unresolved.length} open Blocker/Major`
       : work.lastCandidate && `Historical evidence · ${drift.unresolved.length} open Blocker/Major`,
+    drift.persistentFindings && 'Open across three reviewed revisions: ' + drift.persistentFindings.join(', ').slice(0, 160),
     'Changes: ' + (changes.join(' · ') || 'none recorded'),
     warning && !value.next.includes(warning) && warning.slice(0, 180),
     'Next: ' + value.next,

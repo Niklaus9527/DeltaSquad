@@ -57,7 +57,6 @@ export interface BuildRequest {
   reportDir: string;
   contractPath: string;
   dsqCommand: string;
-  parentTerminalId?: string;
 }
 export interface BuiltCommand {
   argv: string[];
@@ -102,6 +101,8 @@ export interface Adapter {
   readonly advisorHint?: string;
   readonly builtin?: boolean;
   readonly reviewerCwd?: 'report_dir';
+  /** Report tool grants used by both the launch arguments and the selection fingerprint. */
+  reviewerPolicy?(reportDir: string): string[];
   readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;

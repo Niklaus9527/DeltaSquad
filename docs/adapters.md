@@ -39,8 +39,8 @@ different controls from the host CLI.
 | --- | --- | --- |
 | `agy` | `soft-policy` | Requests plan mode. Verify the agent can save its report. |
 | `codex` | `os-sandbox` | Passes `-C` with the report directory, requests workspace writes and disables sandbox network access. |
-| `claude` | `tool-policy` | Adds report-directory Write/Edit permissions and disallows NotebookEdit. |
-| `copilot` | `tool-policy` | Adds the report directory and a write rule. A valid parent address also gets a scoped `hc send` rule. |
+| `claude` | `tool-policy` | Requests file reads, specific Git commands and report-directory Write/Edit permissions. Disallows NotebookEdit. |
+| `copilot` | `tool-policy` | Adds the report directory and a write rule for that directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
 New Codex Builders and Reviewers use `-a never`. They should report a
@@ -48,10 +48,16 @@ sandbox restriction and continue the work they can perform. This grants
 no additional access. A Codex Advisor keeps `-a on-request`. Reusing an
 older process preserves its original policy.
 
-These settings describe launch requests. Actual access depends on the
-installed CLI, its policies and the operating system. A tool allow rule
-alone cannot establish that other paths are unwritable. Test the intended
-boundary in a disposable workspace before relying on it.
+Claude Code and Copilot Reviewers return a receipt in their own terminal.
+DeltaSquad no longer preauthorizes reading or sending to another terminal
+for these roles. When the requested grants change, recover outstanding
+tasks by their original UUID before starting a fresh Reviewer.
+
+These settings describe launch requests. The installed CLI, account,
+organization policy and operating system determine actual access. Plan
+mode and tool rules may still prompt for input. A directory grant does
+not restrict writes to a single report. Test the intended boundary in a
+disposable workspace before relying on it.
 
 The [launcher](../src/session/providers.ts) uses the working directory
 validated by the [registry](../src/adapters/index.ts). Builders work in the
@@ -132,6 +138,8 @@ Implement it under `src/adapters/` and add it to the
 role combinations in [presets](../assets/presets/). The `build` method
 returns arguments, a working directory and environment data. A built-in that
 launches a Reviewer in the report directory declares `reviewerCwd: 'report_dir'`.
+When adding Reviewer tool grants, reuse `reviewerPolicy(reportDir)` in
+`build` so the same arguments identify which process can be reused.
 Use `modelCatalog` only for bounded discovery and return an unknown result
 when access cannot be determined. Leave process launch and orchestration
 to the coordinator.

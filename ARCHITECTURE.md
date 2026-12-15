@@ -216,6 +216,10 @@ intent, uncertainty and a block.
   out. A Core notification or idle terminal cannot establish completion.
   Recovery by UUID skips new dispatch preparation. A repeat dispatch with
   a changed role, slot or handoff digest conflicts with the existing record.
+- **During a wait**, a live instance reporting `blocked` after the terminal
+  read can return `cliBlocked: true`. The collector checks identity before
+  and after the read and checks disk again for a late receipt. The hint
+  lives only on the response. A worker's own blocked reply is persisted.
 - **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
   numeric slot and status. It prefers a definitive saved reply and otherwise
   inspects recent terminal output. It can remove a two-space continuation
@@ -304,8 +308,12 @@ do not isolate code from files or networks accessible to the user.
    and log digests. An import cannot claim a managed run.
 3. Once mandatory checks pass, Reviewer dispatch binds the candidate and a
    digest of those results to the UUID, slot, round, lens and report path.
-   [Evidence collection](src/control/evidence.ts) rechecks that snapshot,
-   verifies the structured `DSQ_REVIEW` record and retains the original bytes.
+   For tasks marked `documents.verifyOnReceipt`, [evidence collection](src/control/evidence.ts)
+   rechecks the sealed dispatch and document bytes against the original
+   assignment and approval, then checks mandatory results and log hashes.
+   A matching report and receipt complete the assignment even when those
+   inputs have changed. The report records the failure and cannot resolve
+   findings or satisfy review. Editable slot drafts play no part in recovery.
    Replacing required evidence requires a new review. The digest excludes
    report text and editable summaries. A second review of unchanged code
    does not add a repair round.
@@ -314,7 +322,11 @@ do not isolate code from files or networks accessible to the user.
    confirmed recurrence requires an invariant audit. Three unsuccessful
    repair rounds with unresolved Blocker or Major findings require a design
    and root-cause retrospective. A human must acknowledge the review before
-   automatic repairs resume.
+   automatic repairs resume. Separately, the last three reviewed revisions
+   of this worktree must be distinct and agree on an open severe ID for a
+   persistence hint. Same-revision lenses count together. Conflicting or
+   missing evidence breaks agreement. Acknowledging a retrospective restarts
+   observation. Hints stay outside the retrospective and Gate 3 digests.
 5. Gate 3 recomputes eligibility at request and confirmation. Missing or
    altered required evidence, stale code, scope violations, outstanding work
    and unresolved severe findings block acceptance. When the approved plan

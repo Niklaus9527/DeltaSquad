@@ -13,7 +13,7 @@ import { pending } from '../scope.js';
 import { collectReceipt, reportMatches } from '../receipts.js';
 import { sealReport } from '../control/evidence.js';
 import { escapeTerminalText } from '../shared/validation.js';
-import type { Assignment, Session, Runtime, RuntimeHc, WorkerOptions, ProviderRecord } from './types.js';
+import type { Assignment, DispatchResult, Session, Runtime, RuntimeHc, WorkerOptions, ProviderRecord } from './types.js';
 
 export function roleContract(role: RoleId, env = process.env): { path: string; text: string } {
   const override = path.join(configDir(env), 'roles', `${role}.md`);
@@ -28,18 +28,21 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   const selected = effectiveRoles(session.roles, undefined, { [role]: { cli, model } }, env)[role];
   const adapter = getAdapter(selected.cli, env);
   const workspace = canonicalWorkspace(options.cwd ?? session.workspace);
-  const cwd = launchDirectory(adapter, role, workspace, path.join(session.dir, 'reports'));
-  const selection = sha256(JSON.stringify([selected.cli, selected.model, workspace, cwd]));
+  const reportDir = path.join(session.dir, 'reports');
+  const cwd = launchDirectory(adapter, role, workspace, reportDir);
+  const identity = [selected.cli, selected.model, workspace, cwd];
+  if (role === 'reviewer' && adapter.reviewerPolicy) identity.push(...adapter.reviewerPolicy(reportDir));
+  const selection = sha256(JSON.stringify(identity));
   return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection };
 }
 
-export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: string, parentTerminalId?: string, env = process.env, overrides: Partial<WorkerOptions> = {}): BuiltCommand {
+export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: string, env = process.env, overrides: Partial<WorkerOptions> = {}): BuiltCommand {
   const resolved = resolveRole(session, role, { ...overrides, env });
-  return roleCommand(session, role, resolved, overrides.slot ?? 1, dsqCommand, parentTerminalId, env);
+  return roleCommand(session, role, resolved, overrides.slot ?? 1, dsqCommand, env);
 }
 
 function roleCommand(session: Session, role: RoleId, { selected, adapter, workspace }: ReturnType<typeof resolveRole>,
-  slot: number, dsqCommand: string, parentTerminalId?: string, env = process.env): BuiltCommand {
+  slot: number, dsqCommand: string, env = process.env): BuiltCommand {
   if (!dsqCommand.trim()) throw new Error('A runnable command entrypoint is required');
   const contract = roleContract(role, env);
   const reportDir = path.join(session.dir, 'reports');
@@ -52,7 +55,7 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
   const command = buildAdapterCommand(adapter, { role, mode: ROLE_DEFS[role].mode, writeScope: ROLE_DEFS[role].writeScope,
     model: selected.model, prompt,
     cwd: workspace, workspaceDir: workspace,
-    sessionId: session.sessionId, sessionDir: session.dir, reportDir, contractPath: contract.path, dsqCommand, parentTerminalId });
+    sessionId: session.sessionId, sessionDir: session.dir, reportDir, contractPath: contract.path, dsqCommand });
   if (handoff) {
     command.env.DELTASQUAD_SLOT = String(slot);
     command.env.DELTASQUAD_HANDOFF = handoff;
@@ -91,7 +94,8 @@ function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnT
   } else if (reply) {
     const { report, candidateId, approvalId, round, lens } = task;
     if (reply.status === 'completed' && task.role === 'reviewer' && report && candidateId && approvalId && round && lens) {
-      sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens, evidence: task.documents?.evidence });
+      sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens,
+        documents: task.documents, digest: task.digest });
     }
     task.state = reply.status;
     if (reply.status !== 'completed' && typeof reply.summary === 'string') {
@@ -113,6 +117,8 @@ function receiptLock(session: Session, id: string) {
 
 export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: RuntimeHc, final: boolean) {
   const { id } = prior;
+  const key = providerKey(prior.role, prior.slot);
+  let cliBlocked = false;
   let absent: 'gone' | 'reused_address' | undefined;
   const provider = prior.provider;
   if (!provider) throw new Error('Assignment has no attested provider');
@@ -120,7 +126,6 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
   // different assignment, a stop operation or a human decision.
   const reply = await withStateLock(receiptLock(session, id), () =>
     collectReceipt(session.dir, prior, async () => {
-      const key = providerKey(prior.role, prior.slot);
       const inspect = () => inspectProvider(session, hc, snapshot, key, provider);
       const before = await inspect();
       if (before.kind === 'identity_mismatch') throw new Error('Provider ownership mismatch: ' + key);
@@ -129,19 +134,27 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
         return '';
       }
       const output = await hc.readOutput(provider.address);
-      if ((await inspect()).kind !== 'match') throw new Error('Provider ownership changed during receipt collection: ' + key);
+      const after = await inspect();
+      if (after.kind !== 'match') throw new Error('Provider ownership changed during receipt collection: ' + key);
+      cliBlocked = after.live && after.terminal.status === 'blocked';
       return output;
     }));
-  if (!reply && !final && !absent) return { task: prior, stopWaiting: false };
-  const task = await updateRuntime(session, hc, async runtime => {
+  if (!reply && !final && !absent && !cliBlocked) return { task: prior, stopWaiting: false };
+  const task = await updateRuntime<DispatchResult>(session, hc, async runtime => {
     const task = runtime.assignments[id];
     if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
       || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
     if (!pending(task)) return task;
-    applyReceipt(session, task, reply, absent);
+    // A live CLI observation can shorten this wait, never complete a task.
+    if (reply || final || absent) applyReceipt(session, task, reply, absent);
+    const current = runtime.providers[key];
+    if (cliBlocked && (task.state === 'intent' || task.state === 'dispatch_unknown') && runtime.core === snapshot.core
+      && current?.phase === 'running' && current.instance === provider.instance && current.address === provider.address) {
+      return { ...task, cliBlocked: true };
+    }
     return task;
   });
-  return { task, stopWaiting: !!absent };
+  return { task, stopWaiting: !!absent || !!task.cliBlocked };
 }
 
 async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, expected?: ProviderRecord) {
@@ -258,7 +271,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     const parent = role === 'advisor' ? undefined : state.providers['advisor/1'];
     if (role !== 'advisor' && !parent?.address) throw new Error('A managed Advisor is required before worker startup');
     if (parent) await verifyProvider(session, hc, state, 'advisor/1', parent);
-    const built = roleCommand(session, role, resolved, slot, options.dsqCommand, parent?.address, options.env);
+    const built = roleCommand(session, role, resolved, slot, options.dsqCommand, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');
     const labels = roleLabels(session, state, key, record);
     const terminal = await hc.runRole({ name: workerName(session.ws6, session.sessionId, role, slot), cwd: built.cwd, argv: built.argv,

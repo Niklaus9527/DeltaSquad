@@ -64,9 +64,9 @@ export async function collectReceipt(sessionDir: string, task: Identity, readOut
   const saved = storedReceipt(file, task);
   if (saved && definitive(saved)) return saved;
   const reply = terminalReceipt(await readOutput(), task);
-  if (!reply) return saved;
-  // Older clients may still have written a file while the terminal was read.
+  // A file can arrive during a terminal read even if the screen has no result.
   const latest = storedReceipt(file, task);
+  if (!reply) return latest ?? saved;
   if (latest && definitive(latest)) return latest;
   if (realpathSync(root) !== root) throw new Error('Invalid receipt directory');
   if (!latest || reply.status !== latest.status) atomicWriteJson(file, reply);

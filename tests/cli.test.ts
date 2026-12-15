@@ -741,7 +741,6 @@ test('M1/M4/M5: only existing progress gets the offline and live Advisor brief o
   const f = fixture();
   t.after(f.clean);
   f.ok('setup', '--preset', 'agy-codex', '--yes');
-  assert.equal(f.ok('--version').stdout.trim(), '0.9.0');
   assert.doesNotMatch(f.ok('start', 'task').stdout, /Persisted|Continue to Advisor/);
   const dir = JSON.parse(readFileSync(f.env.DSQ_TEST_ADVISOR!, 'utf8')).env.DELTASQUAD_SESSION_DIR;
   const control = approvalFixture(f, dir);

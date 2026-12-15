@@ -104,13 +104,15 @@ loss. An uncaptured reply can scroll out of reach.
 | `completed` | Inspect the diff, actual test output and any report. Confirm that they still cover the code under review. |
 | `failed` or `interrupted` | Inspect partial changes and confirm the worker has stopped working on this task before preparing a replacement with a fresh UUID. |
 
-In v0.9.0, read the assignment's `error` and `next` in `status --json`.
+Read the assignment's `error` and `next` in `status --json`.
 A missing Reviewer report requires the exact assigned report and UUID.
 Check **Live (Core)** in plain `status` before reading any terminal output.
 An idle terminal alone cannot establish success.
 
 | Diagnostic | Safe recovery |
 | --- | --- |
+| `cliBlocked: true` in a dispatch response | Check the role and slot. Core saw a blocked CLI, possibly for a reason unrelated to permissions. Use existing evidence or allowed tools first. Keep the original UUID. Offline status cannot see live prompts. |
+| Completed review with changed inputs | Check `delivery.reports[].integrity`. A receipt can arrive after the dispatch, approval snapshot, documents or evidence changed. Recover trusted inputs, repeat affected checks and use a new review round and path. Never overwrite a sealed file. |
 | `gone` or `reused_address` | Recovery returns immediately. Verify what happened to the original work. Never read or kill a replacement terminal. |
 | Ownership or identity mismatch | Stop and investigate the instance, labels and worktree. Missing labels alone do not prove a replacement, especially for v0.8.0 records without creation proof. |
 | Core unavailable | Restore connectivity to the original Core and retry the same UUID. A different Core ID blocks automatic reuse. |

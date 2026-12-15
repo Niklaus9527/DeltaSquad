@@ -15,6 +15,55 @@ export interface Review {
   canResolve?: boolean;
 }
 
+function* uniqueReviews<T extends Review>(reviews: readonly T[]) {
+  const seen = new Set<string>();
+  for (const review of reviews) {
+    if (seen.has(review.assignmentId)) continue;
+    seen.add(review.assignmentId);
+    yield review;
+  }
+}
+
+type Observation = Review & { workspace?: string; inputError?: string };
+
+/** A hint about observed revisions, independent of who changed the code. */
+export function persistentFindings(history: readonly Observation[], unresolved: readonly Finding[],
+  workspace: string, resumedAfter?: string): string[] {
+  const ids = new Set(unresolved.filter(item => item.status === 'open' && item.severity !== 'Minor').map(item => item.id));
+  if (!ids.size) return [];
+  const groups: { revision: string; open: Map<string, boolean> }[] = [];
+  let observing = !resumedAfter;
+  for (const review of uniqueReviews(history)) {
+    if (!observing) {
+      observing = review.assignmentId === resumedAfter;
+      continue;
+    }
+    // Late reports are not new observations. Invalid inputs on a current
+    // candidate still mark that revision, but the report cannot vote.
+    if (!review.timely && !review.inputError) continue;
+    if (!review.workspace || !review.revision) {
+      groups.length = 0;
+      continue;
+    }
+    if (review.workspace !== workspace) continue;
+    let group = groups.at(-1);
+    if (review.revision !== group?.revision) {
+      group = { revision: review.revision, open: new Map() };
+      groups.push(group);
+      if (groups.length > 3) groups.shift();
+    }
+    // Damaged evidence leaves a gap. Within one revision a valid conflicting
+    // observation vetoes the ID regardless of the order of the review lenses.
+    if (!review.canResolve || !review.timely) continue;
+    for (const item of review.findings) {
+      if (!ids.has(item.id) || group.open.get(item.id) === false) continue;
+      group.open.set(item.id, item.status === 'open' && item.severity !== 'Minor');
+    }
+  }
+  if (new Set(groups.map(group => group.revision)).size !== 3) return [];
+  return [...ids].filter(id => groups.every(group => group.open.get(id))).sort();
+}
+
 /** Count only an implementation followed by a review, never a poll or a second
  * opinion on the same revision. A human restart opens another repair budget
  * but does not dispose of outstanding findings. */
@@ -22,15 +71,12 @@ export function reviewDecision(reviews: Review[], resumedAfter?: string) {
   const findings = new Map<string, Finding>();
   const recurrences = new Map<string, number>();
   const confirmedFixes = new Set<string>();
-  const seen = new Set<string>();
   const unclassified = new Set<string>();
   let previous: Review | undefined;
   let rounds = 0;
   let retrospective = false;
   const severe = () => [...findings.values()].filter(item => item.severity !== 'Minor' && item.status !== 'resolved');
-  for (const review of reviews) {
-    if (seen.has(review.assignmentId)) continue;
-    seen.add(review.assignmentId);
+  for (const review of uniqueReviews(reviews)) {
     if (review.timely !== false) {
       if (previous && severe().length && review.revision !== previous.revision &&
         review.builders.some(id => !previous!.builders.includes(id))) rounds++;

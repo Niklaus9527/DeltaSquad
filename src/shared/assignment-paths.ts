@@ -7,6 +7,10 @@ export function handoffPath(role: WorkerRole, slot: number): string {
   return `handoffs/${role === 'builder' ? 'b' : 'r'}${slot}.md`;
 }
 
+export const dispatchPath = (id: string) => `handoffs/dispatch-${id}.md`;
+export const documentPath = (kind: 'requirements' | 'design', digest: string) => `handoffs/${kind}-${digest}.md`;
+export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.json`;
+
 export function isReviewReport(report: unknown, round: number | undefined, slot: number): report is string {
   return round !== undefined && Number.isSafeInteger(round) && round > 0 && isSlotNumber(slot)
     && report === `reports/round-${round}-r${slot}.md`;

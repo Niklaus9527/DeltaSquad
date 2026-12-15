@@ -11,7 +11,7 @@ import { appendEvent, isLive } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider } from './session/runtime.js';
 import { collectTaskReceipt, reconcileRole, resolveRole } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
-import type { Assignment, AttachOptions, ProviderRecord, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
+import type { AttachOptions, DispatchResult, ProviderRecord, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
 
 export type * from './session/types.js';
 export * from './session/store.js';
@@ -59,7 +59,7 @@ function existingTask(runtime: Runtime, handoff: ReturnType<typeof readHandoff>)
 }
 
 export async function dispatchAssignment(session: Session, role: RoleId, slot: number, options: DispatchOptions,
-  hc: RuntimeHc = new HcClient(options.env)): Promise<Assignment> {
+  hc: RuntimeHc = new HcClient(options.env)): Promise<DispatchResult> {
   if (role === 'advisor') throw new Error('Advisor cannot receive worker dispatch');
   const key = providerKey(role, slot);
   const handoff = readHandoff(session, role, slot);
@@ -170,13 +170,13 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   return recoverAssignment(session, id, hc, deadline - performance.now());
 }
 
-export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0): Promise<Assignment> {
+export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0): Promise<DispatchResult> {
   const deadline = performance.now() + timeoutMs;
   let interval = 1000;
   let useSignal = true;
   for (;;) {
     const final = performance.now() >= deadline;
-    let task: Assignment | undefined;
+    let task: DispatchResult | undefined;
     try {
       const result = await readAssignment(session, id, hc, final);
       task = result.task;

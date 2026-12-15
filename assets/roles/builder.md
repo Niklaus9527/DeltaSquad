@@ -35,8 +35,10 @@ the scope yourself.
 - For behavior changes reproduce the trigger, add a meaningful test and
   implement the correction. Exercise core logic directly. Stub only external
   processes. Cover relevant boundaries, failure and concurrency cases.
-- For each review finding, inspect the source, trigger, broken requirement
-  and consequence. Give the Advisor counterevidence for disputed findings.
+- For a serious finding, trace its trigger through all related entry points.
+  Identify the shared constraint and choose the simplest fix within scope.
+  Test a failing example and a normal case that must keep working. Explain
+  what the previous attempt missed and challenge proposed fixes with evidence.
   The Reviewer determines resolution. Do not weaken tests to obtain a pass.
 - Run only authorized development checks within the assigned environment.
   Record the actual commands, working directory, exit codes, counts and

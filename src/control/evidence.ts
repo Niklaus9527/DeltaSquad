@@ -2,12 +2,12 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
-import { isReviewReport } from '../shared/assignment-paths.js';
+import { dispatchPath, documentPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
-import { observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
+import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
 import { baselineAdditions, compareSnapshots, explicitPaths, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
-import { reviewDecision, type Finding, type Review } from './decisions.js';
+import { persistentFindings, reviewDecision, type Finding, type Review } from './decisions.js';
 
 type Approval = { id: string; plan: Plan };
 interface Candidate {
@@ -53,8 +53,11 @@ interface ReviewTask {
   round: number;
   lens: string;
   evidence?: string;
+  documents?: Assignment['documents'];
+  digest?: string;
 }
 interface Report extends Review {
+  inputError?: string;
   evidence?: string;
   candidateId: string;
   lens: string;
@@ -332,10 +335,10 @@ function reviewHistory(ctx: Context, state: Ledger) {
     const proof = candidate && relevant && evidenceFor(candidate);
     const changed = !candidate || (proof && (row.evidence
       ? !basisMatches(ctx, row.evidence, proof.digest) : index < proof.replaced));
-    const integrity = !row.verified ? 'unverified' : !row.timely ? 'stale on receipt'
+    const integrity = !row.verified ? 'unverified' : !row.timely ? row.inputError ?? 'stale on receipt'
       : !matches(ctx, row.original, row.digest) ? 'original changed' : !matches(ctx, row.report, row.digest) ? 'report changed'
       : changed ? 'evidence changed' : 'verified';
-    return { ...row, integrity, canResolve: integrity === 'verified' };
+    return { ...row, workspace: candidate?.workspace, integrity, canResolve: integrity === 'verified' };
   });
   const restart = state.restarts.at(-1);
   const resumed = restart && matches(ctx, restart.original, restart.digest) ? restart.after : undefined;
@@ -344,13 +347,37 @@ function reviewHistory(ctx: Context, state: Ledger) {
   if (!rules.blocked && history.some(row => row.verified && !row.canResolve)) {
     rules.blocked = reviewDecision(state.reports.filter(row => row.verified), resumed).blocked;
   }
-  return { history, rules, checks: current && evidenceFor(current).results };
+  return { history, rules, resumed, checks: current && evidenceFor(current).results };
 }
 
 function stillCurrent(state: Ledger, candidate: Candidate): boolean {
   if (candidate.id !== state.candidates.at(-1)?.id) return false;
   try { return candidate.revision === hash(snapshot(candidate.workspace, candidate.files)); }
   catch { return false; } // Preserve the receipt and findings, never assume a missing worktree is current.
+}
+
+function reviewInputError(ctx: Context, task: ReviewTask, state: Ledger, candidate: Candidate, evidence?: string) {
+  const { documents, digest } = task;
+  // Older dispatches also pinned both documents. Only the verification
+  // marker and (before mandatory evidence) the check digest were optional.
+  if (('documents' in task || digest !== undefined) && (!documents?.requirements || !documents.design ||
+    (documents.verifyOnReceipt !== undefined && documents.verifyOnReceipt !== true))) return 'invalid document binding';
+  if (documents?.verifyOnReceipt) {
+    if (!digest || !matches(ctx, dispatchPath(task.id), digest)) return 'dispatch changed';
+    let originals;
+    try { originals = approvedDocuments(ctx, task.approvalId); }
+    catch { return 'approval snapshot unavailable'; }
+    for (const kind of ['requirements', 'design'] as const) {
+      const expected = sha256(originals[kind]);
+      if (documents[kind] !== documentPath(kind, expected) || !matches(ctx, documents[kind], expected)) {
+        return kind + ' changed';
+      }
+    }
+    if (!evidence || documents.evidence !== evidence) return 'missing evidence binding';
+  }
+  if (evidence && !basisMatches(ctx, evidence, basis(candidate, checkResults(ctx, state, candidate, candidate.id)).digest)) {
+    return documents?.verifyOnReceipt ? 'evidence changed on receipt' : 'stale on receipt';
+  }
 }
 
 export function sealReport(ctx: Context, task: ReviewTask): void {
@@ -360,10 +387,14 @@ export function sealReport(ctx: Context, task: ReviewTask): void {
   if (state.reports.some(row => row.assignmentId === task.id)) return;
   const body = readText(localPath(ctx.dir, task.report));
   const findings = parseFindings(task, body);
-  const current = !task.evidence || basisMatches(ctx, task.evidence,
-    basis(candidate, checkResults(ctx, state, candidate, candidate.id)).digest);
+  // Receipt and acceptance are distinct. Consume the UUID even if the inputs
+  // went stale, without letting a later file restoration revive the review.
+  const evidence = task.documents?.evidence ?? task.evidence;
+  const inputError = reviewInputError(ctx, task, state, candidate, evidence);
+  const current = stillCurrent(state, candidate);
   state.reports.push({ assignmentId: task.id, candidateId: candidate.id, revision: candidate.revision, builders: candidate.builders,
-    lens: task.lens, slot: task.slot, round: task.round, evidence: task.evidence, timely: current && stillCurrent(state, candidate),
+    lens: task.lens, slot: task.slot, round: task.round, evidence,
+    inputError: current ? inputError : undefined, timely: current && !inputError,
     report: task.report, original: saveOriginal(ctx, body), digest: sha256(body), verified: !!findings, findings: findings ?? [] });
   reviewHistory(ctx, state); // Reject altered finding identities before publishing the record.
   atomicWriteJson(stateFile(ctx), state);
@@ -414,7 +445,7 @@ function basis(candidate: Candidate, results: ReturnType<typeof checkResults>) {
 }
 
 function basisMatches(ctx: Context, evidence: string, digest: string) {
-  return evidence === digest && matches(ctx, `handoffs/evidence-${digest}.json`, digest);
+  return evidence === digest && matches(ctx, evidencePath(digest), digest);
 }
 
 export function reviewBasis(ctx: Context, candidate: Candidate) {
@@ -443,7 +474,7 @@ function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
   const state = ledger(ctx);
   const plan = approval.plan;
   const current = state.baselines.some(base => base.data.workspace === plan.workspace) ? inspect(ctx, state, approval) : undefined;
-  const { history, rules, checks } = reviewHistory(ctx, state);
+  const { history, rules, resumed, checks } = reviewHistory(ctx, state);
   // This detects net changes beyond the assignments. It cannot identify who wrote a file.
   const sent = tasks.filter(task => task.workspace === plan.workspace && task.approvalId && task.provider);
   const dispatched = new Set(sent.filter(task => task.role === 'builder').flatMap(task => task.scope));
@@ -453,7 +484,8 @@ function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
   if (unattributed.length) violations.push(`Changes outside dispatched scope (unattributed): ${JSON.stringify(unattributed)}`);
   if (rules.blocked) violations.push(rules.blocked);
   const blocked = violations.join('. ') || undefined;
-  return { state, current, history, rules, unattributed, blocked, checks: current?.saved && checks ? checks : checkResults(ctx, state, plan) };
+  return { state, current, history, rules, resumed, unattributed, blocked,
+    checks: current?.saved && checks ? checks : checkResults(ctx, state, plan) };
 }
 
 export function assertCanBuild(ctx: Context, approval: Approval) {
@@ -489,7 +521,7 @@ function mergeRevisionFindings(history: ReturnType<typeof reviewHistory>['histor
 
 // A local read only. The history of an assignment never changes when its evidence ages.
 export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAssignments(ctx)) {
-  const { state, current, history, rules, unattributed, blocked, checks } = writeState(ctx, approval, tasks);
+  const { state, current, history, rules, resumed, unattributed, blocked, checks } = writeState(ctx, approval, tasks);
   const plan = approval.plan;
   const candidate = current?.saved;
   mergeRevisionFindings(history, rules, current?.revision);
@@ -534,7 +566,9 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
     ].filter(Boolean).join('\n'),
   };
   // Extra historical context is deliberately outside the signed delivery digest.
+  const persistent = persistentFindings(history, rules.unresolved, plan.workspace, resumed);
   return { ...delivery, ...details, lastCandidate: candidateReference(state),
+    ...(persistent.length ? { persistentFindings: persistent } : {}),
     gitDrift: current?.gitDrift ?? [],
     staleChecks: staleCheckIds(state, checks) };
 }
@@ -564,6 +598,7 @@ interface WorkspaceContinuity {
   staleChecks: string[];
   staleReviews: string[];
   unresolved: Finding[];
+  persistentFindings?: string[];
   blocked?: string;
 }
 
@@ -577,10 +612,11 @@ export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFil
       const { workspace, baselineAt, git, changed, changes, outside, gitDrift, lastCandidate, staleChecks, reports, unresolved, blocked } = delivery;
       Object.assign(view, { workspace, baselineAt, git, changed, changes, outsideApproved: outside, gitDrift, lastCandidate,
         staleChecks, staleReviews: reports.filter(row => row.status === 'stale').map(row => row.assignmentId), unresolved, blocked });
+      if (delivery.persistentFindings) view.persistentFindings = delivery.persistentFindings;
     } else {
       const state = ledger(ctx);
       view.lastCandidate = candidateReference(state);
-      const { history, rules } = reviewHistory(ctx, state);
+      const { history, rules, resumed } = reviewHistory(ctx, state);
       view.unresolved = rules.unresolved;
       view.blocked = rules.blocked;
       view.staleChecks = staleCheckIds(state, []);
@@ -594,6 +630,8 @@ export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFil
       const { covered } = coverageOf(ctx, state, base, allowed);
       const current = snapshot(base.data.workspace, covered);
       mergeRevisionFindings(history, rules, hash(current));
+      const persistent = persistentFindings(history, rules.unresolved, base.data.workspace, resumed);
+      if (persistent.length) view.persistentFindings = persistent;
       const { changed, changes, outside, gitDrift, issues } = compareSnapshots(base.data, current, allowed);
       view.git = current.git;
       view.changed = changed;

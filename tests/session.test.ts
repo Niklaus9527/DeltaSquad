@@ -254,12 +254,13 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
       assert.match(prompt, /Do not edit source or write reports on startup/);
       assert.match(prompt, /Remain in this interactive session/);
       if (role === 'reviewer') {
+        assert.match(prompt, /DSQ verifies SHA-256/);
         assert.match(prompt, /round, slot, review lens, and exact report path/);
         assert.match(prompt, /reports\/round-<N>-r<slot>\.md/);
       }
     }
     assert.equal(new Set(external.commands().filter(command => command.labels.ds_role !== 'advisor').map(command => command.env.DELTASQUAD_HANDOFF)).size, 4);
-    const advisor = buildRoleCommand(s, 'advisor', 'node /cli.js', undefined, f.env);
+    const advisor = buildRoleCommand(s, 'advisor', 'node /cli.js', f.env);
     const advisorPrompt = advisor.argv[advisor.argv.indexOf('--prompt') + 1];
     assert.equal(advisorPrompt.split(roleContract('advisor', f.env).text).length, 2);
     assert.match(advisorPrompt, /DeltaSquad command: node \/cli\.js/);
@@ -271,7 +272,7 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
     assert.equal(advisor.env.DELTASQUAD_HANDOFF, undefined);
     mkdirSync(path.join(configDir(f.env), 'roles'), { recursive: true });
     writeFileSync(path.join(configDir(f.env), 'roles', 'advisor.md'), 'Custom procedure');
-    const custom = buildRoleCommand(s, 'advisor', 'dsq', undefined, f.env);
+    const custom = buildRoleCommand(s, 'advisor', 'dsq', f.env);
     const prompt = custom.argv[custom.argv.indexOf('--prompt') + 1];
     assert.match(prompt, /^Custom procedure\nWorkspace:/);
     assert.ok(prompt.includes(s.dir));
@@ -309,7 +310,7 @@ test('M9: managed workers reject ownership tampering and replace explicit model 
     assert.notEqual(third.address, second.address);
     assert.equal(third.cwd, canonicalWorkspace(f.root));
     assert.deepEqual(external.killed(), [first.address, second.address]);
-    assert.throws(() => buildRoleCommand(s, 'builder', '', undefined, f.env), /command|entry|invocation/i);
+    assert.throws(() => buildRoleCommand(s, 'builder', '', f.env), /command|entry|invocation/i);
     await assert.rejects(reconcileRole(s, 'builder', 0, options, hc), /slot/);
   } finally { f.cleanup(); }
 });
@@ -1095,7 +1096,8 @@ test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t
     assert.equal(JSON.parse(evidence).candidateId, candidateId);
     assert.equal(JSON.parse(evidence).checks[0].status, 'passed');
     assert.equal(message.round, 1); assert.equal(message.lens, 'behavior');
-    assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design, evidence: message.evidence });
+    assert.deepEqual(assignment.documents, { requirements: message.requirements, design: message.design,
+      evidence: message.evidence, verifyOnReceipt: true });
     assert.equal(message.handoff, `handoffs/dispatch-${id}.md`);
     assert.equal(message.source, 'handoffs/r1.md');
     assert.equal(message.digest, createHash('sha256').update(readFileSync(path.join(f.session.dir, message.handoff))).digest('hex'));
@@ -1107,7 +1109,9 @@ test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t
       assert.deepEqual(readFileSync(path.join(f.session.dir, message[key])), body);
     }
     assert.ok(!payload.includes(f.session.dir));
-    assert.match(message.instruction, /SHA-256/); assert.match(message.instruction, /DELTASQUAD_SESSION_DIR/); assert.match(message.instruction, /DSQ_RESULT/);
+    assert.match(message.instruction, /DSQ verifies SHA-256/);
+    assert.match(message.instruction, /DELTASQUAD_SESSION_DIR/);
+    assert.match(message.instruction, /DSQ_RESULT/);
     const bytes = Buffer.byteLength(payload, 'utf8');
     assert.ok(bytes < 900, `Reviewer dispatch payload is ${bytes} bytes; expected fewer than 900`);
     t.diagnostic(`Reviewer dispatch payload: ${bytes} UTF-8 bytes`);
@@ -2199,6 +2203,8 @@ async function pendingWorker(t: { after(fn: () => void): void }, timestamps: boo
   const row = f.rows.get(address)!;
   const receipt = path.join(f.session.dir, 'handoffs', 'result-' + id + '.json');
   const save = (status: string) => writeFileSync(receipt, JSON.stringify({ assignment_id: id, role, slot: 1, status }));
+  const review = () => writeFileSync(path.join(f.session.dir, report), 'DSQ_REVIEW ' + JSON.stringify({
+    assignment_id: id, candidateId: task.candidateId, round: 1, slot: 1, lens: 'logic', findings: [] }));
   const recover = (timeout = 0) => recoverAssignment(f.session, id, f.hc, timeout);
   const stop = () => stopManagedRoles(f.session, f.hc);
   const state = async () => (await listRuntime(f.session, f.hc))!;
@@ -2209,8 +2215,148 @@ async function pendingWorker(t: { after(fn: () => void): void }, timestamps: boo
     f.hc.waitForOutput = async () => assert.fail('waited on absent provider');
     f.hc.killAndRemove = async () => assert.fail('killed foreign terminal');
   };
-  return { ...f, task, id, address, row, receipt, save, recover, stop, state, remove, report };
+  return { ...f, task, id, address, row, receipt, save, review, recover, stop, state, remove, report };
 }
+
+for (const stop of [false, true]) {
+  test((stop ? 'stop' : 'recovery') + ' collects a Reviewer result without accepting changed dispatch materials', async t => {
+    const f = await pendingWorker(t, false, true);
+    f.review();
+    const sealed = path.join(f.session.dir, String(f.sends[0].message.handoff));
+    const original = readFileSync(sealed);
+    writeFileSync(sealed, 'changed');
+    if (stop) await f.stop();
+    else await f.recover();
+    const received = (await f.state()).assignments[f.id];
+    assert.equal(received.state, 'completed');
+    const delivery = localStatus(f.session).delivery!;
+    assert.equal(delivery.ready, false);
+    assert.match(delivery.reports[0].integrity, /dispatch changed/);
+    writeFileSync(sealed, original);
+    assert.deepEqual(await f.recover(), received);
+    assert.deepEqual(localStatus(f.session).delivery!.reports, delivery.reports);
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test('recovery rejects missing and malformed bindings while accepting a pre-v0.10 review', async t => {
+  for (const mode of ['absent', 'invalid', 'legacy']) {
+    const f = await pendingWorker(t, false, true);
+    f.review();
+    const file = path.join(f.session.dir, 'runtime.json');
+    const runtime = JSON.parse(readFileSync(file, 'utf8'));
+    const task = runtime.assignments[f.id];
+    if (mode === 'absent') delete task.documents;
+    if (mode === 'invalid') task.documents.verifyOnReceipt = false;
+    if (mode === 'legacy') delete task.documents.verifyOnReceipt;
+    else writeFileSync(path.join(f.session.dir, String(f.sends[0].message.handoff)), 'different bytes');
+    writeFileSync(file, JSON.stringify(runtime));
+    assert.equal((await f.recover()).state, 'completed');
+    const delivery = localStatus(f.session).delivery!;
+    assert.equal(delivery.reports[0].integrity, mode === 'legacy' ? 'verified' : 'invalid document binding');
+    assert.equal(delivery.ready, mode === 'legacy');
+  }
+});
+
+test('a live CLI block ends the wait without changing the assignment or releasing files', async t => {
+  const f = await pendingWorker(t);
+  const before = (await f.state()).assignments[f.id];
+  const events = () => readFileSync(path.join(f.session.dir, 'events.jsonl'), 'utf8');
+  const prior = events();
+  f.hc.waitForOutput = async () => assert.fail('waited on a blocked CLI');
+  f.hc.readOutput = async () => {
+    f.row.status = 'blocked';
+    return 'private terminal text';
+  };
+  assert.deepEqual(await f.recover(60_000), { ...before, cliBlocked: true });
+  assert.deepEqual((await f.state()).assignments[f.id], before);
+  assert.equal(events(), prior);
+  assert.ok(!('cliBlocked' in localStatus(f.session).assignments[0]));
+  assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /active/);
+  const single = await f.recover();
+  assert.equal(single.state, 'dispatch_unknown', 'a single status query still performs its final read');
+  assert.equal(single.cliBlocked, true);
+  assert.ok(!('cliBlocked' in (await f.state()).assignments[f.id]));
+  f.save('completed');
+  const done = await f.recover();
+  assert.equal(done.state, 'completed');
+  assert.equal(done.cliBlocked, undefined);
+  assert.equal(f.sends.length, 1);
+});
+
+test('explicit receipts take precedence over CLI status even when they arrive during the read', async t => {
+  const f = await pendingWorker(t);
+  f.row.status = 'blocked';
+  f.hc.waitForOutput = async () => assert.fail('waited after receiving a result');
+  f.hc.readOutput = async () => {
+    f.save('blocked');
+    return '';
+  };
+  const blocked = await f.recover(60_000);
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.cliBlocked, undefined);
+  f.hc.readOutput = async () => {
+    f.save('completed');
+    return 'unrelated output';
+  };
+  const done = await f.recover(60_000);
+  assert.equal(done.state, 'completed');
+  assert.equal(done.cliBlocked, undefined);
+  const reviewer = await pendingWorker(t, false, true);
+  reviewer.row.status = 'blocked';
+  reviewer.hc.waitForOutput = async () => assert.fail('waited on a blocked Reviewer');
+  const missing = await reviewer.recover(60_000);
+  assert.equal(missing.state, 'dispatch_unknown');
+  assert.match(missing.error!, /exact report/);
+  assert.equal(missing.cliBlocked, true);
+  reviewer.review();
+  const reviewed = await reviewer.recover();
+  assert.equal(reviewed.state, 'completed');
+  assert.equal(reviewed.cliBlocked, undefined);
+});
+
+test('only the verified live status after the read can signal a CLI block', async t => {
+  const f = await pendingWorker(t);
+  for (const status of ['idle', 'error', undefined, 'blocked']) {
+    f.row.status = 'blocked';
+    f.hc.readOutput = async () => {
+      f.row.status = status;
+      if (status === 'blocked') f.row.state = 'finished';
+      return '⚠ blocked: waiting for approval';
+    };
+    assert.equal((await f.recover()).cliBlocked, undefined);
+  }
+  f.row.state = 'live';
+  f.hc.readOutput = async () => { throw new HcError('read', { ok: false, code: 1, stdout: '', stderr: 'offline' }); };
+  await assert.rejects(f.recover(), HcError);
+  f.hc.readOutput = async () => {
+    f.row.labels.ds_instance = randomUUID();
+    return '';
+  };
+  await assert.rejects(f.recover(), /ownership/);
+});
+
+test('a CLI block cannot mask a lost acknowledgement or prevent explicit stop', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  f.approve();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  f.setBehavior('throw');
+  const id = f.handoff();
+  f.hc.readOutput = async address => {
+    f.rows.get(address)!.status = 'blocked';
+    return '';
+  };
+  f.hc.waitForOutput = async () => assert.fail('waited on a blocked CLI');
+  await assert.rejects(dispatchAssignment(f.session, 'builder', 1, { ...f.options, timeoutMs: 60_000 }, f.hc), /timed out after send/);
+  const result = await recoverAssignment(f.session, id, f.hc, 60_000);
+  assert.equal(result.cliBlocked, true);
+  assert.equal(result.state, 'dispatch_unknown');
+  assert.match(result.error!, /timed out after send/);
+  await stopManagedRoles(f.session, f.hc);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'interrupted');
+  assert.equal(f.sends.length, 1);
+});
 
 // Run the production decoder and both ownership probes against scripted Core
 // replies. Only the external command is simulated. Null means structured loss.
@@ -2611,8 +2757,10 @@ for (const [role, status] of [['builder', 'completed'], ['builder', 'failed'], [
   test('SC-03: stop adopts a concurrent ' + role + ' ' + status + ' receipt exactly once', async t => {
     const f = await pendingWorker(t, false, role === 'reviewer');
     f.output.clear();
-    if (role === 'reviewer') writeFileSync(path.join(f.session.dir, f.report), 'DSQ_REVIEW ' + JSON.stringify({
-      assignment_id: f.id, candidateId: f.task.candidateId, round: 1, slot: 1, lens: 'logic', findings: [] }));
+    if (role === 'reviewer') {
+      f.review();
+      f.row.status = 'blocked';
+    }
     const inspected = latch(), resumeStop = latch(), saved = latch(), resumeRecovery = latch();
     const get = f.hc.getTerminal, core = f.hc.coreIdentity;
     let probes = 0;
