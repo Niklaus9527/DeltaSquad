@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import childProcess, { execFile, spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -170,6 +171,7 @@ test('real executor runs only in a disposable macOS sandbox and seals the stream
     return;
   }
   assert.equal(request.status, 'passed', JSON.stringify(request));
+  assert.equal(f.read('control/preflight.json').details.requiresBatchConfirmation, false);
   assert.equal(request.details.passed, 1);
   assert.equal(request.details.source, 'dsq');
   assert.equal(request.details.run.revision, f.candidate.revision);
@@ -179,6 +181,101 @@ test('real executor runs only in a disposable macOS sandbox and seals the stream
   assert.equal(f.status().ready, false, 'A passing execution is not a review');
   f.write(request.details.output, 'replacement');
   assert.equal(f.status().checks[0].status, 'output changed');
+});
+
+if (process.platform === 'darwin') {
+  function mockProbe(t: TestContext, effect: (attempt: number) => void) {
+    const launch = childProcess.execFile;
+    let attempts = 0;
+    t.mock.method(childProcess, 'execFile', (...args: unknown[]) => {
+      if (args[0] === '/usr/bin/sandbox-exec') effect(++attempts);
+      return Reflect.apply(launch, childProcess, args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    return () => attempts;
+  }
+  function busy() {
+    throw Object.assign(new Error('busy'), { code: 'EAGAIN', syscall: 'spawn /usr/bin/sandbox-exec' });
+  }
+
+  test('preflight reports a busy probe without retrying or recording a project result', async t => {
+    const f = fixture(t);
+    const attempts = mockProbe(t, busy);
+    await requestVerification(f.s);
+    await f.run();
+    assert.equal(attempts(), 1);
+    assert.equal(f.read('control/preflight.json').status, 'blocked');
+    assert.equal(f.read('evidence/index.json').results.length, 0);
+  });
+
+  test('a transient probe launch failure retries once before the real isolated test runs', async t => {
+    const f = fixture(t, "require('node:test')('once', () => {})");
+    const attempts = mockProbe(t, n => { if (n === 1) busy(); });
+    const original = await requestVerification(f.s, f.candidate.id);
+    await f.run();
+    const done = f.read('control/verification.json');
+    assert.equal(done.id, original.id);
+    assert.equal(done.probeRetries, 1);
+    assert.equal(attempts(), 2);
+    assert.equal(done.status, 'passed', JSON.stringify(done));
+    assert.equal(f.read('evidence/index.json').results.length, 1);
+  });
+
+  test('persistent EAGAIN stops after two probes, explicit retry still asks and probes once', async t => {
+    const f = fixture(t);
+    const attempts = mockProbe(t, busy);
+    const verify = (retry = false) => requestVerification(f.s, f.candidate.id, retry);
+    await verify();
+    await f.run();
+    assert.equal((await verify()).status, 'blocked');
+    assert.match(f.read('control/verification.json').details, /EAGAIN/);
+    assert.equal(attempts(), 2);
+    await verify(true);
+    let asked = 0;
+    await f.run(async () => { asked++; return 'accept'; });
+    assert.equal(asked, 1);
+    assert.equal(attempts(), 3);
+    assert.equal(f.read('evidence/index.json').results.length, 0);
+  });
+
+  for (const cause of ['disconnect', 'drift', 'orphan', 'read failure']) {
+    test('a probe cannot retry after ' + cause, async t => {
+      const f = fixture(t);
+      const original = await requestVerification(f.s, f.candidate.id);
+      const attempts = mockProbe(t, () => {
+        if (cause === 'disconnect') f.observer.abort();
+        if (cause === 'drift') writeFileSync(f.source, 'changed');
+        if (cause === 'orphan') f.write('control/verification.json', JSON.stringify({ ...original, status: 'running', owner: 0 }));
+        if (cause === 'read failure') throw Object.assign(new Error('busy'), { code: 'EAGAIN', syscall: 'read' });
+        busy();
+      });
+      await f.run();
+      assert.equal(attempts(), 1);
+      assert.equal(f.read('evidence/index.json').results.length, 0);
+      if (cause === 'orphan') assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'unknown');
+    });
+  }
+
+  test('a failed project test mentioning EAGAIN does not retry the probe or the project', async t => {
+    const f = fixture(t, "require('node:test')('failed', () => { throw new Error('EAGAIN'); })");
+    const attempts = mockProbe(t, () => {});
+    await requestVerification(f.s, f.candidate.id);
+    await f.run();
+    assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'failed');
+    assert.equal(attempts(), 1);
+    assert.equal(f.read('evidence/index.json').results.length, 1);
+  });
+}
+
+if (process.platform === 'darwin') test('a failed test remains a repair trigger when another test skips', async t => {
+  const f = fixture(t, "const test = require('node:test'); test('fails', () => {throw Error()}); test.skip('skip', () => {})");
+  await requestVerification(f.s, f.candidate.id);
+  await f.run();
+  const result = f.status();
+  assert.equal(result.checks[0].status, 'failed');
+  assert.deepEqual(result.repair?.failures, ['unit']);
+  assert.equal(result.ready, false);
 });
 
 if (process.platform === 'darwin') test('a real required skip cannot pass and a declined retry stays declined', async t => {
@@ -290,6 +387,17 @@ test('a reported-only plan never promises a runnable check', async t => {
 });
 
 if (process.platform !== 'win32') {
+  test('local preflight separates batch trust from required external reports without exposing PATH', async t => {
+    const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit' }, { id: 'extra', command: 'sample', optional: true }]);
+    await requestVerification(f.s);
+    await f.run();
+    const { details } = f.read('control/preflight.json');
+    assert.equal(details.requiresBatchConfirmation, true);
+    assert.deepEqual(details.requiredReports, ['external']);
+    assert.equal(details.env, undefined);
+    assert.equal(f.read('evidence/index.json').results.length, 0);
+  });
+
   test('Reviewer input embeds only complete bounded text logs from the current DSQ checks', async t => {
     const f = fixture(t, [
       "if (process.argv[2] === 'binary') process.stdout.write(Buffer.from([0xff, 0]));",

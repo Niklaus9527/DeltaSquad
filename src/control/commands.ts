@@ -15,6 +15,7 @@ import {
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
 import { verificationHint } from './verification.js';
+import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
 import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
 
@@ -259,7 +260,9 @@ interface Progress {
   staleRequest?: string;
   priorLightweight: boolean;
   problem?: string;
-  delivery?: Pick<ReturnType<typeof deliveryStatus>, 'ready' | 'candidateId' | 'blocked' | 'issues' | 'persistentFindings'>;
+  delivery?: Pick<ReturnType<typeof deliveryStatus>, 'ready' | 'candidateId' | 'blocked' | 'issues' | 'persistentFindings'> & {
+    repair?: ReturnType<typeof deliveryStatus>['repair'];
+  };
   missingCheck?: string;
 }
 
@@ -279,15 +282,21 @@ export function nextAction(progress: Progress) {
   if (problem) return 'Advisor: inspect verification failure: ' + problem;
   if (approvals.gate3) return 'Accepted. Git and release actions require separate permission.';
   if (delivery?.ready) return 'Advisor: request Gate 3';
-  if (missingCheck && delivery?.candidateId && !delivery.blocked) return { candidate: delivery.candidateId, check: missingCheck };
   // Unresolved findings already contribute one issue. All other issues take precedence.
   if (delivery?.persistentFindings?.length && delivery.issues.length === 1 && !delivery.blocked) {
     return 'Advisor: revisit the assumptions behind persistent findings before the next dispatch';
   }
+  if (delivery?.repair) {
+    const { failures, open, prior } = delivery.repair;
+    if (prior) return 'Advisor: no new candidate after repair ' + prior + '. Inspect the original result and unchanged files.';
+    const reason = failures.length ? failures.join(', ') + ' failed' : 'open findings ' + open.join(', ');
+    return 'Advisor: ' + reason + '. Inspect the cause before retrying. Dispatch an in-scope code fix, then verify the new candidate.';
+  }
+  if (missingCheck && delivery?.candidateId && !delivery.blocked) return { candidate: delivery.candidateId, check: missingCheck };
   return 'Advisor: ' + (delivery?.issues[0] || 'inspect evidence');
 }
 
-function publicDelivery({ persistentFindings, ...details }: ReturnType<typeof deliveryStatus>) {
+function publicDelivery({ persistentFindings, repair, ...details }: ReturnType<typeof deliveryStatus>) {
   return details;
 }
 
@@ -305,7 +314,7 @@ export function localStatus(session: Session, events = recentEvents(session)) {
     id: task.id, role: task.role, slot: task.slot, state: task.state, scope: task.scope,
     error: task.error && redactDiagnosticsText(task.error),
     workspace: task.workspace, cwd: task.provider?.cwd, report: task.report, candidateId: task.candidateId,
-    approvalId: task.approvalId, evidence: task.approvalId ? 'recorded' : 'legacy-unverified',
+    approvalId: task.approvalId, repairOf: task.repairOf, evidence: task.approvalId ? 'recorded' : 'legacy-unverified',
   }));
   const status = inspectApprovals(session, approval => runtimeError ? undefined : deliveryStatus(session, approval, tasks));
   const { approvals, plan, delivery: details, history } = status;
@@ -386,6 +395,7 @@ function summary(value: Status) {
       (delivery?.candidateId ? ' current' : ' historical'),
     delivery ? `Checks: ${passed}/${work.checks.length} passed · ${skipped} skipped · ${reviews} verified reviews · ${drift.unresolved.length} open Blocker/Major`
       : work.lastCandidate && `Historical evidence · ${drift.unresolved.length} open Blocker/Major`,
+    delivery && delivery.rounds > 0 && `Repair rounds: ${delivery.rounds}/${repairLimit}`,
     drift.persistentFindings && 'Open across three reviewed revisions: ' + drift.persistentFindings.join(', ').slice(0, 160),
     'Changes: ' + (changes.join(' · ') || 'none recorded'),
     warning && !value.next.includes(warning) && warning.slice(0, 180),

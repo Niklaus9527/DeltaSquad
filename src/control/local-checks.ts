@@ -3,12 +3,11 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveCommand } from '../hc.js';
-import type { Context, Plan } from './approvals.js';
+import { localCheckScope as scope, type Context, type Plan } from './approvals.js';
 import { fileHash } from './candidate.js';
 import type { ManagedCheck } from './evidence.js';
 import { copyInputs, executeCheck, inputs, outside, verifyCopy, type Input } from './executor.js';
 
-const scope = 'Trusted local code • runs as your account without a sandbox. Scripts can access files, credentials and the network.';
 const scratch = () => mkdtempSync(path.join(realpathSync(homedir()), '.dsq-verify-'));
 
 export function localTools(plan: Plan, sessionDir: string) {

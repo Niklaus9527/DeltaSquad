@@ -7,9 +7,9 @@ import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
 import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
 import { baselineAdditions, compareSnapshots, explicitPaths, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
-import { persistentFindings, reviewDecision, type Finding, type Review } from './decisions.js';
+import { persistentFindings, repairLimit, repairStop, reviewDecision, type Finding, type Review } from './decisions.js';
 
-type Approval = { id: string; plan: Plan };
+type Approval = { id: string; plan: Plan; repairs?: true; lightweight?: boolean; assignmentId?: string; accepted?: true };
 interface Candidate {
   id: string;
   generation: number;
@@ -24,6 +24,7 @@ interface Candidate {
   checks: Plan['checks'];
   files: string[];
   builders: string[];
+  repairOf?: string;
   capturedAt: string;
 }
 interface Check {
@@ -83,7 +84,7 @@ interface Ledger {
   candidates: Candidate[];
   results: (Check & { candidateId: string; digest: string; recordedAt: string; afterReviews?: number; run?: ManagedCheck['run'] })[];
   reports: Report[];
-  restarts: { after: string; original: string; digest: string; confirmedAt: string }[];
+  restarts: { after: string; candidateId?: string; original: string; digest: string; confirmedAt: string }[];
 }
 
 // The caller holds the session lock for mutations. A snapshot can become
@@ -111,6 +112,13 @@ function ledger(ctx: Context): Ledger {
 }
 export function readAssignments(ctx: Context): Assignment[] {
   return readProgress(ctx).assignments;
+}
+// A sent Builder can change files even when its final receipt says "failed".
+// A reservation that failed before send intent cannot consume a repair.
+function repairTask(tasks: Assignment[], candidate: Candidate) {
+  return tasks.find(task => task.role === 'builder' && task.repairOf === candidate.id
+    && task.workspace === candidate.workspace && task.approvalId === candidate.approvalId
+    && (task.provider || task.state === 'completed'));
 }
 export function readProgress(ctx: Context): { assignments: Assignment[]; stopping: boolean } {
   const file = localPath(ctx.dir, 'runtime.json');
@@ -213,9 +221,12 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const generation = state.candidates.length + 1;
   const id = hash([fingerprint, generation]);
   const builders = tasks.filter(task => task.state === 'completed' && task.workspace === approval.plan.workspace).map(task => task.id);
+  const previous = state.candidates.at(-1);
+  const repairOf = previous?.approvalId === approval.id && repairTask(tasks, previous) ? previous.id : undefined;
   const candidate = { id, generation, fingerprint, revision, baseline, changed, changes, files, builders,
     inspection: { baselineAt, coverage, ...(git && { git }), gitDrift, outside },
-    checks: approval.plan.checks, workspace: approval.plan.workspace, approvalId: approval.id, capturedAt: new Date().toISOString() };
+    ...(repairOf ? { repairOf } : {}), checks: approval.plan.checks, workspace: approval.plan.workspace,
+    approvalId: approval.id, capturedAt: new Date().toISOString() };
   state.candidates.push(candidate);
   atomicWriteJson(stateFile(ctx), state);
   return candidate;
@@ -224,6 +235,10 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
 const external = (check: Check) => check.source === 'ci' || check.source === 'human';
 // A build may omit counts. Explicit zero counts mean the test run covered nothing.
 const emptySuccess = (check: Check) => check.exitCode === 0 && check.passed === 0 && check.failed === 0 && check.skipped === 0;
+function failedCheck(check: Check & { run?: ManagedCheck['run'] }) {
+  return (!check.run || check.run.outcome === 'exited') &&
+    (!!check.failed || check.exitCode !== null && check.exitCode !== 0);
+}
 function localDirectory(workspace: string, cwd: string): boolean {
   try {
     const relative = path.relative(workspace, canonicalWorkspace(cwd));
@@ -324,6 +339,21 @@ function reviewHistory(ctx: Context, state: Ledger) {
   // candidate, without scanning unrelated historical logs.
   const current = state.candidates.at(-1);
   const candidates = new Map(state.candidates.map(row => [row.id, row]));
+  const restart = state.restarts.at(-1);
+  const ack = restart && matches(ctx, restart.original, restart.digest) ? restart : undefined;
+  const resumed = ack && !candidates.has(ack.after) ? ack.after : undefined;
+  // A repair consumes one round only after a new candidate is captured.
+  // Link by immutable IDs so repeated polls, checks and reports cost nothing.
+  const rounds = new Map<string, number>();
+  let used = 0;
+  for (const item of state.candidates) {
+    if (item.repairOf) used++;
+    if (used) rounds.set(item.id, used);
+    if (item.id === ack?.candidateId) {
+      rounds.clear();
+      used = 0;
+    }
+  }
   const cache = new Map<string, ReturnType<typeof basis>>();
   function evidenceFor(candidate: Candidate) {
     let result = cache.get(candidate.id);
@@ -342,16 +372,20 @@ function reviewHistory(ctx: Context, state: Ledger) {
     const integrity = !row.verified ? 'unverified' : !row.timely ? row.inputError ?? 'stale on receipt'
       : !matches(ctx, row.original, row.digest) ? 'original changed' : !matches(ctx, row.report, row.digest) ? 'report changed'
       : changed ? 'evidence changed' : 'verified';
-    return { ...row, workspace: candidate?.workspace, integrity, canResolve: integrity === 'verified' };
+    return { ...row, repairRound: rounds.get(row.candidateId), workspace: candidate?.workspace, integrity, canResolve: integrity === 'verified' };
   });
-  const restart = state.restarts.at(-1);
-  const resumed = restart && matches(ctx, restart.original, restart.digest) ? restart.after : undefined;
   const rules = reviewDecision(history.filter(row => row.verified), resumed);
   // Losing proof of an earlier fix must not erase a previously reached audit threshold.
   if (!rules.blocked && history.some(row => row.verified && !row.canResolve)) {
-    rules.blocked = reviewDecision(state.reports.filter(row => row.verified), resumed).blocked;
+    rules.blocked = reviewDecision(history.filter(row => row.verified).map(row => ({ ...row, canResolve: true })), resumed).blocked;
   }
-  return { history, rules, resumed, checks: current && evidenceFor(current).results };
+  if (current) rules.rounds = Math.max(rules.rounds, rounds.get(current.id) ?? 0);
+  // A later retry or a changed log cannot erase a mandatory failure at the limit.
+  const failure = state.results.find(check => (rounds.get(check.candidateId) ?? 0) >= repairLimit
+    && candidates.get(check.candidateId)?.checks.some(c => c.id === check.id && !c.optional)
+    && failedCheck(check));
+  if (failure) rules.blocked ??= repairStop + ' (mandatory check ' + failure.id + ')';
+  return { history, rules, resumed, failure, checks: current && evidenceFor(current).results };
 }
 
 function stillCurrent(state: Ledger, candidate: Candidate): boolean {
@@ -444,10 +478,11 @@ function checkResults(ctx: Context, state: Ledger, plan: Pick<Plan, 'checks' | '
       : !managed && !external(result) && !localDirectory(plan.workspace, result.cwd) ? 'cwd changed'
       : !matches(ctx, result.output, result.digest) ? 'output changed'
       : result.run && result.run.outcome !== 'exited' ? result.run.outcome
+      : failedCheck(result) ? 'failed'
       : !definition.optional && (result.skipped || result.exitCode === null) ? 'required tests skipped'
       : (definition.action === 'node-test' || definition.counts) && result.exitCode === 0 && result.passed === undefined ? 'missing counts'
       : emptySuccess(result) ? 'no tests ran'
-      : result.failed ? 'failed' : result.exitCode === null ? 'skipped' : result.exitCode === 0 ? 'passed' : 'failed';
+      : result.exitCode === null ? 'skipped' : 'passed';
     const provenance = managed && result.run?.local ? 'Executed by dsq as the local user in a trusted candidate copy (no sandbox).'
       : managed ? 'Executed by dsq in an isolated candidate copy. Temporary directory removed.'
       : external(result) ? 'External evidence. Verify the tested revision and output at human Gate 3.'
@@ -515,14 +550,39 @@ function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
   if (unattributed.length) violations.push(`Changes outside dispatched scope (unattributed): ${JSON.stringify(unattributed)}`);
   if (rules.blocked) violations.push(rules.blocked);
   const blocked = violations.join('. ') || undefined;
-  return { state, current, history, rules, resumed, unattributed, blocked,
-    checks: current?.saved && checks ? checks : checkResults(ctx, state, plan) };
+  const candidate = current?.saved;
+  const results = candidate && checks ? checks : checkResults(ctx, state, plan);
+  const failures = results.filter((row, i) => !plan.checks[i].optional && row.status === 'failed').map(row => row.id);
+  const checksPassed = results.every((row, i) => plan.checks[i].optional || row.status === 'passed');
+  const open = checksPassed ? rules.unresolved.filter(f => history.some(report => report.candidateId === candidate?.id
+    && report.canResolve && report.findings.some(item => item.id === f.id && item.status !== 'resolved'))).map(f => f.id) : [];
+  const repair = approval.repairs && !approval.accepted && candidate && !blocked && (failures.length || open.length)
+    ? { candidateId: candidate.id, failures, open, prior: repairTask(tasks, candidate)?.id } : undefined;
+  return { state, current, history, rules, resumed, unattributed, blocked, checks: results, repair };
 }
 
-export function assertCanBuild(ctx: Context, approval: Approval) {
-  const { current, blocked } = writeState(ctx, approval, readAssignments(ctx));
+export function assertCanBuild(ctx: Context, approval: Approval, id?: string): string | undefined {
+  const tasks = readAssignments(ctx);
+  const { current, blocked, repair, rules } = writeState(ctx, approval, tasks);
   if (blocked) throw new Error(blocked);
   if (!current || current.uncovered.length) throw new Error('Missing workspace baseline for approved files');
+  if (!approval.repairs) return;
+  if (approval.accepted) throw new Error('Gate 3 already accepted. Approve a new plan before further work.');
+  // Once a repair starts editing, the old candidate stops matching. The
+  // outstanding intent still excludes another Builder until receipt.
+  if (tasks.some(task => task.id !== id && pending(task) && (repair || task.repairOf))) {
+    throw new Error('Recover ongoing work before a serial repair');
+  }
+  const lightRepair = approval.lightweight && approval.assignmentId && approval.assignmentId !== id;
+  if (!repair) {
+    if (lightRepair) throw new Error('Lightweight approval already used. A repair requires current failure evidence.');
+    return;
+  }
+  if (repair.prior && repair.prior !== id) {
+    throw new Error('Repair already dispatched for this candidate. Inspect the original result ' + repair.prior);
+  }
+  if (rules.rounds >= repairLimit) throw new Error(repairStop);
+  return repair.candidateId;
 }
 
 export function verificationTarget(ctx: Context, approval: Approval, candidateId: string) {
@@ -552,7 +612,7 @@ function mergeRevisionFindings(history: ReturnType<typeof reviewHistory>['histor
 
 // A local read only. The history of an assignment never changes when its evidence ages.
 export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAssignments(ctx)) {
-  const { state, current, history, rules, resumed, unattributed, blocked, checks } = writeState(ctx, approval, tasks);
+  const { state, current, history, rules, resumed, unattributed, blocked, checks, repair } = writeState(ctx, approval, tasks);
   const plan = approval.plan;
   const candidate = current?.saved;
   mergeRevisionFindings(history, rules, current?.revision);
@@ -598,7 +658,7 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
   };
   // Extra historical context is deliberately outside the signed delivery digest.
   const persistent = persistentFindings(history, rules.unresolved, plan.workspace, resumed);
-  return { ...delivery, ...details, lastCandidate: candidateReference(state),
+  return { ...delivery, ...details, lastCandidate: candidateReference(state), repair,
     ...(persistent.length ? { persistentFindings: persistent } : {}),
     gitDrift: current?.gitDrift ?? [],
     staleChecks: staleCheckIds(state, checks) };
@@ -683,16 +743,19 @@ export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFil
 
 export function retrospectiveRequest(ctx: Context, approval: Approval) {
   const state = ledger(ctx);
-  const { rules } = reviewHistory(ctx, state);
+  const { rules, failure } = reviewHistory(ctx, state);
   if (!rules.blocked) throw new Error('No pending invariant audit or retrospective');
-  const review = state.reports.filter(row => row.verified).at(-1)!;
+  const after = state.reports.filter(row => row.verified).at(-1)?.assignmentId ?? failure?.candidateId;
+  if (!after) throw new Error('Missing retrospective evidence');
   const body = readText(localPath(ctx.dir, 'retrospective.md'));
   if (!body.trim()) throw new Error('Add the invariant audit or retrospective to retrospective.md');
   const summary = [
-    `Resume repairs for ${ctx.sessionId} · Gate 2 ${approval.id} after ${review.assignmentId}?`, rules.blocked,
+    `Resume repairs for ${ctx.sessionId} · Gate 2 ${approval.id} after ${after}?`, rules.blocked,
+    ...(failure ? [`Candidate ${failure.candidateId} · ${failure.id} · ${failure.output} · SHA-256 ${failure.digest}`] : []),
     JSON.stringify(rules.unresolved), 'retrospective.md', body,
   ].join('\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '?');
-  return { digest: hash([approval.id, review.assignmentId, rules, body]), summary, after: review.assignmentId, body };
+  const candidateId = state.candidates.at(-1)?.id;
+  return { digest: hash([approval.id, after, rules, body, ...(failure ? [failure, candidateId] : [])]), summary, after, candidateId, body };
 }
 
 export function acknowledgeRetrospective(ctx: Context, approval: Approval, expectedDigest: string) {
@@ -700,6 +763,6 @@ export function acknowledgeRetrospective(ctx: Context, approval: Approval, expec
   if (request.digest !== expectedDigest) throw new Error('Retrospective changed. Read it again before confirming.');
   const state = ledger(ctx);
   const original = saveOriginal(ctx, request.body);
-  state.restarts.push({ after: request.after, original, digest: sha256(request.body), confirmedAt: new Date().toISOString() });
+  state.restarts.push({ after: request.after, candidateId: request.candidateId, original, digest: sha256(request.body), confirmedAt: new Date().toISOString() });
   atomicWriteJson(stateFile(ctx), state);
 }

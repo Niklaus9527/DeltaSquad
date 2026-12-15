@@ -95,17 +95,16 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const prior = existsSync(runtimePath(session))
     ? existingTask(JSON.parse(readFileSync(runtimePath(session), 'utf8')), handoff) : undefined;
   if (prior) return recoverAssignment(session, id, hc, timeout);
-  const builderId = role === 'builder' ? id : undefined;
-  const approval = approvedPlan(session, builderId);
+  const approval = approvedPlan(session);
   function recheckApproval(when: string) {
-    const current = approvedPlan(session, builderId);
+    const current = approvedPlan(session);
     if (current.id !== approval.id) throw new Error('Approval changed ' + when);
     return current;
   }
   const { plan } = approval;
   const { workspace } = plan;
-  dispatchScope(approval, handoff);
   const initial = await updateRuntime(session, hc, async runtime => runtime);
+  dispatchScope(approval, handoff, initial.assignments);
   const { worker, launch } = await resolveWorker(session, role, key, options, plan, initial, hc);
   const commitReservation = await prepareTransition(session, hc);
   const reserve = () => commitReservation(async runtime => {
@@ -113,8 +112,11 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (runtime.stopping) throw new Error('Session is stopping');
     if (existingTask(runtime, handoff)) return;
     const fresh = recheckApproval('before reservation');
-    const scope = dispatchScope(fresh, handoff);
+    const scope = dispatchScope(fresh, handoff, runtime.assignments);
     const tasks = Object.values(runtime.assignments);
+    if (role === 'builder' && fresh.lightweight && tasks.some(a => a.approvalId === fresh.id && a.role === 'builder' && pending(a))) {
+      throw new Error('Lightweight approval already has a Builder in progress');
+    }
     if (runtime.providers[key] && workerInputActive(runtime, runtime.providers[key].instance)) {
       throw new Error('Worker input is still attached. Wait for observation to resume before dispatching.');
     }
@@ -124,11 +126,11 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     }
     if (report && tasks.some(a => a.report === report && a.state !== 'failed')) throw new Error('Use a fresh review round and report path');
     ensureBaseline(session, fresh);
-    if (role === 'builder') assertCanBuild(session, fresh);
+    const repairOf = role === 'builder' ? assertCanBuild(session, fresh, id) : undefined;
     const candidate = role === 'reviewer' ? captureCandidate(session, fresh) : undefined;
     // Baseline and candidate capture can run Git while the drafts remain editable.
     const prepared = prepareDispatch(session, handoff, recheckApproval('during reservation'), candidate);
-    runtime.assignments[id] = { id, role, slot, digest: handoff.hash, scope, workspace, approvalId: approval.id,
+    runtime.assignments[id] = { id, role, slot, digest: handoff.hash, scope, workspace, approvalId: approval.id, repairOf,
       builderProvider: role === 'builder' ? plan.roles.builder.provider : undefined, candidateId: candidate?.id, report, round, lens,
       owner: process.pid, state: 'preparing' };
     return prepared;
@@ -157,14 +159,16 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       }
       verifyTarget(session, role, key, runtime, resolveRole(session, role, launch, record));
       const fresh = recheckApproval('during startup');
-      if (role === 'builder') assertCanBuild(session, fresh);
+      if (role === 'builder' && assertCanBuild(session, fresh, id) !== assignment.repairOf) {
+        throw new Error('Repair candidate changed before dispatch');
+      }
       if (role === 'reviewer' && captureCandidate(session, fresh).id !== assignment.candidateId) {
         throw new Error('Candidate changed before dispatch');
       }
       const current = JSON.parse(readFileSync(path.join(session.dir, 'session.json'), 'utf8'));
       if (roleIds.some(key => current.roles[key].cli !== session.roles[key].cli
         || current.roles[key].model !== session.roles[key].model)) throw new Error('Session role defaults changed before dispatch');
-      assignment.documents = task.seal(record.sessionFiles ? record.instance : undefined);
+      assignment.documents = task.seal(record.sessionFiles ? record.instance : undefined, runtime.assignments);
       assignment.state = 'intent';
       assignment.provider = { ...record };
       return assignment;

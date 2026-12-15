@@ -58,6 +58,7 @@ running version. Focus on one question at a time.
 | v0.10.0 | Which assumption changed after review? Count manual relays, extra tool prompts and takeovers separately from human decisions. Did a serious defect escape review? |
 | v0.11.0 | Could you reopen a task with `dsq`? During an update, did the active roles keep working? Record both versions and any lost, duplicated or manually recovered work. |
 | v0.11.1 | After a worker stopped, could you send a message and see the next decision in the same Advisor view? Separate time spent on dispatch, model work, permissions, checks and review retries when observable. |
+| v0.12.0 | Did you reach Gate 3? Count every intervention after plan approval, including delegated clicks. Distinguish check failures from review findings and record how many repairs each required. |
 
 For comparisons, use similar tasks with the same acceptance checks, starting
 context, model capabilities and budget. Count time spent clarifying the

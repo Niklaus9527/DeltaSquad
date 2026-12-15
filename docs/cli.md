@@ -291,7 +291,9 @@ Replace the default `01-requirements.md` before Gate 1 and `02-design.md`
 before Gate 2. Use `--lightweight` only after editing both. Rejection for
 a default draft writes no request snapshot and leaves any pending request
 intact. [Edit the named drafts and request again](troubleshooting.md#an-approval-is-missing-or-stale).
-Lightweight still requires a plan, checks, independent review and Gate 3.
+[Lightweight approval](workflow.md#lightweight-alternative) covers one
+initial assignment and in-scope repairs. Checks, independent review and
+Gate 3 still apply.
 
 Dispatch requires `builder` or `reviewer` and defaults to slot 1. The default
 wait is 600 seconds. Set `DELTASQUAD_DISPATCH_TIMEOUT_MS` in milliseconds or

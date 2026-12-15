@@ -21,6 +21,7 @@ interface Request {
   id: string;
   candidate?: string;
   retry?: boolean;
+  probeRetries?: 1;
   owner?: number;
   decisionRequested?: true;
   until: number;
@@ -132,25 +133,33 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
   });
   if (!request) return;
   const { candidate, id } = request;
+  const ownsRequest = () => {
+    const current = read(s, probe);
+    return current?.id === id && current.status === 'running' && current.owner === process.pid && current.candidate === candidate;
+  };
+  const valid = () => active() && ownsRequest();
   const finish = (status: string, details?: unknown) => {
-    if (read(s, probe)?.id !== id) throw new Error('Verification request replaced');
+    if (!ownsRequest()) return;
     atomicWriteJson(file(s, probe), { ...request, status, details });
-    appendEvent(s, 'verification', { id, candidate, status });
+    appendEvent(s, 'verification', { id, candidate, status, probeRetries: request.probeRetries });
   };
   try {
     if (candidate === undefined) {
       const plan = draftPlan(s);
       if (!plan.checks.some(c => c.action)) throw new Error('No automatic checks. Use record-checks for reported evidence.');
-      const capabilities = plan.checks.some(c => c.action === 'local')
-        ? localTools(plan, s.dir) : await preflight(plan, s.dir);
-      return await withCurrentSession(s, () => finish('available', capabilities));
+      const tools = plan.checks.some(c => c.action === 'local') ? localTools(plan, s.dir) : undefined;
+      const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,
+        projectCompatibility: tools.projectCompatibility } : await preflight(plan, s.dir);
+      const requiredReports = plan.checks.filter(c => !c.action && !c.optional).map(c => c.id);
+      return await withCurrentSession(s, () => finish('available', {
+        ...capabilities, requiresBatchConfirmation: !!tools, requiredReports,
+      }));
     }
     const { approval, actions, result, details } = target(s, candidate);
     if ('source' in result && (!request.retry || result.status === 'passed')) {
       return await withCurrentSession(s, () => finish(result.status, details));
     }
     const tools = actions[0].action === 'local' ? localTools(approval.plan, s.dir) : undefined;
-    const valid = () => active() && read(s, probe)?.id === id;
     if (tools || request.retry) {
       // Keep running as the owner reservation until the decision completes.
       // A prompt request alone cannot prove the terminal rendered the menu.
@@ -183,10 +192,16 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     });
     const record = (data: ManagedCheck) => withCurrentSession(s, current =>
       recordManagedCheck(current, recheck(current).approval, candidate, data).status === 'passed');
+    const beforeRun = async () => { await withCurrentSession(s, recheck); };
     if (tools) {
-      await runLocalChecks(s, input.candidate, id, tools, signal, async () => { await withCurrentSession(s, recheck); }, record);
+      await runLocalChecks(s, input.candidate, id, tools, signal, beforeRun, record);
     } else {
-      await record(await runNodeTests(s, input.candidate, actions[0], signal));
+      const retryProbe = request.retry ? undefined : () => withCurrentSession(s, current => {
+        recheck(current);
+        request.probeRetries = 1;
+        atomicWriteJson(file(s, probe), request);
+      });
+      await record(await runNodeTests(s, input.candidate, actions[0], signal, beforeRun, retryProbe));
     }
     await withCurrentSession(s, current => {
       const fresh = recheck(current);

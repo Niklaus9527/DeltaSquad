@@ -6,7 +6,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { canonicalWorkspace, withStateLock } from '../src/config.js';
 import {
-  approvalOutcome, approvalStatus, approvedPlan, bindLightweight, inspectApprovals, confirmApproval, parsePlan, planTemplate, planSummary,
+  approvalOutcome, approvalStatus, approvedPlan, bindLightweight, inspectApprovals, confirmApproval, nodeTest, parsePlan, planTemplate, planSummary,
   previewApproval, requestApproval, returnForDiscussion, setApprovalWait,
   type Context, type Delivery, type Gate, type Plan,
 } from '../src/control/approvals.js';
@@ -54,9 +54,8 @@ function rejectsWithoutWrites(ctx: Context, action: () => unknown, error: RegExp
   assert.deepEqual(controlFiles(ctx), before);
 }
 
-// Simulate an upgrade by putting the old draft bytes in the fixture and all matching snapshots.
-function restoreLegacyDraft(ctx: Context, name: string, value: string) {
-  writeFileSync(path.join(ctx.dir, name), value);
+// Recreate legacy snapshots with their original matching ledger digests.
+function rewriteSnapshots(ctx: Context, edit: (saved: { inputs: Record<string, string>; repairLimit?: number }) => void) {
   const dir = path.join(ctx.dir, 'control');
   const index = path.join(dir, 'approvals.json');
   const state = JSON.parse(readFileSync(index, 'utf8'));
@@ -64,13 +63,17 @@ function restoreLegacyDraft(ctx: Context, name: string, value: string) {
     if (!ref) continue;
     const file = path.join(dir, 'request-' + ref.id + '.json');
     const saved = JSON.parse(readFileSync(file, 'utf8'));
-    if (!(name in saved.inputs)) continue;
-    saved.inputs[name] = value;
+    edit(saved);
     const bytes = JSON.stringify(saved, null, 2) + '\n';
     writeFileSync(file, bytes);
     ref.digest = createHash('sha256').update(bytes).digest('hex');
   }
   writeFileSync(index, JSON.stringify(state));
+}
+
+function restoreLegacyDraft(ctx: Context, name: string, value: string) {
+  writeFileSync(path.join(ctx.dir, name), value);
+  rewriteSnapshots(ctx, saved => { if (name in saved.inputs) saved.inputs[name] = value; });
 }
 
 test('Gate 1 needs only requirements and rejected Gate 2 and lightweight requests preserve a valid pending request', t => {
@@ -326,9 +329,59 @@ test('Gate 3 requires fresh candidate evidence when requested, confirmed and sub
   confirmApproval(ctx, pending.id, view);
   assert.equal(approvalStatus(ctx, view).gate3, true);
   for (const evidence of [modified, bad, undefined]) assert.equal(approvalStatus(ctx, evidence).gate3, false);
+  assert.equal(approvedPlan(ctx).accepted, true, 'Stale evidence cannot reopen an accepted plan for repairs');
   approve(2);
   assert.equal(approvalStatus(ctx, view).gate3, false);
+  assert.equal(approvedPlan(ctx).accepted, undefined);
 });
+
+for (const gate of [2, 'lightweight'] as const) {
+  test(gate + ' signs bounded repairs and shows the execution boundary in both approval views', t => {
+    const { ctx, approve, plan, write } = fixture(t);
+    if (gate === 2) approve(1);
+    plan.checks = [{ id: 'test', action: nodeTest.action, command: nodeTest.command }];
+    write('plan.json', JSON.stringify(plan));
+    const isolated = requestApproval(ctx, gate);
+    for (const view of [isolated.summary, planSummary(ctx, isolated)]) {
+      assert.match(view, /3 in-scope repair rounds/);
+      assert.ok(view.includes(nodeTest.scope));
+      if (gate === 'lightweight') assert.match(view, /one at a time within its files/);
+    }
+    plan.checks = [{ id: 'test', command: 'npm test', action: 'local', argv: ['npm', 'test'], counts: true },
+      { id: 'integration', command: 'integration suite' }, { id: 'lint', command: 'npm run lint', optional: true }];
+    write('plan.json', JSON.stringify(plan));
+    const local = approve(gate);
+    for (const view of [local.summary, planSummary(ctx, local)]) {
+      assert.match(view, /confirm each candidate separately/);
+      assert.match(view, /without a sandbox.*files, credentials and the network/);
+      assert.match(view, /^Required reports · integration$/m);
+      assert.match(view, /3 in-scope repair rounds/);
+    }
+    assert.ok(planSummary(ctx, local).includes('["npm","test"]'));
+    assert.equal(approvedPlan(ctx).repairs, true);
+  });
+
+  test('legacy ' + gate + ' approvals stay legacy after confirmation on newer versions', t => {
+    const { ctx, approve } = fixture(t);
+    if (gate === 2) approve(1);
+    const pending = requestApproval(ctx, gate);
+    rewriteSnapshots(ctx, saved => { delete saved.repairLimit; });
+    const legacy = previewApproval(ctx, pending.id);
+    assert.notEqual(legacy.digest, pending.digest);
+    assert.doesNotMatch(legacy.summary, /repair rounds/);
+    assert.doesNotMatch(planSummary(ctx, legacy), /repair rounds/);
+    assert.throws(() => confirmApproval(ctx, legacy.id, undefined, pending.digest), /changed after preview/);
+    confirmApproval(ctx, legacy.id, undefined, legacy.digest);
+    assert.equal(approvedPlan(ctx).repairs, undefined);
+    if (gate === 'lightweight') {
+      assert.match(legacy.summary, /Builder assignment only/);
+      bindLightweight(ctx, legacy.id, randomUUID());
+      assert.throws(() => approvedPlan(ctx, randomUUID()), /already used/);
+    }
+    rewriteSnapshots(ctx, saved => { if ('plan.json' in saved.inputs) saved.repairLimit = 99; });
+    assert.throws(() => approvedPlan(ctx), /Unsupported repair authorization/);
+  });
+}
 
 test('lightweight access binds one Builder, permits review, and cannot replace a missing standard prerequisite', async t => {
   const { ctx, approve, write } = fixture(t);

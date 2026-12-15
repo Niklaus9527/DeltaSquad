@@ -1,3 +1,6 @@
+export const repairLimit = 3;
+export const repairStop = 'Design & Root-Cause Retrospective required after three fix rounds';
+
 export interface Finding {
   id: string;
   category: string;
@@ -13,6 +16,7 @@ export interface Review {
   findings: Finding[];
   timely?: boolean;
   canResolve?: boolean;
+  repairRound?: number;
 }
 
 function* uniqueReviews<T extends Review>(reviews: readonly T[]) {
@@ -80,6 +84,8 @@ export function reviewDecision(reviews: Review[], resumedAfter?: string) {
     if (review.timely !== false) {
       if (previous && severe().length && review.revision !== previous.revision &&
         review.builders.some(id => !previous!.builders.includes(id))) rounds++;
+      // A failed mandatory check can send a repair back before any review.
+      rounds = Math.max(rounds, review.repairRound ?? 0);
       previous = review;
     }
     for (const item of review.findings) {
@@ -103,7 +109,7 @@ export function reviewDecision(reviews: Review[], resumedAfter?: string) {
       }
       findings.set(item.id, item);
     }
-    if (rounds >= 3 && severe().length) retrospective = true;
+    if (rounds >= repairLimit && severe().length) retrospective = true;
     if (review.assignmentId === resumedAfter) {
       rounds = 0;
       retrospective = false;
@@ -114,6 +120,6 @@ export function reviewDecision(reviews: Review[], resumedAfter?: string) {
   const recurring = [...recurrences].filter(([, count]) => count >= 2).map(([name]) => name);
   const reasons = [];
   if (recurring.length) reasons.push(`Invariant audit required for ${recurring.join(', ')} (second recurrence)`);
-  if (retrospective) reasons.push('Design & Root-Cause Retrospective required after three fix rounds');
+  if (retrospective) reasons.push(repairStop);
   return { rounds, unresolved, unclassified: [...unclassified], blocked: reasons.length ? reasons.join('. ') : undefined };
 }

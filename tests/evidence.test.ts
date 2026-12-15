@@ -130,7 +130,9 @@ test('local status preserves accepted evidence and only shows detailed records o
   const before = read();
   const status = localStatus(session);
   assert.equal(status.approvals.gate3, true);
-  assert.deepEqual(status.delivery, evidence);
+  const { repair, ...accepted } = evidence;
+  assert.equal(repair, undefined);
+  assert.deepEqual(status.delivery, accepted);
   const brief = renderStatus(status);
   assert.match(brief, /Gate 3 accepted/);
   assert.match(brief, /Checks: 1\/1 passed/);
@@ -633,6 +635,127 @@ test('damaging a prior proof of repair cannot cancel an invariant audit', t => {
   assert.throws(() => assertCanBuild(f.ctx, f.approval), /Invariant audit/);
 });
 
+function repairFixture(t: Parameters<typeof fixture>[0]) {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  const approval = approvedPlan(f.ctx);
+  const tasks: Record<string, unknown>[] = [];
+  const build = () => assertCanBuild(f.ctx, approval, randomUUID());
+  const implement = (repairOf?: string) => {
+    assert.equal(build(), repairOf);
+    tasks.push({ id: randomUUID(), role: 'builder', state: 'completed', repairOf });
+    f.runtime(tasks);
+    writeFileSync(f.file('x.ts'), String(tasks.length));
+    return f.candidate().id;
+  };
+  const fail = (id: string) => f.record(id, { ...f.check, exitCode: 1 });
+  return { ...f, build, implement, fail, tasks };
+}
+
+test('failed mandatory checks consume the repair budget even when no review can start', t => {
+  const f = repairFixture(t);
+  let id = f.implement();
+  for (let round = 0; round < 3; round++) {
+    f.fail(id);
+    f.fail(id);
+    assert.equal(f.candidate().id, id);
+    assert.equal(f.status().rounds, round);
+    assert.throws(() => reviewBasis(f.ctx, f.candidate()), /mandatory check/);
+    id = f.implement(id);
+  }
+  assert.equal(f.status().blocked, undefined);
+  f.fail(id);
+  assert.match(f.status().blocked!, /Retrospective.*unit/);
+  assert.throws(f.build, /Retrospective/);
+  assert.match(localStatus(continuitySession(f)).next, /Retrospective/);
+  writeFileSync(f.session('retrospective.md'), 'Failure, causes, options');
+  const request = retrospectiveRequest(f.ctx, f.approval);
+  assert.match(request.summary, new RegExp(id));
+  acknowledgeRetrospective(f.ctx, f.approval, request.digest);
+  assert.equal(f.status().rounds, 0);
+  const next = f.implement(id);
+  f.record(next);
+  f.review(next).seal();
+  assert.equal(f.status().rounds, 1);
+  assert.ok(f.status().ready);
+});
+
+for (const outcome of ['resolved', 'failed', 'open'] as const) {
+  test('checks and independent review share three rounds, final outcome ' + outcome, t => {
+    const f = repairFixture(t);
+    const first = f.implement();
+    f.fail(first);
+    const second = f.implement(first);
+    f.record(second);
+    f.review(second, [major]).seal();
+    f.review(second, [major]).seal();
+    assert.equal(f.status().rounds, 1);
+    const third = f.implement(second);
+    f.fail(third);
+    assert.equal(f.status().rounds, 2);
+    const last = f.implement(third);
+    assert.equal(f.status().rounds, 3);
+    assert.equal(f.status().blocked, undefined);
+    if (outcome === 'failed') f.fail(last);
+    else {
+      f.record(last);
+      assert.equal(f.status().blocked, undefined);
+      f.review(last, [{ ...major, status: outcome }]).seal();
+    }
+    assert.equal(f.status().ready, outcome === 'resolved');
+    if (outcome === 'resolved') return;
+    assert.throws(f.build, /Retrospective/);
+    if (outcome === 'failed') f.record(last);
+    else f.review(last, [{ ...major, status: 'resolved' }]).seal();
+    assert.throws(f.build, /Retrospective/);
+    writeFileSync(f.session('retrospective.md'), 'Summary of failed repairs');
+    acknowledgeRetrospective(f.ctx, f.approval, retrospectiveRequest(f.ctx, f.approval).digest);
+    assert.equal(f.status().rounds, 0);
+    assert.equal(f.status().blocked, undefined);
+  });
+}
+
+test('failed evidence cannot be consumed twice by a no-op repair or concurrent task', t => {
+  const f = repairFixture(t);
+  const id = f.implement();
+  f.fail(id);
+  const task = { id: randomUUID(), role: 'builder', state: 'preparing', repairOf: id };
+  f.runtime([...f.tasks, task]);
+  assert.throws(f.build, /ongoing/);
+  writeFileSync(f.file('x.ts'), 'repair in progress');
+  assert.throws(f.build, /ongoing/);
+  writeFileSync(f.file('x.ts'), '1');
+  task.state = 'completed';
+  f.runtime([...f.tasks, task]);
+  assert.equal(f.candidate().id, id);
+  assert.throws(f.build, /already dispatched/);
+  assert.match(localStatus(continuitySession(f)).next, new RegExp('no new candidate after repair ' + task.id));
+  assert.equal(f.status().rounds, 0);
+});
+
+test('receipt failure, interruption and external edits cannot erase a repair already attempted', t => {
+  const f = repairFixture(t);
+  let id = f.implement();
+  for (const [index, state] of ['failed', 'interrupted', 'completed'].entries()) {
+    f.fail(id);
+    f.tasks.push({ id: randomUUID(), role: 'builder', state: 'failed', repairOf: id });
+    f.runtime(f.tasks);
+    assert.equal(f.build(), id, 'a startup failure has no send intent');
+    f.tasks.push({ id: randomUUID(), role: 'builder', state, provider: { instance: 'builder' },
+      scope: [f.file('x.ts')], repairOf: id });
+    f.runtime(f.tasks);
+    writeFileSync(f.file('x.ts'), state);
+    id = f.candidate().id;
+    assert.equal(f.status().rounds, index + 1);
+    writeFileSync(f.file('x.ts'), state + ' edited');
+    id = f.candidate().id;
+    assert.equal(f.status().rounds, index + 1);
+  }
+  f.fail(id);
+  assert.throws(f.build, /Retrospective/);
+});
+
 test('a third failed automatic repair blocks further writes across approval changes until explicit retrospective confirmation', t => {
   const f = fixture(t);
   approve(f);
@@ -850,6 +973,7 @@ test('persistent findings are a read-only continuity hint across approval types 
   assert.match(current.next, /revisit the assumptions/);
   assert.match(renderStatus(current), /Open across three reviewed revisions: F1/);
   assert.ok(current.delivery && !('persistentFindings' in current.delivery));
+  assert.equal('repair' in current.delivery, false);
   const { digest, ready, summary, lastCandidate, gitDrift, staleChecks, ...details } = current.delivery;
   assert.equal(digest, sha256(JSON.stringify(details)));
   assert.equal(details.rounds, 0);
