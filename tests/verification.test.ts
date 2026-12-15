@@ -187,7 +187,8 @@ if (process.platform !== 'win32') {
     await requestVerification(f.s, f.candidate.id);
     await f.run(async () => 'cancel');
     assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'interrupted');
-    assert.match(localStatus(f.s).next, /interrupted.*--retry/);
+    assert.match(localStatus(f.s).next, /interrupted.*before retrying/);
+    assert.doesNotMatch(localStatus(f.s).next, /--retry/);
     assert.equal(f.read('evidence/index.json').results.length, 0);
     await requestVerification(f.s, f.candidate.id, true);
     await f.run(async () => 'accept');
@@ -275,7 +276,7 @@ if (process.platform !== 'win32') {
       assert.equal(results[0].status, 'passed');
       assert.notEqual(results[1].status, 'passed');
       assert.equal(results[2].status, 'missing');
-      assert.match(localStatus(f.s).next, /compile.*--retry/);
+      assert.match(localStatus(f.s).next, /compile.*failed.*before retrying/);
       assert.notEqual((await requestVerification(f.s, f.candidate.id)).status, 'passed');
     }
     assert.equal(decisions, 2);

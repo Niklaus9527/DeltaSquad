@@ -78,7 +78,9 @@ export interface Assignment {
 }
 // A live observation is never part of the persisted assignment.
 export type DispatchResult = Assignment & { cliBlocked?: true };
+export type Execution = import('../installation.js').ExecutionBuild & { generation: string; launching?: number };
 export interface Runtime {
+  execution?: Execution;
   version: 1;
   project: string;
   coreId: string;

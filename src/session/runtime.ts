@@ -1,13 +1,20 @@
-import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, canonicalWorkspace, roleIds, withStateLock, type RoleId } from '../config.js';
-import { HcClient, HcResponseError, HcTargetError, formatCoreIdentity, isTerminalNotFound, type Terminal } from '../hc.js';
+import { existsSync } from 'node:fs';
+import { runtimePath, readRuntime, withSessionState } from './binding.js';
+export { runtimePath, readRuntime } from './binding.js';
+import { atomicWriteJson, canonicalWorkspace, roleIds, type RoleId } from '../config.js';
+import { HcClient, HcResponseError, HcTargetError, formatCoreIdentity, isTerminalNotFound, type CoreIdentity, type Terminal } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
 import { isSlotNumber } from '../shared/validation.js';
 import type { Runtime, RuntimeHc, Session, ProviderRecord, TerminalIdentity } from './types.js';
 import { appendEvent, isLive } from './store.js';
 
-export const runtimePath = (session: Session) => path.join(session.dir, 'runtime.json');
+export function newRuntime(session: Session, core: CoreIdentity): Runtime {
+  return {
+    version: 1, project: sha256(canonicalWorkspace(session.workspace)), coreId: core.id, corePid: core.pid,
+    core: formatCoreIdentity(core), stopping: false, providers: {}, assignments: {}, views: {}, frontends: [],
+  };
+}
 export function persistRuntime(session: Session, runtime: Runtime): void {
   atomicWriteJson(runtimePath(session), runtime);
 }
@@ -36,27 +43,19 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
   // Probe restart candidates without the state lock. Only discard the exact
   // generation observed, never an unresolved assignment or a pending launch.
   const stale = new Map<string, string>();
-  if (existsSync(runtimePath(session))) {
-    const prior: Runtime = JSON.parse(readFileSync(runtimePath(session), 'utf8'));
-    if (prior.coreId === liveCore.id && prior.corePid !== liveCore.pid) {
-      for (const [key, record] of Object.entries(prior.providers)) {
-        if (record.phase !== 'running' || hasUnresolved(prior, record)) continue;
-        const result = await inspectProvider(session, hc, prior, key, record);
-        // An invalid response cannot establish that a provider became stale.
-        if (result.kind === 'identity_mismatch' && result.error) throw result.error;
-        if (result.kind !== 'match' || !result.live) stale.set(key, record.instance);
-      }
+  const prior = readRuntime(session);
+  if (prior?.coreId === liveCore.id && prior.corePid !== liveCore.pid) {
+    for (const [key, record] of Object.entries(prior.providers)) {
+      if (record.phase !== 'running' || hasUnresolved(prior, record)) continue;
+      const result = await inspectProvider(session, hc, prior, key, record);
+      // An invalid response cannot establish that a provider became stale.
+      if (result.kind === 'identity_mismatch' && result.error) throw result.error;
+      if (result.kind !== 'match' || !result.live) stale.set(key, record.instance);
     }
   }
-  return <T>(action: (runtime: Runtime) => Promise<T>) => withStateLock(path.join(session.dir, '.state.lock'), async () => {
-    const project = sha256(canonicalWorkspace(session.workspace));
-    const saved = existsSync(runtimePath(session)) ? readFileSync(runtimePath(session), 'utf8') : undefined;
-    const runtime: Runtime = saved !== undefined ? JSON.parse(saved) : {
-      version: 1, project, coreId: liveCore.id, corePid: liveCore.pid, core: formatCoreIdentity(liveCore),
-      stopping: false, providers: {}, assignments: {}, views: {}, frontends: [],
-    };
-    let before = saved === undefined ? undefined : JSON.stringify(runtime);
-    if (runtime.version !== 1 || runtime.project !== project) throw new Error('Runtime workspace mismatch');
+  return <T>(action: (runtime: Runtime) => Promise<T>) => withSessionState(session, async saved => {
+    const runtime = saved ?? newRuntime(session, liveCore);
+    let before = saved && JSON.stringify(saved);
     if (!runtime.coreId && typeof runtime.core === 'string') {
       const legacy = /^(.*)\/pid-(\d+)$/.exec(runtime.core);
       if (legacy) { runtime.coreId = legacy[1]; runtime.corePid = Number(legacy[2]); }
@@ -219,6 +218,11 @@ export function processExists(pid: number): boolean {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
     return true;
   }
+}
+// A pending child can still claim its reservation after its launcher exits.
+export function writerActive(writer: Runtime['writer']): boolean {
+  return !!writer && (!Number.isSafeInteger(writer.pid) || writer.pid < 1 || processExists(writer.pid)
+    || !!writer.pending && (!Number.isSafeInteger(writer.createdAt) || Date.now() - writer.createdAt < 30000));
 }
 export async function listRuntime(session: Session, hc: RuntimeHc = new HcClient()): Promise<Runtime | undefined> {
   if (!existsSync(runtimePath(session))) return undefined;

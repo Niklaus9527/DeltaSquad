@@ -1393,6 +1393,87 @@ function guiProcessFixture(f: ReturnType<typeof runtimeFixture>) {
   return { options, snapshot, mutate, providers };
 }
 
+test('GUI recovery moves only a vanished space with a released writer and verified roles', async () => {
+  const f = runtimeFixture();
+  try {
+    const gui = guiProcessFixture(f);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const builder = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
+    gui.providers();
+    await attachSession(f.session, gui.options, f.hc);
+    const before = (await listRuntime(f.session, f.hc))!;
+    const options = { ...gui.options, env: { ...gui.options.env, HC_TERMINAL_ID: 'caller-b' } };
+    const tryMove = () => attachSession(f.session, { ...options, write: true }, f.hc);
+    gui.mutate(state => state.spaces.shift());
+    await assert.rejects(tryMove(), /writer|already bound/);
+    assert.deepEqual((await listRuntime(f.session, f.hc))!.writer, before.writer);
+
+    await releaseSessionWriter(f.session, before.writer!.id, f.hc);
+    gui.mutate(state => state.spaces.push({ id: 'space-a', tabs: [] }));
+    await assert.rejects(tryMove(), /already bound/);
+    gui.mutate(state => { delete state.spaces[1].id; });
+    await assert.rejects(tryMove(), /already bound/);
+    gui.mutate(state => state.spaces.pop());
+    const labels = f.rows.get(builder.address)!.labels;
+    labels.ds_instance = 'different-worker';
+    await assert.rejects(tryMove(), /ownership/);
+    labels.ds_instance = builder.labels.ds_instance;
+    assert.deepEqual((await listRuntime(f.session, f.hc))!.frontends, before.frontends);
+    assert.equal(gui.snapshot().serial, 1);
+
+    // A previously visited frontend must not reopen and reserve input first.
+    const file = path.join(f.session.dir, 'runtime.json');
+    const state = (await listRuntime(f.session, f.hc))!;
+    const other = { ...state.frontends[0], endpoint: 'other-app', container: 'space-b' };
+    state.frontends.unshift(other);
+    writeFileSync(file, JSON.stringify(state));
+    await attachSession(f.session, options, f.hc);
+    const after = (await listRuntime(f.session, f.hc))!;
+    assert.equal(after.frontends.length, 2);
+    assert.deepEqual(after.frontends[0], other);
+    assert.equal(after.frontends[1].container, 'space-b');
+    assert.deepEqual(after.providers, before.providers);
+    assert.ok(after.writer);
+    assert.notEqual(after.writer.id, before.writer!.id);
+    assert.equal(after.views[after.writer.id].frontend.endpoint, gui.options.env.HERDR_APP_HOME);
+    assert.equal(after.views[after.writer.id].frontend.container, 'space-b');
+    assert.equal(after.views[before.writer!.id], undefined);
+    assert.deepEqual(gui.snapshot().closed, []);
+    assert.equal(gui.snapshot().serial, 2);
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.sends.length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('GUI recovery never revokes a writer acquired while probing the old space', async () => {
+  const f = runtimeFixture();
+  try {
+    const gui = guiProcessFixture(f);
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const builder = await reconcileRole(f.session, 'builder', 1, f.options, f.hc);
+    gui.providers();
+    await attachSession(f.session, gui.options, f.hc);
+    const before = (await listRuntime(f.session, f.hc))!;
+    await releaseSessionWriter(f.session, before.writer!.id, f.hc);
+    gui.mutate(state => state.spaces.shift());
+    const get = f.hc.getTerminal;
+    f.hc.getTerminal = async address => {
+      if (address === builder.address) {
+        assert.equal(existsSync(path.join(f.session.dir, '.state.lock')), false);
+        await claimSessionWriter(f.session, f.hc, 'other-writer');
+      }
+      return get(address);
+    };
+    const env = { ...gui.options.env, HC_TERMINAL_ID: 'caller-b' };
+    await assert.rejects(attachSession(f.session, { ...gui.options, env, write: true }, f.hc), /changed during GUI recovery/);
+    const current = (await listRuntime(f.session, f.hc))!;
+    assert.deepEqual(current.frontends, before.frontends);
+    assert.deepEqual(current.views, before.views);
+    assert.equal(current.writer!.id, 'other-writer');
+    assert.ok(!current.writer!.revoked);
+  } finally { f.cleanup(); }
+});
+
 test('full GUI attach write replaces an exited viewer while preserving its physical pane', async () => {
   const f = runtimeFixture();
   try {

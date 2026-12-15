@@ -2,18 +2,9 @@
 
 [DeltaSquad](../README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-This guide uses **v0.6.0+** role names. In-view approvals and `dsq verify`
-require **v0.8.0** or later. Check `dsq --version` if you have more than
-one installation.
-
-If you're running v0.5.0, follow the
-[v0.5.0 guide](https://github.com/Niklaus9527/DeltaSquad/blob/v0.5.0/docs/getting-started.md)
-or [build this checkout](#try-the-source-build) to try the new roles.
-
-When switching from v0.5.0 to v0.6.0, finish active work with the original version and
-save your [configuration](configuration.md#locate-settings-and-state). Run
-`dsq setup` for the new roles and start a fresh session. Earlier sessions
-and approvals stay on disk and require their original version.
+Install the current release, choose your tools once, then run `dsq` from
+your project. Already installed? [Start a task](#start-in-a-project) or
+[check for an update](cli.md#check-or-install-an-update).
 
 ## Choose one installation path
 
@@ -75,15 +66,10 @@ you want to keep before running it.
 npm ci
 npm run build
 node dist/cli.js --version
-node dist/cli.js request-approval --help
+node dist/cli.js --help
 node dist/cli.js setup --ui plain
 node dist/cli.js doctor
 ```
-
-Check the build with `node dist/cli.js --version` and look for `--wait` in the help output.
-The role keys are `advisor`, `builder` and `reviewer`. Start a fresh session.
-See [approval recovery](troubleshooting.md#an-approval-is-missing-or-stale)
-for v0.6.0 sessions with default drafts.
 
 When using the source build, replace `dsq` with
 `node` followed by the absolute path to the built `dist/cli.js` from
@@ -112,16 +98,16 @@ differences between setup and diagnostics.
 
 Use a project you are comfortable sharing with the selected coding tools.
 Check for existing changes so you can distinguish them from the new work.
-From a terminal in the **project directory**, run the following command.
+In the **project directory**, run
 
 ```sh
-dsq start feature-search
+dsq
 ```
 
-Alternatively, from another directory, use
-`dsq start feature-search --dir path/to/your/project`. Use the same
-`--dir` for subsequent task commands. If you use a separate Git worktree,
-choose its root here for every role.
+Choose **New session** for a timestamped name or select a saved task.
+For a name you can reuse, run `dsq start feature-search` directly.
+From another directory, add `--dir path/to/your/project` on each task
+command. For a separate Git worktree, use its root for every role.
 
 The terminal prints the session name and directory and attaches to the Advisor.
 In a project with a product list, ask the Advisor to
@@ -129,29 +115,24 @@ In a project with a product list, ask the Advisor to
 on demand. Review the requirements first, then the design and test plan.
 Finally check the proposed change against the test outputs and review report.
 
-Since v0.8.0, stay in the writable Advisor view on macOS or Linux. When
+Stay in the writable Advisor view on macOS or Linux. When
 a decision appears, use ↑ or ↓ to choose **Approve and continue**,
 **View details** or **Return to discussion**, then press Enter. Nothing
 is selected by default. Approval returns the decision to the waiting
 Advisor. On Windows or if the prompt cannot open, use the
-[separate terminal option](cli.md#record-decisions-and-dispatch-work).
+[separate terminal option](cli.md#review-a-pending-decision).
 Approval never authorizes commits, pushes or releases.
-
-| When you return | What to run |
-| --- | --- |
-| I forgot the name | `dsq sessions` |
-| I want another view of the same live task | `dsq attach feature-search` |
-| I want to continue the saved task | `dsq resume feature-search` |
-| Work is finished and I want to stop all roles in this session | `dsq stop feature-search --include-advisor` |
 
 ### Return to a task
 
-Existing progress appears before the Advisor takes over your
-terminal. This includes sessions created with v0.8.0. Compare **Persisted
-(offline)** with **Live (Core)** to see what was decided, what finished,
-what changed and who acts next. Use ↑ or ↓ and Enter for **View details**,
-then ← or → to page. Press Enter on **Continue to Advisor** to attach.
-This screen grants no approval. New empty sessions open directly.
+Run `dsq` again. **Continue** connects to a live Advisor. **Resume** reopens
+the saved task. **Inspect** shows the diagnostic when DSQ cannot confirm its
+state. You can also [use a session name directly](cli.md#choose-a-workspace-and-session).
+
+For a task with existing work, compare **Persisted (offline)** with
+**Live (Core)** to see what was decided, what finished and who acts next.
+Use ↑ or ↓ and Enter for **View details**, then ← or → to page. Press Enter
+on **Continue to Advisor** to connect. This screen grants no approval.
 Windows and non-interactive terminals print the brief without waiting.
 
 Use `dsq status feature-search --local --details` while Core is offline.
@@ -159,14 +140,16 @@ Use `dsq status feature-search --local --details` while Core is offline.
 before starting replacements. If the goal changed, ask the Advisor to
 [compare the new scope](workflow.md#change-an-existing-task).
 
-For the TUI, launch `herdr` in the project and start or attach inside a pane.
+For the TUI, launch `herdr` in the project and run `dsq` inside a pane.
 For the GUI, open a terminal in the project's space in the Herdr desktop app.
 [CLI reference](cli.md) covers input transfer and stopping individual workers.
 
 ## Updates
 
-See [Check or install an update](cli.md#check-or-install-an-update) for
-`dsq update --check` and `dsq update`.
+Run `dsq update --check` to compare versions. Use `dsq update` in a separate
+interactive terminal to install the latest stable release. Beginning with
+v0.11.0, compatible updates leave active sessions on the version they
+started with. See [update behavior and limits](cli.md#check-or-install-an-update).
 
 ## Uninstall
 
@@ -185,6 +168,6 @@ if you selected a custom location.
 | macOS and Linux | `npm uninstall -g --prefix "$HOME/.local/share/deltasquad/npm" deltasquad` |
 | PowerShell | `npm uninstall -g --prefix "$env:LOCALAPPDATA\DeltaSquad\npm" deltasquad` |
 
-Removing the package leaves saved sessions, configuration, separately
-installed tools and PATH changes in place. Review those separately before
-removing anything you may still need.
+Removing the package leaves sessions, settings, installed tools, PATH changes
+and saved builds under `<prefix>/.deltasquad-runtimes` in place. Keep saved
+builds while any session might still need them.

@@ -76,7 +76,8 @@ A **session** belongs to a canonical workspace path and a session name.
 The first six hex digits of the path's SHA-256 digest select a storage
 bucket. Session loading also checks the workspace and metadata to detect
 collisions. History reads each metadata file once per listing, sorts validated
-records in memory and can add live roles with one Core query. Implicit
+records in memory and can add live roles from one Core listing. An unreachable
+or unrelated Core leaves activity unknown. Implicit
 mutation targets and batch stops reject ambiguous or damaged histories.
 A named session is checked independently, including sibling workspace claims.
 See [paths and overrides](docs/configuration.md#locate-settings-and-state).
@@ -101,7 +102,7 @@ the first assignment.
 | `handoffs/requirements-<sha256>.md`, `handoffs/design-<sha256>.md` | Document snapshots addressed by digest |
 | `handoffs/evidence-<sha256>.json` | Candidate and mandatory check results supplied to the Reviewer |
 | `logs/<uuid>.log` | Output streamed by the coordinator for one check |
-| `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
+| `runtime.json` | Execution build and generation, Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
 | `reports/.incoming/<instance>.md` | Optional reusable submission file for one live Reviewer |
 | `reports/round-1-r1.md` | Working copy of the report for review round 1, Reviewer slot 1 |
@@ -110,6 +111,35 @@ the first assignment.
 Some artifacts appear only after the corresponding operation. The event
 stream is a record of observations. Recovery also needs the runtime state,
 saved results and live Core identity.
+
+## How sessions survive an update
+
+A normal global npm installation keeps a verified copy of each build under
+`<prefix>/.deltasquad-runtimes/<digest>`. The copy includes the entry point,
+contracts, presets and production dependencies. Sessions share a copy and
+keep their own state. Local source builds use the checkout directly.
+
+[Session startup](src/session/continuity.ts) serializes first binding with
+installation. It records the installation identity, digest, display version
+and a fresh execution generation before starting a role. An in-flight launch
+also records the initiating process until a provider is registered.
+The [CLI](src/cli.ts) selects the recorded build for later work, including
+new views and workers. It can load that package in the current process so
+input ownership stays with the foreground terminal. Each write checks the
+original binding under the session lock, including after a wait for input.
+
+A compatible [update](src/update.ts) replaces the global installation.
+The old build can reconnect an Advisor while its Builder finishes a task.
+A full stop releases the binding once writers, checks, assignments and
+decisions have settled. A later launch checks for abandoned processes and
+can select the installed build when the session is idle. All builds share
+worktree reservations, session locks and the same human decision rules.
+
+The updater checks the session protocol marker in the verified archive.
+If compatibility, installation identity or active state cannot be verified,
+the installation waits for a new explicit request. Old copies are retained.
+One state directory cannot establish that all users of a prefix have
+released a build. See [update limits](docs/cli.md#check-or-install-an-update).
 
 ## From approval to delivery
 
@@ -170,7 +200,7 @@ it to close. The Advisor stays alive. The user can inspect details, approve or
 return the proposal for discussion. The view reconnects and checks that it
 still owns input before recording a decision. The waiting call rechecks that
 the exact ID remains current. A timeout grants no authority. The caller can
-resume by ID or use [independent approval](docs/cli.md#record-decisions-and-dispatch-work).
+resume by ID or use [independent approval](docs/cli.md#review-a-pending-decision).
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
 document contents. Gate 1 resets prior design and lightweight approval.
@@ -299,6 +329,9 @@ A transfer requests revocation, then waits for release. The writer watches
 input to a terminal. Separately, dispatch checks the file paths declared
 in each Builder handoff.
 Closing a viewer and stopping an agent are separate operations.
+If the original GUI space disappears, the coordinator can rebind the
+session after verifying the new caller, the providers and the release
+of the previous writer. A live or ambiguous space keeps its binding.
 
 ## Who runs verification?
 
@@ -370,13 +403,13 @@ do not isolate code from files or networks accessible to the user.
 | Write scope | Check the declared paths, reserve the worktree, verify the launch directory and compare observable changes. | Review isolation and CLI permission settings. Other editors, state roots and machines do not participate in the registry. |
 | Role independence | Separate processes and contexts. An optional provider constraint compares declared model providers. | Verify provider declarations and model routing. The same CLI can serve several providers. |
 | Evidence | Recheck snapshots, report originals and log digests. | Check [runner limits](docs/workflow.md#record-checks-for-the-current-candidate), external CI revisions, output sources and coverage gaps. The OS user can edit local files. Snapshots detect net changes but cannot identify who edited a file. |
-| CLI updates | Verify the release archive and both launchers, then use the confirmed npm prefix. | Stop active roles first. The archive and checksum share a release source. Recovery is manual. |
+| CLI updates | Verify the archive, both launchers, the session protocol and active builds before updating the npm prefix. | The archive and checksum share a release source. Manual npm replacement falls outside session continuity guarantees. |
 
 ## Code map
 
 - [CLI](src/cli.ts) handles commands and terminal interaction.
   [Update](src/update.ts) checks stable release metadata on demand, verifies
-  the archive and serializes installation with a lock in the npm prefix.
+  the archive and shares an installation lock with [build preparation](src/installation.ts).
   [Setup](src/setup.ts) and [doctor](src/doctor.ts) share model discovery.
 - [Control](src/control/) separates permission to work from eligibility for
   acceptance. [Approvals](src/control/approvals.ts) freeze the plan and

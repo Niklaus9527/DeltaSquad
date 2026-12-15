@@ -9,6 +9,7 @@ import { advisorDrafts, builderInputPath, draftPath, handoffPath } from '../shar
 import { localPath } from '../control/candidate.js';
 import { appendEvent, effectiveRoles, isLive } from './store.js';
 import { listRuntime, prepareTransition, providerKey, inspectProvider, terminalProof, tryTerminalIdentity, tryTerminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider } from './runtime.js';
+import { releaseIfIdle } from './continuity.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
 import { pending } from '../scope.js';
 import { collectReceipt, reportMatches } from '../receipts.js';
@@ -336,6 +337,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       await updateRuntime(session, hc, async runtime => {
         if (runtime.stopping || runtime.providers[key] || runtime.core !== state.core) throw new Error('Provider changed during startup');
         runtime.providers[key] = next;
+        if (runtime.execution) delete runtime.execution.launching;
       });
       if (record.legacy) return verifyProvider(session, hc, state, key, record);
     }
@@ -388,8 +390,6 @@ export async function stopManagedRoles(session: Session, hc: RuntimeHc = new HcC
     const views = Object.entries(runtime.views).filter(([, stored]) => !runtime.providers[providerKey(stored.role, stored.slot)] && stored.view)
       .map(([id, stored]) => ({ id, view: stored.view! }));
     for (const { id } of views) runtime.views[id].closed = true;
-    // A narrower retry must not lift the guard on a different failed stop.
-    runtime.stopping = Object.values(runtime.providers).some(provider => provider.phase === 'stopping');
     return { count: selected.length, views };
   });
   for (const { id, view } of result.views) {
@@ -406,5 +406,11 @@ export async function stopManagedRoles(session: Session, hc: RuntimeHc = new HcC
     await withStateLock(path.join(path.dirname(path.dirname(session.dir)), `.frontend-${identity.slice(0, 12)}.lock`),
       () => refreshFrontendNames(session, hc, frontend, hc.env));
   }
+  // Keep the stop guard through view cleanup. A late writer may release
+  // the execution only after the final stop transition has committed.
+  await updateRuntime(session, hc, async runtime => {
+    runtime.stopping = Object.values(runtime.providers).some(provider => provider.phase === 'stopping');
+    if (includeAdvisor) releaseIfIdle(session, runtime);
+  });
   return result.count;
 }

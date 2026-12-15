@@ -7,8 +7,10 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { stage, A, B } from './upgrade-fixture.mjs';
+
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const cli = path.join(repository, 'dist', 'cli.js');
+let cli = path.join(repository, 'dist', 'cli.js');
 const gui = process.argv.includes('--gui');
 const temporaryRoot = process.platform === 'darwin' ? '/private/tmp' : tmpdir();
 const scratch = realpathSync(mkdtempSync(path.join(temporaryRoot, 'dsq-ui-')));
@@ -132,14 +134,14 @@ async function startTui(directory) {
   await waitUntil(() => agentRows(result.workspace.workspace_id).some(row => row.display_agent?.startsWith('α Advisor · login @')), 'Advisor role row');
   return launched.at(-1);
 }
-async function attachGui(target) {
+async function attachGui(target, count = 1) {
   if (!gui) return;
   const created = appDo('space.new', { name: 'api', folder: target.directory, tab: 'launcher',
     argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], focus: false });
   target.space = created.space;
   target.launcher = created.terminal;
   dsq(target.directory, ['attach', 'login'], { HC_TERMINAL_ID: created.terminal });
-  await waitUntil(() => guiRows(created.space).length === 1, 'GUI Advisor role row');
+  await waitUntil(() => guiRows(created.space).length === count, 'GUI Advisor role row');
 }
 function approve(directory) {
   const docs = { '01-requirements.md': '# Isolated requirements fixture\n', '02-design.md': '# Isolated design fixture\n' };
@@ -200,6 +202,12 @@ async function dispatch(target, role, slot, count) {
 try {
   assert.ok(existsSync(cli), 'Run npm run build first');
   await resolveTools();
+  Object.assign(env, { npm_config_offline: 'true', npm_config_cache: path.join(scratch, 'npm-cache'),
+    npm_config_userconfig: path.join(scratch, 'npmrc') });
+  const packagePair = stage(scratch, (args, cwd = project) => execFileSync(process.execPath, args,
+    { cwd, env, shell: false, encoding: 'utf8', timeout: 60000, stdio: 'pipe' }).trim());
+  cli = packagePair.cli;
+  const localRelease = packagePair.release('valid');
   execute('hc', ['--version']);
   execute('herdr', ['--version']);
   if (gui) execute('herdr-app', ['--version']);
@@ -365,6 +373,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     passed('GUI-actual-focus-and-output', 4);
   }
+  const original = runtime(project);
+  const client = new productionHc.HcClient(env);
+  const updater = await client.runRole({ name: 'check-update', cwd: project, labels: {}, env,
+    argv: [process.execPath, '--import', localRelease, cli, 'update'] });
+  await waitUntil(async () => (await client.getTerminal(updater.address)).state === 'finished', 'Live update');
+  assert.equal((await client.getTerminal(updater.address)).exit_code, 0, await client.readOutput(updater.address));
+  assert.equal(execute(process.execPath, [cli, '--version']).trim(), B);
+  const upgraded = runtime(project);
+  assert.equal(upgraded.execution.version, A);
+  for (const key of ['execution', 'writer', 'providers', 'assignments']) assert.deepEqual(upgraded[key], original[key]);
+  assert.equal(agentRows(target.workspace).length, 4);
+  if (gui) assert.equal(guiRows(target.space).length, 4);
+  passed('upgrade-preserves-views-and-providers', { running: A, installed: B });
   const oldWriter = runtime(project).writer;
   assert.ok(oldWriter && !oldWriter.revoked, 'The initial TUI writer is active');
   const advisor = runtime(project).providers['advisor/1'];
@@ -438,6 +459,24 @@ createInterface({ input: process.stdin }).on('line', line => {
   save('writer-transfer.json', { oldWriter, writer: newState.writer, viewer: writerView.view,
     provider: newState.providers['advisor/1'], originalPane: former, probe });
   passed('real-write-transfer', { from: 'tui', to: gui ? 'gui' : 'tui', provider: advisor.address, probe });
+  if (gui) {
+    const originalSpace = target.space;
+    appDo('space.close', { id: originalSpace, confirmed: true });
+    await waitUntil(() => {
+      const writer = runtime(project).writer;
+      if (!writer) return true;
+      try { process.kill(writer.pid, 0); return false; }
+      catch (error) { return error.code === 'ESRCH'; }
+    }, 'Vanished GUI writer exits');
+    await attachGui(target, 4);
+    assert.notEqual(target.space, originalSpace);
+    const state = runtime(project);
+    assert.equal(state.frontends.find(item => item.kind === 'gui').container, target.space);
+    assert.deepEqual(state.providers, original.providers);
+    assert.deepEqual(state.execution, original.execution);
+    assert.equal(state.views[state.writer.id].frontend.container, target.space);
+    passed('recover-vanished-GUI-space', { from: originalSpace, to: target.space });
+  }
   if (!gui && process.platform !== 'win32') {
     // Reopen the closed binding normally so the parent waits for a managed
     // pane's readiness while the new writer is reading the recovery panel.
@@ -500,7 +539,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     results.push({ test: 'owned-resource-cleanup', status: 'fail', detail: cleanup });
   }
   save('summary.json', { gui, packageVersion: JSON.parse(readFileSync(path.join(repository, 'package.json'), 'utf8')).version,
-    cliSha256: existsSync(cli) ? hash(readFileSync(cli)) : undefined, results, cleanup,
+    cliSha256: hash(readFileSync(path.join(repository, 'dist/cli.js'))), results, cleanup,
     pass: results.filter(result => result.status === 'pass').length, fail: results.filter(result => result.status === 'fail').length, skip: 0 });
   console.log(JSON.stringify({ pass: results.filter(result => result.status === 'pass').length,
     fail: results.filter(result => result.status === 'fail').length, skip: 0, evidence }, null, 2));

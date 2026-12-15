@@ -2,8 +2,8 @@
 
 [DeltaSquad](../README.md) · [First session](getting-started.md) · [CLI reference](cli.md)
 
-Use the [current source build](getting-started.md#try-the-source-build).
-Start in a project that already has a product list.
+After [setup](getting-started.md), run `dsq` in a project with a product list.
+To use the name in this example, start the task directly.
 
 ```sh
 dsq start feature-search
@@ -44,7 +44,7 @@ inspect the frozen request. Use ← and → to page through long documents.
 **Approve and continue** returns the decision to the waiting Advisor.
 **Return to discussion** withdraws this request so you can revise the
 proposal. Esc leaves the decision pending. If no prompt appears, see
-[approval options](cli.md#record-decisions-and-dispatch-work).
+[approval options](cli.md#review-a-pending-decision).
 
 Use `dsq status feature-search --local` to locate the **session directory**.
 The documents, handoffs, reports and logs below live outside the project.
@@ -213,13 +213,11 @@ Choose either mode without a push, a CI service or changes to the Builder's
 permissions. You can also use [reported checks](#reported-checks) alone
 or alongside either mode.
 
-1. For checks that DeltaSquad will run, the Advisor uses
-   `dsq verify --session feature-search --preflight` before Gate 2
-   with your writable view open. This checks the draft's execution conditions
-   without running project code. It cannot guarantee that the checks will work.
-2. After the Builder finishes, the Advisor captures the revision with
-   `dsq candidate --session feature-search` **before running checks**, then
-   uses the returned ID with `dsq verify --session feature-search --candidate <id>`.
+1. Keep the writable Advisor view open. Before Gate 2 the Advisor
+   checks whether the planned tools are available without running project
+   code. The checks themselves can still fail.
+2. After the Builder finishes, the Advisor [captures the revision](cli.md#verify-and-accept-a-candidate)
+   **before running checks** and uses its ID for verification.
 3. DeltaSquad records each result and its log digest. Review can begin once
    every mandatory check passes for this candidate.
 
@@ -419,14 +417,10 @@ On the second recurrence of a defect class, stop for an invariant audit.
 After three automatic fix rounds with unresolved Blocker or Major findings,
 stop for a Design & Root-Cause Retrospective. A second opinion on the same
 revision does not count as another fix round. Read the Advisor's
-`retrospective.md`. To authorize further repairs, run the following in your
-independent terminal and confirm the displayed analysis with `APPROVE`.
-
-```sh
-dsq acknowledge-retrospective --session feature-search
-```
-
-This resumes repairs. The Reviewer still needs to verify the fixes.
+`retrospective.md`. If you want to authorize further repairs, follow
+the [decision prompt](cli.md#review-a-pending-decision) shown by the
+Advisor or `dsq status feature-search`. The Reviewer still needs to
+verify the fixes.
 
 ## Accept delivery
 

@@ -2,10 +2,10 @@
 
 [DeltaSquad](../README.md) · [First task](getting-started.md) · [Troubleshooting](troubleshooting.md)
 
-This reference covers the [current source](getting-started.md#try-the-source-build).
-For a local build, substitute `node /absolute/path/to/dist/cli.js` for `dsq`.
-Installed packages also expose `deltasquad`. Check `dsq start --help` and
-`dsq dispatch --help` in the terminal you use.
+Start with `dsq` in the project directory. Use `dsq --help` for the five
+session commands and three environment commands. The full name `deltasquad`
+works too. For a [source build](getting-started.md#try-the-source-build),
+substitute `node /absolute/path/to/dist/cli.js` for `dsq`.
 
 ## Choose a workspace and session
 
@@ -14,36 +14,38 @@ Run task commands from the project directory. To work elsewhere, pass
 one workspace. It uses 1–64 ASCII letters, digits, dots, underscores or hyphens
 and starts with a letter or digit.
 
-Choose the command that matches your situation. These are independent examples.
+In an interactive terminal, `dsq` shows the project and offers **New session**
+alongside saved tasks. **Continue** opens an existing Advisor, **Resume**
+restores one and **Inspect** checks uncertain activity. Cancel to leave the
+session unchanged. Without a terminal, bare `dsq` prints help and exits 1.
 
 | Goal | Command | Effect |
 | --- | --- | --- |
 | Start a new task | `dsq start` | Creates a timestamped session and attaches to the Advisor. |
 | Name a task | `dsq start feature-search` | Creates the session or reopens it with its saved documents and role choices. |
 | Return to the most recently updated session | `dsq start --last` | Requires an existing session. Omit the session name. |
-| Find a task | `dsq sessions` or `dsq ls` | Lists saved sessions with live roles, update times and CLI choices. |
-| Continue a specific task | `dsq resume feature-search` | Reuses or starts the managed Advisor using the saved role choices. |
-| Connect from another terminal | `dsq attach feature-search` | Connects to existing roles. If another view owns Advisor input, this one observes. |
-| Move Advisor input here | `dsq attach feature-search --write` | Requests input transfer and waits for the previous writer to release it. |
+| Find a task | `dsq ls` (alias `sessions`) | Lists saved sessions with live roles, update times and CLI choices. |
+| Continue a specific task | `dsq resume feature-search` | Uses saved role choices. If this session does not exist, the command fails without creating a task. |
 | Inspect a task | `dsq status feature-search` | Summarizes gates, outstanding work, blockers, next action and live roles. |
-| Investigate a task | `dsq status feature-search --details` | Adds approved scope, assignment IDs, full evidence summary, runtime, terminals and up to eight recent events. Add `--local` for the saved details only. |
+| Investigate a task | `dsq status feature-search --details` | Shows running and installed versions, scope, assignments, evidence, terminals and up to eight recent events. Add `--local` for the saved details only. |
 | Check offline | `dsq status feature-search --local` | Shows the session directory and a local summary without contacting Core. |
 | Inspect structured evidence | `dsq status feature-search --json` | Returns local status as JSON, including the current candidate and blockers when available. |
 
-Both `resume` and `attach` offer a picker in an interactive terminal when you
-omit the name. In scripts, `resume` requires a name. Bare `attach` selects the
-most recently updated live session or fails when none is live.
+Without a name, `dsq resume` offers a picker. In scripts it requires a name.
+To end a task, [choose which roles to stop](#stop-a-task).
 If a session lacks `runtime.json`, see [Recover a session without runtime
 metadata](troubleshooting.md#recover-a-session-without-runtime-metadata)
 before starting or resuming it.
 
-**Scope of `--all`** varies by command. `dsq sessions --all --json` returns
+**Scope of `--all`** varies by command. `dsq ls --all --json` returns
 structured summaries across workspaces. `dsq status --all` and `dsq stop --all`
 cover sessions in the selected workspace only. For those two commands, choose
 either a name or `--all`. Without either, they select the latest session there.
 
-In `sessions --json`, a custom command appears as a `sha256-` fingerprint in
-the role's `model` field. Ordinary model IDs remain visible.
+In `ls --json`, use `activity` to distinguish `live`, `stopped` and `unknown`.
+The legacy `live` flag is false for both stopped and unknown sessions.
+A custom command appears as a `sha256-` fingerprint in the role's `model`
+field. Ordinary model IDs remain visible.
 
 Listings and batch stops cover sessions using the current role schema.
 If the latest session uses an earlier schema, specify a current session
@@ -51,9 +53,8 @@ by name. Use the original version to open the older session.
 
 ### Read the recovery brief
 
-`attach` (including observation and `--write`), `resume`,
-`start <existing>` and `start --last` show existing progress before opening
-the Advisor terminal. On interactive POSIX terminals, press Enter to continue.
+Reopening a task shows existing progress before opening the Advisor
+terminal. On interactive POSIX terminals, press Enter to continue.
 Esc also continues, but can pause the next [decision](troubleshooting.md#an-approval-is-missing-or-stale)
 if the terminal input is ambiguous. Choose **View details** with ↑ or ↓ and Enter.
 Use ← and → for pages. The panel cannot approve a request or run a check.
@@ -62,7 +63,7 @@ Windows and non-TTY callers receive a text brief. Empty sessions skip it.
 `status` separates **Persisted (offline)** from **Live (Core)**. The latter
 reports live, finished or unavailable roles, identity mismatches or an
 unreachable Core. Both `--local` and `--json` omit the live probe.
-The JSON `continuity` object adds the following to v0.8.0 status.
+The JSON `continuity` object contains the following fields.
 
 | Field | What to inspect |
 | --- | --- |
@@ -86,27 +87,74 @@ action. When `delivery` is available, inspect `delivery.issues` before requestin
 Gate 3. If it is null, check `approvals.reason` and `problem`. With `--all`,
 `status --json` returns an array.
 
+## Review a pending decision
+
+The writable Advisor view normally offers the decision in place. On Windows
+or when that view cannot take your input, use the command DSQ prints for
+the current request. You can also run `dsq status feature-search` after the
+in-view wait ends. Copy the **whole command** into a separate interactive
+terminal, review the request ID and summary, then type `APPROVE` only if
+you agree. The command uses the matching executable and project path.
+
+A pending Gate uses `approve`. A [repair pause](workflow.md#resolve-findings)
+uses `acknowledge-retrospective` once the Advisor has written the analysis.
+Acknowledging it permits another repair attempt. Findings stay open.
+
+DSQ rejects managed roles and non-interactive input. It rechecks the inputs before
+recording a decision. Repeating an approved ID shows the prior decision.
+These checks cannot authenticate processes sharing your OS account.
+
+## Stop a task
+
+An explicit stop first collects any available receipt from disk or a verified
+terminal. It checks identity again before cleanup. Only unresolved assignments
+are interrupted. A failed stop leaves the stop guard active. Correct the
+problem and retry the same stop.
+
+Check `dsq status feature-search` first. Stopping a worker can interrupt
+unfinished work. Closing a viewer leaves the underlying role running.
+
+| Intended scope | Command |
+| --- | --- |
+| Workers in one session, keeping the Advisor | `dsq stop feature-search` |
+| All roles in one named session | `dsq stop feature-search --include-advisor` |
+| Workers across this workspace, keeping each Advisor | `dsq stop --all` |
+
+`--include-advisor` requires one explicit session name. Session files remain
+available for recovery and the shared Herdr Core keeps running.
+
 ## Check or install an update
 
-`dsq update --check` reads the latest stable release metadata from GitHub.
-It exits successfully whether or not an update is available. Session
-commands never check for updates in the background.
+| Command | Effect |
+| --- | --- |
+| `dsq update --check` | Compare the installed version with the latest stable GitHub release. A successful check exits 0 even if an update is available. |
+| `dsq update` | Install that release in the same global npm prefix from a separate interactive terminal. The command authorizes installation. |
 
-Installation requires a regular global npm installation with both launchers
-pointing to the running package. For source builds, update your checkout
-and rebuild. For npm, collect outstanding results and stop active roles
-in each session. Run `dsq update` in a separate interactive terminal.
-If a newer version is available, review the release link and the global
-npm installation path. Type `UPDATE` to proceed. Any other answer cancels.
+No background checks run. The updater verifies both launchers, the
+archive against `SHA256SUMS`, and the package name, version and entry point.
+npm may fetch dependencies from its configured registry.
 
-DeltaSquad verifies the archive against `SHA256SUMS` and checks its package
-name, version and CLI entry. npm may fetch dependencies from its configured
-registry. The updater leaves your settings and saved sessions in place.
-When switching from v0.5.0 to v0.6.0, follow the
-[role setup instructions](getting-started.md) before running diagnostics.
+From v0.11.0, sessions started in a writable global npm installation
+share one verified copy per build under `<prefix>/.deltasquad-runtimes`. If
+the new release supports the same session protocol, active sessions keep
+working on the original build, including new workers and approval views.
+New sessions use the update. After all roles and writers have exited and
+outstanding work and decisions are settled, the next resume uses the
+installed build. Compare both versions with `dsq status feature-search --details`.
 
-Run `dsq --version` and `dsq doctor` to verify the result. If installation
-fails, follow the [recovery steps](troubleshooting.md#an-update-did-not-complete).
+If DSQ cannot verify compatibility, ownership or the saved build, it
+defers the update (exit 2). It never stops the squad to install a release.
+[Resolve the cause](troubleshooting.md#an-update-did-not-complete) and run
+`dsq update` again. Nothing is scheduled for later.
+
+**Upgrading from v0.10.0?** The older updater still asks for `UPDATE`.
+Finish existing assignments and [stop the active roles](#stop-a-task) first.
+Its sessions did not save a build.
+
+Use one npm prefix, OS user and [state root](configuration.md#locate-settings-and-state).
+Keep the same Node runtime, Core, custom contracts and third-party CLIs.
+Source builds and manual package replacements fall outside these guarantees.
+For source builds, update your checkout and rebuild after work ends.
 
 ## Configure tools and roles
 
@@ -137,7 +185,16 @@ UUID skips this check. Diagnostics never run inference or switch models.
 After changing an approved role, have the Advisor check the
 [plan](workflow.md#approve-the-design-and-plan) and request fresh approval.
 
-## Manage workers
+## Advanced recovery
+
+`dsq attach feature-search` connects to an existing session. It observes
+when another view owns Advisor input. To transfer input, use
+`dsq attach feature-search --write` and wait for the original writer to
+release it. Without a name, `attach` offers a picker in an interactive
+terminal. In scripts, it selects the most recently updated live session or
+fails if none is live.
+
+### Manage workers
 
 The Advisor normally starts workers on first dispatch. These commands
 address individual Builder or Reviewer slots. Specify
@@ -179,7 +236,14 @@ Builder file paths resolve from that worktree. Depending on the
 [adapter](adapters.md#what-protects-the-review-workspace), the Reviewer
 process may start in the session's report directory.
 
-## Record decisions and dispatch work
+## Advisor and script reference
+
+The remaining commands support the Advisor and existing automation.
+They stay out of `dsq --help`. Each has its own help, for example
+`dsq dispatch --help`. Use [status](#read-the-recovery-brief) and the
+[decision prompt](#review-a-pending-decision) for day-to-day work.
+
+### Record decisions and dispatch work
 
 The Advisor prepares the [documents and handoffs](workflow.md), requests
 decisions and collects replies. Replace angle brackets and their contents
@@ -191,7 +255,6 @@ with the indicated value.
 | Request approval of the design and plan after Gate 1 | `dsq request-approval --session feature-search --gate 2 --wait` |
 | Combine the first two decisions for one small, reversible Builder task | `dsq request-approval --session feature-search --lightweight --wait` |
 | Resume waiting for the same request | `dsq request-approval --session feature-search --request <request-id> --wait` |
-| Confirm in a separate terminal | `dsq approve --session feature-search --request <request-id>` |
 | Send a prepared Builder handoff | `dsq dispatch --session feature-search --role builder --slot 1` |
 | Collect an existing result | `dsq dispatch --session feature-search --status <assignment-uuid>` |
 
@@ -217,14 +280,6 @@ a default draft writes no request snapshot and leaves any pending request
 intact. [Edit the named drafts and request again](troubleshooting.md#an-approval-is-missing-or-stale).
 Lightweight still requires a plan, checks, independent review and Gate 3.
 
-On Windows or when the view cannot take input safely, use **a separate
-interactive terminal**. Run the matching `approve` command, inspect the
-request ID and summary and type `APPROVE` only to accept. DeltaSquad rejects
-managed role contexts and non-interactive confirmation. It checks the
-request and inputs again before recording the decision. Repeating an
-approved ID shows the prior decision without granting new authority.
-These checks cannot authenticate processes sharing your OS account.
-
 Dispatch requires `builder` or `reviewer` and defaults to slot 1. The default
 wait is 600 seconds. Set `DELTASQUAD_DISPATCH_TIMEOUT_MS` in milliseconds or
 use `--timeout <seconds>` with a positive integer for a single call.
@@ -240,7 +295,7 @@ original UUID. A worker's own `state: "blocked"` carries a separate reply.
 An earlier UUID remains recoverable when documents or approvals change.
 See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 
-## Verify and accept a candidate
+### Verify and accept a candidate
 
 | Operation | Command |
 | --- | --- |
@@ -266,27 +321,3 @@ run commands or replace a managed result.
 All mandatory checks must pass before Reviewer dispatch. Replacing required
 evidence requires a new review, even on unchanged code. Git and release
 operations require separate permission.
-
-If a [repair pause](workflow.md#resolve-findings) requires a human decision,
-read the Advisor's `retrospective.md` and run
-`dsq acknowledge-retrospective --session feature-search` in a separate interactive terminal.
-Type `APPROVE` to authorize further repairs. Open findings remain in effect.
-
-## Stop a task
-
-An explicit stop first collects any available receipt from disk or a verified
-terminal. It checks identity again before cleanup. Only unresolved assignments
-are interrupted. A failed stop leaves the stop guard active. Correct the
-problem and retry the same stop.
-
-Check `dsq status feature-search` first. Stopping a worker can interrupt
-unfinished work. Closing a viewer leaves the underlying role running.
-
-| Intended scope | Command |
-| --- | --- |
-| Workers in one session, keeping the Advisor | `dsq stop feature-search` |
-| All roles in one named session | `dsq stop feature-search --include-advisor` |
-| Workers across this workspace, keeping each Advisor | `dsq stop --all` |
-
-`--include-advisor` requires one explicit session name. Session files remain
-available for recovery and the shared Herdr Core keeps running.

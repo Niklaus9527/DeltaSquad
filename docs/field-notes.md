@@ -55,6 +55,7 @@ running version. Focus on one question at a time.
 | v0.8.0 | Could you stay in the Advisor view through acceptance? Which checks or decisions still needed outside help? |
 | v0.9.0 | After a break or a change of plan, which decisions survived? What work was repeated or delivered twice? |
 | v0.10.0 | Which assumption changed after review? Count manual relays, extra tool prompts and takeovers separately from human decisions. Did a serious defect escape review? |
+| v0.11.0 | Could you reopen a task with `dsq`? During an update, did the active roles keep working? Record both versions and any lost, duplicated or manually recovered work. |
 
 For comparisons, use similar tasks with the same acceptance checks, starting
 context, model capabilities and budget. Count time spent clarifying the

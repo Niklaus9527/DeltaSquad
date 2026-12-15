@@ -2,21 +2,23 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ROLE_DEFS, stateRoot, validateConfig, withStateLock, ws6, type RoleId } from '../config.js';
-import { HcClient, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
+import { HcClient, canMoveGui, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
 import { isUuid, isWorkspaceHash } from '../shared/validation.js';
 import { appendEvent, loadSession, validateSessionId } from './store.js';
-import { listRuntime, providerKey, processExists, runtimePath, updateRuntime, verifyProvider } from './runtime.js';
+import { releaseIfIdle } from './continuity.js';
+import { assertBinding, readRuntime, withinSession } from './binding.js';
+import { listRuntime, providerKey, processExists, runtimePath, updateRuntime, verifyProvider, writerActive } from './runtime.js';
 import type { Session, Runtime, StoredView, RuntimeHc, AttachOptions, ProviderRecord } from './types.js';
 
 function claimWriter(runtime: Runtime, id: string, pending = false): boolean {
   const current = runtime.writer;
   const sameProcess = current?.pid === process.pid && current.generation === performance.timeOrigin;
   if (current) {
-    if (current.revoked) return false;
+    if (current.revoked && writerActive(current)) return false;
     if (current.id === id && sameProcess) return true;
     const childHandoff = current.id === id && current.pending;
-    if (!childHandoff && (processExists(current.pid) || (current.pending && Date.now() - current.createdAt < 30000))) return false;
+    if (!childHandoff && writerActive(current)) return false;
   }
   runtime.writer = { id, pid: process.pid, generation: performance.timeOrigin, createdAt: Date.now(), pending };
   return true;
@@ -50,7 +52,10 @@ export function isSessionWriter(sessionDir: string, id: string, expected?: Runti
 }
 export async function releaseSessionWriter(session: Session, id: string, hc: RuntimeHc = new HcClient()): Promise<void> {
   await updateRuntime(session, hc, async runtime => {
-    if (runtime.writer?.id === id && runtime.writer.pid === process.pid && runtime.writer.generation === performance.timeOrigin) delete runtime.writer;
+    if (runtime.writer?.id === id && runtime.writer.pid === process.pid && runtime.writer.generation === performance.timeOrigin) {
+      delete runtime.writer;
+      releaseIfIdle(session, runtime);
+    }
   });
 }
 export function frontendIdentity(frontend: Frontend): string {
@@ -116,12 +121,16 @@ const guiWarning = 'GUI cannot list providers whose status is unknown';
 // a snapshot. Only its matching provider and binding may receive the result.
 export async function refreshFrontendNames(session: Session, hc: RuntimeHc, frontend: Frontend, env = process.env, keepRunning: () => boolean = () => true): Promise<void> {
   const identity = frontendIdentity(frontend);
+  const own = readRuntime(session)?.execution;
+  assertBinding(session.dir, own);
   const active: { session: Session; runtime: Runtime; id: string; view: StoredView }[] = [];
+  const updateViews = (other: Session, snapshot: Runtime, change: (state: Runtime) => Promise<void>) =>
+    withinSession({ dir: other.dir, execution: snapshot.execution }, () => updateRuntime(other, hc, change));
   for (const other of knownSessions(session)) {
     if (!keepRunning()) return;
     try {
-      const runtime = await listRuntime(other, hc);
-      if (!runtime) continue;
+      const runtime = readRuntime(other);
+      if (!runtime || runtime.execution?.digest !== own?.digest || runtime.execution?.installation !== own?.installation) continue;
       const results = new Map<string, { open?: boolean; error?: string }>();
       for (const [id, stored] of Object.entries(runtime.views)) {
         if (!stored.view || frontendIdentity(stored.frontend) !== identity) continue;
@@ -130,18 +139,15 @@ export async function refreshFrontendNames(session: Session, hc: RuntimeHc, fron
         catch (error) { results.set(id, { error: String(error) }); }
       }
       if (!results.size) continue;
-      const open = await updateRuntime(other, hc, async state => {
-        const views: typeof active = [];
+      await updateViews(other, runtime, async state => {
         for (const [id, result] of results) {
           const stored = currentView(state, id, runtime.views[id]);
           if (!stored) continue;
           if (result.error) { stored.error = result.error; continue; }
           stored.closed = !result.open;
-          if (result.open) views.push({ session: other, runtime: state, id, view: stored });
+          if (result.open) active.push({ session: other, runtime: state, id, view: stored });
         }
-        return views;
       });
-      active.push(...open);
     } catch { /* A stale or foreign session does not block this frontend. */ }
   }
   const labels = projectLabels(active.map(item => item.session.workspace));
@@ -156,7 +162,7 @@ export async function refreshFrontendNames(session: Session, hc: RuntimeHc, fron
       await renameView(view.view!, label, env);
       if (frontend.kind === 'gui' && !terminal.status) warning = guiWarning;
     } catch (error) { failure = String(error); }
-    await updateRuntime(other, hc, async state => {
+    await updateViews(other, runtime, async state => {
       const stored = currentView(state, id, view);
       if (!stored || stored.closed || !keepRunning()) return;
       if (!failure) stored.target.label = label;
@@ -251,13 +257,17 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
   else if (published && warning) appendEvent(session, 'view_warning', { role, slot, frontend: frontend.kind, message: warning });
 }
 
-export async function syncSessionViews(session: Session, options: AttachOptions, hc: RuntimeHc = new HcClient(options.env), reopen = false): Promise<void> {
+function frontendLock(session: Session, identity: string) {
+  return path.join(path.dirname(path.dirname(session.dir)), `.frontend-${identity.slice(0, 12)}.lock`);
+}
+export async function syncSessionViews(session: Session, options: AttachOptions,
+  hc: RuntimeHc = new HcClient(options.env), reopen = false, onlyFrontend?: string): Promise<void> {
   const runtime = await listRuntime(session, hc);
   if (!runtime) return;
-  const root = path.dirname(path.dirname(session.dir));
   for (const frontend of runtime.frontends) {
     const identity = frontendIdentity(frontend);
-    await withStateLock(path.join(root, `.frontend-${identity.slice(0, 12)}.lock`), async () => {
+    if (onlyFrontend && onlyFrontend !== identity) continue;
+    await withStateLock(frontendLock(session, identity), async () => {
       const state = await listRuntime(session, hc);
       if (!state || state.stopping) return;
       const current = state.frontends.find(item => frontendIdentity(item) === identity);
@@ -277,35 +287,61 @@ export async function syncSessionViews(session: Session, options: AttachOptions,
     });
   }
 }
-async function verifyAdvisor(session: Session, hc: RuntimeHc, register?: (runtime: Runtime) => void): Promise<string> {
+async function verifyAdvisor(session: Session, hc: RuntimeHc, frontend?: Frontend, options?: AttachOptions) {
   if (!existsSync(runtimePath(session))) throw new Error('This session has no managed Advisor; run dsq start after ending the old Advisor');
   const snapshot = await listRuntime(session, hc);
   const advisor = snapshot?.providers['advisor/1'];
   if (!snapshot || snapshot.stopping || advisor?.phase !== 'running') throw new Error('Session has no managed Advisor');
   await verifyProvider(session, hc, snapshot, 'advisor/1', advisor);
+  const id = frontend && frontendIdentity(frontend);
+  const previous = snapshot.frontends.find(item => frontendIdentity(item) === id);
+  const moved = !!previous && previous.container !== frontend?.container;
+  if (moved && frontend) {
+    if (writerActive(snapshot.writer) || !await canMoveGui(frontend, previous.container, options?.env)) {
+      throw new Error('This session is already bound to another workspace in this frontend');
+    }
+    for (const [key, provider] of Object.entries(snapshot.providers)) {
+      if (provider.phase !== 'running') throw new Error('Provider transition in progress. Retry GUI recovery.');
+      if (key !== 'advisor/1') await verifyProvider(session, hc, snapshot, key, provider);
+    }
+  }
   return updateRuntime(session, hc, async runtime => {
     if (runtime.stopping || !sameProvider(runtime, 'advisor/1', advisor, snapshot.core)) throw new Error('Advisor changed during attach');
-    register?.(runtime);
-    return advisor.address;
+    if (frontend) {
+      const current = runtime.frontends.find(item => frontendIdentity(item) === id);
+      if (current?.container !== previous?.container) throw new Error('Frontend workspace changed during attach');
+      if (moved) {
+        if (writerActive(runtime.writer) || JSON.stringify(runtime.providers) !== JSON.stringify(snapshot.providers)) {
+          throw new Error('Writer or provider changed during GUI recovery');
+        }
+        // The old space no longer exists. Retire only its bindings, never close panes.
+        delete runtime.writer;
+        for (const [key, view] of Object.entries(runtime.views)) {
+          if (frontendIdentity(view.frontend) === id) delete runtime.views[key];
+        }
+      }
+      if (!current) runtime.frontends.push(frontend);
+      else if (moved || options?.write) Object.assign(current, frontend);
+    }
+    return { address: advisor.address, moved };
   });
 }
-export function verifiedAdvisorAddress(session: Session, hc: RuntimeHc): Promise<string> {
-  return verifyAdvisor(session, hc);
+export async function verifiedAdvisorAddress(session: Session, hc: RuntimeHc): Promise<string> {
+  return (await verifyAdvisor(session, hc)).address;
 }
 export async function attachSession(session: Session, options: AttachOptions, hc: RuntimeHc = new HcClient(options.env)): Promise<{ frontend: Frontend; target?: ViewerTarget } | undefined> {
   const frontend = await detectFrontend(options.env);
-  await verifyAdvisor(session, hc, runtime => {
-    if (!frontend) return;
-    const id = frontendIdentity(frontend);
-    const previous = runtime.frontends.find(value => frontendIdentity(value) === id);
-    if (previous && previous.container !== frontend.container) throw new Error('This session is already bound to another workspace in this frontend');
-    if (!previous) runtime.frontends.push(frontend);
-    else if (options.write) Object.assign(previous, frontend);
-  });
-  if (!frontend) return undefined;
-  if (options.write) {
+  if (!frontend) {
+    await verifyAdvisor(session, hc);
+    return;
+  }
+  const identity = frontendIdentity(frontend);
+  const { moved } = await withStateLock(frontendLock(session, identity),
+    () => verifyAdvisor(session, hc, frontend, options));
+  const write = options.write && !moved;
+  if (write) {
     const runtime = (await listRuntime(session, hc))!;
-    const binding = Object.entries(runtime.views).find(([, stored]) => stored.role === 'advisor' && frontendIdentity(stored.frontend) === frontendIdentity(frontend));
+    const binding = Object.entries(runtime.views).find(([, stored]) => stored.role === 'advisor' && frontendIdentity(stored.frontend) === identity);
     if (binding) await claimSessionWriter(session, hc, binding[0], true);
     else {
       await updateRuntime(session, hc, async current => {
@@ -319,11 +355,12 @@ export async function attachSession(session: Session, options: AttachOptions, hc
       }
     }
   }
-  await syncSessionViews(session, { ...options, writeFrontend: frontendIdentity(frontend) }, hc, true);
+  // A repair must not reopen an unrelated frontend and give it the free writer.
+  await syncSessionViews(session, { ...options, write, writeFrontend: identity }, hc, true, moved ? identity : undefined);
   const runtime = (await listRuntime(session, hc))!;
   const caller = Object.values(runtime.views).find(stored => stored.role === 'advisor' && !stored.closed && stored.view && !stored.view.managed
     && sameProvider(runtime, 'advisor/1', stored.provider, stored.target.core)
-    && stored.frontend.caller === frontend.caller && frontendIdentity(stored.frontend) === frontendIdentity(frontend));
+    && stored.frontend.caller === frontend.caller && frontendIdentity(stored.frontend) === identity);
   return { frontend, target: caller?.target };
 }
 export async function readViewerTarget(sessionDir: string, id: string, env = process.env): Promise<ViewerTarget> {
