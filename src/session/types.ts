@@ -48,6 +48,7 @@ export interface ProviderRecord {
   cwd: string;
   workspace?: string;
   selection?: string;
+  reportDraft?: true;
   approvalPolicy?: BuiltCommand['approvalPolicy'];
   phase: 'starting' | 'running' | 'stopping';
   legacy?: boolean;

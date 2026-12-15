@@ -24,7 +24,7 @@ type DispatchOptions = (AttachOptions | WorkerOptions) & {
 };
 
 function verifyTarget(session: Session, role: WorkerRole, plan: Plan, provider: ProviderRecord, env = process.env) {
-  const expected = resolveRole(session, role, { ...plan.roles[role], cwd: plan.workspace, env });
+  const expected = resolveRole(session, role, { ...plan.roles[role], cwd: plan.workspace, env }, provider);
   if (provider.cli !== expected.selected.cli || provider.model !== expected.model || provider.selection !== expected.selection
     || provider.workspace !== plan.workspace || provider.cwd !== expected.cwd) {
     throw new Error('Worker instance differs from the approved role or worktree. Check the prewarmed slot and plan.json.');

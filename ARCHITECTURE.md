@@ -102,6 +102,7 @@ the first assignment.
 | `logs/<uuid>.log` | Output streamed by the coordinator for one check |
 | `runtime.json` | Core identity, providers, assignments, view bindings and input ownership |
 | `handoffs/result-<uuid>.json` | Matching worker reply saved by the coordinator |
+| `reports/.incoming/<instance>.md` | Optional reusable submission file for one live Reviewer |
 | `reports/round-1-r1.md` | Working copy of the report for review round 1, Reviewer slot 1 |
 | `events.jsonl` | Append-only event stream used for diagnostics, including `provider_start`, `approval`, `dispatch_result` and `provider_stop` |
 
@@ -183,6 +184,12 @@ path with different content fails. A compact message carries relative
 paths and identities to the worker. Its serialized size must be below
 900 UTF-8 bytes. Long instructions belong in the handoff.
 
+For [single-file submission](docs/adapters.md#when-can-a-reviewer-submit-without-a-prompt),
+the coordinator chooses the file at launch, before a round exists. The
+instance ID and tool arguments bind the choice to that process. A handoff
+cannot select a different submission file. Existing processes keep their
+launch policy.
+
 ## Assignment recovery
 
 ```mermaid
@@ -225,6 +232,10 @@ intent, uncertainty and a block.
   inspects recent terminal output. It can remove a two-space continuation
   indent after a hyphen in the expected UUID. A reply can still scroll away.
   A Reviewer completion also needs the expected report containing the UUID.
+  For a submission file, the coordinator validates the structured record
+  against the task, slot, round, lens and candidate. It publishes an independent
+  copy at the round path without replacing an existing report. Recovery can
+  reuse an identical copy after an interrupted publication.
 - **After completion**, recovery returns the recorded outcome. Editing the
   code or replacing the report later does not invalidate that history.
   Human acceptance requires checking that the evidence still applies.

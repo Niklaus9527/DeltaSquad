@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -305,6 +306,42 @@ test('custom binary check resolves the first token on PATH without executing arg
 test('tool-policy adapters refuse paths that would inject extra permission rules', () => {
   assert.throws(() => adapters.claude.build(req({ reportDir: '/reports),Write(/**' })), /safely/);
   assert.throws(() => adapters.copilot.build(req({ reportDir: '/reports)\n--allow-tool=shell(*)' })), /safely/);
+});
+
+test('submission grants use one absolute file, never a report directory or another tool', () => {
+  const reportDir = path.resolve('state Δ', 'reports');
+  const reportDraft = path.join(reportDir, '.incoming', randomUUID() + '.md');
+  const request = req({ reportDir, reportDraft });
+  const tools = valueAfter(adapters.claude.build(request).argv, '--allowedTools');
+  const absolute = reportDraft.replace(/\\/g, '/').replace(/^([A-Z]):/i, (_, drive: string) => '/' + drive.toLowerCase());
+  assert.deepEqual(tools.split(',').filter(x => /^(Edit|Write)/.test(x)), [`Write(/${absolute})`, `Edit(/${absolute})`]);
+  for (const adapter of [adapters.agy, adapters.claude]) {
+    for (const file of [reportDir, reportDraft + '.bak', path.join(reportDir, 'round-1-r1.md'),
+      path.join(reportDir, 'other', path.basename(reportDraft))]) {
+      assert.throws(() => adapter.build({ ...request, reportDraft: file }), /Invalid Reviewer/);
+    }
+    const readonly = adapter.build({ ...request, writeScope: 'readonly' });
+    assert.ok(!readonly.argv.some(x => x.includes(path.basename(reportDraft)) || x.includes('--settings')));
+  }
+});
+
+if (process.platform === 'darwin') test('agy keeps its interactive policy for unverified or restrictive settings', async t => {
+  const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-stage-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = isolatedEnv(root);
+  executable(root, 'agy', "console.log('1.5.31')");
+  const dir = path.join(root, 'reports'), model = 'gemini-4-hydrogen-high';
+  const canStage = adapters.agy.canStageReview!;
+  assert.equal(await canStage(dir, model, env), true);
+  assert.equal(await canStage(dir, 'unknown', env), false);
+  assert.equal(await canStage(dir + ')', model, env), false);
+  const settings = path.join(root, '.gemini', 'antigravity-cli', 'settings.json');
+  mkdirSync(path.dirname(settings), { recursive: true });
+  for (const input of ['{', '{"toolPermission":"strict"}', '{"permissions":{"ask":["write_file(*)"]}}']) {
+    writeFileSync(settings, input);
+    assert.equal(await canStage(dir, model, env), false);
+    assert.equal(readFileSync(settings, 'utf8'), input);
+  }
 });
 test('role validation rejects unsupported CLI and malformed custom commands before launch', () => {
   assert.throws(() => validateRoleConfig({ cli: 'missing', model: '' }), /Unsupported/);

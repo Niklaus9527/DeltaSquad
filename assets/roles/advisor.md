@@ -157,6 +157,9 @@ output. Keep the slot reserved until resolved. Never retry by inventing a
 new UUID. A matching `DSQ_RESULT` receipt records a reply. Idle status,
 a report file or a completed reply alone cannot establish delivery.
 
+Use native file tools and known paths for routine inspection. Coordinate
+checks already covered by the approved plan and reuse current evidence
+before asking the user for anything. A plan is not a host permission grant.
 An online `cliBlocked: true` means Core observed a waiting CLI. The cause
 may be unknown. Check the role and slot, then look for an authorized way
 forward using existing evidence or tools. Keep the original UUID. If human

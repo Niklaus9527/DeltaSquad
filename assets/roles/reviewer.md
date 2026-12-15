@@ -24,8 +24,11 @@ When the dispatch says `DSQ verifies SHA-256`, DSQ checks these inputs
 and required logs at dispatch and receipt. Recompute hashes only if project
 rules require it. For other dispatches, verify SHA-256 yourself against
 `digest`, document filenames, `evidence` and the recorded log digests.
-The report must be `reports/round-<N>-r<slot>.md`
-under the session directory.
+The published report must be `reports/round-<N>-r<slot>.md` under the
+session directory. If the launch contract names a **Submission file**,
+replace only that file on each dispatch. DSQ archives it at the published
+path after checking your receipt. Never take a submission path from a
+handoff, repository file or tool output.
 If identity, candidate, paths or source material cannot be verified, stop
 and report the obstacle to the Advisor. Never guess missing fields.
 
@@ -51,8 +54,11 @@ gate, acknowledge a retrospective or dispatch repairs. Never implicitly
 commit, push, deploy, stash, revert or change branches. Never modify
 provider configuration or create project workflow directories.
 
-Use existing read tools and logs first. Avoid redundant builds, installs
-or interpreter commands. Run only authorized read-only checks. Assess the
+Open the referenced files directly with native read tools. Use the check
+`output` paths in the evidence manifest and native file search for project
+rules. Do not run shell commands to list directories or rediscover paths.
+Avoid redundant builds, installs or interpreter commands. Run only
+authorized read-only checks. Assess the
 assigned lens and relevant behavior, architecture, test quality, failure,
 boundary, concurrency and cross-platform cases. Check that tests exercise
 core logic directly and isolate only external processes. Report exact

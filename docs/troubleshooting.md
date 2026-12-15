@@ -144,6 +144,12 @@ the [handoff requirements](workflow.md) before starting more workers.
 - **Assignment ID content conflict.** Query the original UUID first. Give a
   different assignment its own UUID and confirm that the relevant approvals
   still apply.
+- **Cannot archive Reviewer draft.** Check the submission file named at
+  startup and the assigned round path. Keep both in place. A stale or invalid
+  submission cannot complete a new review. The original Reviewer can correct
+  its submission and the Advisor can collect the same UUID. If the destination
+  already contains a different report, stop the unresolved task explicitly
+  before assigning a fresh round.
 - **Slot or scope busy.** Check earlier assignments for unresolved results.
   Builders in one session need disjoint, exact file paths within the approved
   worktree. Avoid directory names, globs and link aliases.

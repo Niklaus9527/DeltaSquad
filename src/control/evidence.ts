@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
-import { dispatchPath, documentPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
+import { dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending } from '../scope.js';
 import type { Assignment } from '../session/types.js';
 import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
@@ -45,6 +45,7 @@ export interface ManagedCheck extends Check {
   };
 }
 interface ReviewTask {
+  draftInstance?: string;
   id: string;
   slot: number;
   report: string;
@@ -385,8 +386,12 @@ export function sealReport(ctx: Context, task: ReviewTask): void {
   const candidate = state.candidates.find(row => row.id === task.candidateId && row.approvalId === task.approvalId);
   if (!candidate || !isReviewReport(task.report, task.round, task.slot)) throw new Error('Invalid review candidate or report path');
   if (state.reports.some(row => row.assignmentId === task.id)) return;
-  const body = readText(localPath(ctx.dir, task.report));
+  const target = localPath(ctx.dir, task.report);
+  const source = task.draftInstance ? localPath(ctx.dir, draftPath(task.draftInstance)) : target;
+  if (task.draftInstance && lstatSync(source).nlink !== 1) throw new Error('Invalid Reviewer draft');
+  const body = readText(source);
   const findings = parseFindings(task, body);
+  if (task.draftInstance && !findings) throw new Error('A staged report requires a DSQ_REVIEW record');
   // Receipt and acceptance are distinct. Consume the UUID even if the inputs
   // went stale, without letting a later file restoration revive the review.
   const evidence = task.documents?.evidence ?? task.evidence;
@@ -397,6 +402,11 @@ export function sealReport(ctx: Context, task: ReviewTask): void {
     inputError: current ? inputError : undefined, timely: current && !inputError,
     report: task.report, original: saveOriginal(ctx, body), digest: sha256(body), verified: !!findings, findings: findings ?? [] });
   reviewHistory(ctx, state); // Reject altered finding identities before publishing the record.
+  if (task.draftInstance) {
+    // Recover an interrupted publication, never replace a different report.
+    if (!present(target)) atomicWriteText(target, body, 'create');
+    else if (readText(target) !== body) throw new Error('Reviewer report already exists');
+  }
   atomicWriteJson(stateFile(ctx), state);
 }
 

@@ -1067,6 +1067,159 @@ test('Reviewer completion requires its exact report and matching assignment iden
   } finally { f.cleanup(); }
 });
 
+test('a managed Claude Reviewer uses a single instance grant and cannot submit the published path directly', async t => {
+  const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-draft-'))));
+  t.after(f.cleanup);
+  f.plan.roles.reviewer = { cli: 'claude', model: 'selected' };
+  f.savePlan();
+  f.approve();
+  const candidateId = f.verifyCandidate();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const report = 'reports/round-1-r1.md';
+  const id = f.handoff(1, 'reviewer', { round: '1', lens: 'behavior', report });
+  const task = await dispatchAssignment(f.session, 'reviewer', 1, { ...f.options, ...f.plan.roles.reviewer, noWait: true }, f.hc);
+  assert.ok(task.provider?.reportDraft);
+  const { argv } = f.starts[1].input;
+  const tools = argv[argv.indexOf('--allowedTools') + 1];
+  assert.ok(tools.includes(task.provider.instance + '.md'));
+  assert.ok(!tools.includes('**'));
+  const body = 'DSQ_REVIEW ' + JSON.stringify({ assignment_id: id, candidateId, round: 1, slot: 1, lens: 'behavior', findings: [] });
+  writeFileSync(path.join(f.session.dir, report), body);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'dispatch_unknown');
+  writeFileSync(path.join(f.session.dir, 'reports', '.incoming', task.provider.instance + '.md'), body);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'completed');
+});
+
+if (process.platform === 'darwin') {
+  async function prewarmReviewer(t: { after(fn: () => void): void }, version: string, failStart = false) {
+    const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-review-draft-')));
+    const f = runtimeFixture(root);
+    t.after(f.cleanup);
+    const env: NodeJS.ProcessEnv = f.options.env;
+    const agy = path.join(root, 'agy');
+    writeFileSync(agy, `#!/usr/bin/env node
+if (process.argv.length !== 3 || process.argv[2] !== '--version') process.exit(1);
+require('node:fs').appendFileSync(__filename + '.calls', '1');
+console.log(process.env.DSQ_TEST_AGY_VERSION);
+`, { mode: 0o755 });
+    env.PATH = [root, path.dirname(process.execPath), env.PATH].join(path.delimiter);
+    env.DSQ_TEST_AGY_VERSION = version;
+    f.plan.roles.reviewer = { cli: 'agy', model: 'gemini-4-hydrogen-high' };
+    f.savePlan();
+    f.approve();
+    const candidateId = f.verifyCandidate();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const launch = () => reconcileRole(f.session, 'reviewer', 1, { ...f.options, ...f.plan.roles.reviewer }, f.hc);
+    if (failStart) {
+      const run = f.hc.runRole;
+      f.hc.runRole = async () => { throw new Error('launch failed'); };
+      await assert.rejects(launch, /launch failed/);
+      f.hc.runRole = run;
+      env.DSQ_TEST_AGY_VERSION = '1.5.30';
+      await assert.rejects(launch, /policy changed/);
+      assert.equal(f.starts.length, 1);
+      env.DSQ_TEST_AGY_VERSION = version;
+    }
+    const worker = await launch();
+    const draft = path.join(f.session.dir, 'reports', '.incoming', worker.labels.ds_instance + '.md');
+    async function dispatch(round: number) {
+      const report = `reports/round-${round}-r1.md`;
+      const id = f.handoff(1, 'reviewer', { round: String(round), lens: 'behavior', report });
+      const task = await dispatchAssignment(f.session, 'reviewer', 1, { ...f.options, noWait: true }, f.hc);
+      assert.equal(task.provider!.instance, worker.labels.ds_instance);
+      assert.equal(readFileSync(agy + '.calls', 'utf8'), '1', 'only probe the CLI at startup');
+      const body = `# Review ${round}\n\nDSQ_REVIEW ` + JSON.stringify({
+        assignment_id: id, candidateId, slot: 1, round, lens: 'behavior', findings: [],
+      }) + '\n';
+      return { id, task, body, file: path.join(f.session.dir, report), recover: () => recoverAssignment(f.session, id, f.hc) };
+    }
+    return { ...f, env, worker, draft, dispatch };
+  }
+
+  test('a prewarmed agy Reviewer stages two independent reports without republishing a stale draft', async t => {
+    const f = await prewarmReviewer(t, '1.5.31');
+    assert.ok(statSync(f.draft).isFile());
+    const { argv } = f.starts[1].input;
+    assert.ok(argv.includes('--settings'));
+    const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+    assert.deepEqual(settings.permissions.allow, [`write_file(${f.draft})`]);
+    const first = await f.dispatch(1);
+    assert.equal(first.task.provider!.reportDraft, true);
+    const row = f.rows.get(f.worker.address)!;
+    row.status = 'blocked';
+    assert.equal((await first.recover()).cliBlocked, true);
+    assert.equal(existsSync(first.file), false);
+    row.status = 'idle';
+    writeFileSync(f.draft, first.body);
+    assert.equal((await first.recover()).state, 'completed');
+    assert.equal(readFileSync(first.file, 'utf8'), first.body);
+
+    const second = await f.dispatch(2);
+    assert.notEqual(first.id, second.id);
+    writeFileSync(f.draft, first.body);
+    assert.equal((await second.recover()).state, 'dispatch_unknown');
+    assert.equal(existsSync(second.file), false);
+    writeFileSync(f.draft, second.body);
+    assert.equal((await second.recover()).state, 'completed');
+    writeFileSync(f.draft, 'later draft');
+    const reports = localStatus(f.session).delivery!.reports;
+    assert.deepEqual(reports.map(r => r.assignmentId), [first.id, second.id]);
+    for (const [index, review] of [first, second].entries()) {
+      assert.equal(reports[index].integrity, 'verified');
+      assert.equal(readFileSync(review.file, 'utf8'), review.body);
+      assert.equal(readFileSync(path.join(f.session.dir, reports[index].original), 'utf8'), review.body);
+    }
+    assert.equal(f.starts.length, 2);
+    assert.equal(f.sends.length, 2);
+  });
+
+  test('an unattached startup rechecks grants before another launch', async t => {
+    const f = await prewarmReviewer(t, '1.5.31', true);
+    assert.ok(f.starts[1].input.argv.includes('--settings'));
+  });
+
+  test('a malformed, redirected or conflicting draft cannot certify delivery or wedge explicit stop', async t => {
+    const f = await prewarmReviewer(t, '1.5.31');
+    const review = await f.dispatch(1);
+    for (const body of [review.id, review.body.replace('"round":1', '"round":2'), review.body + review.body]) {
+      writeFileSync(f.draft, body);
+      const task = await review.recover();
+      assert.equal(task.state, 'dispatch_unknown');
+      assert.match(task.error!, /Cannot archive/);
+      assert.ok(!existsSync(review.file));
+    }
+    const other = path.join(f.session.dir, 'another.md');
+    writeFileSync(other, review.body);
+    rmSync(f.draft);
+    symlinkSync(other, f.draft);
+    assert.equal((await review.recover()).state, 'dispatch_unknown');
+    assert.ok(!existsSync(review.file));
+    rmSync(f.draft);
+    writeFileSync(f.draft, review.body);
+    writeFileSync(review.file, 'unrelated report');
+    assert.equal((await review.recover()).state, 'dispatch_unknown');
+    rmSync(path.dirname(f.draft), { recursive: true });
+    writeFileSync(path.dirname(f.draft), 'not a directory');
+    assert.equal((await review.recover()).state, 'dispatch_unknown');
+    await stopManagedRoles(f.session, f.hc);
+    assert.equal((await listRuntime(f.session, f.hc))?.assignments[review.id].state, 'interrupted');
+    assert.equal(readFileSync(review.file, 'utf8'), 'unrelated report');
+    assert.equal(localStatus(f.session).delivery!.reports.length, 0);
+  });
+
+  test('an older prewarmed agy Reviewer keeps direct report delivery after a CLI upgrade', async t => {
+    const f = await prewarmReviewer(t, '1.5.30');
+    assert.ok(!f.starts[1].input.argv.includes('--settings'));
+    f.env.DSQ_TEST_AGY_VERSION = '1.5.31';
+    const review = await f.dispatch(1);
+    assert.ok(!review.task.provider!.reportDraft);
+    assert.equal(existsSync(f.draft), false);
+    writeFileSync(review.file, review.body);
+    assert.equal((await review.recover()).state, 'completed');
+    assert.equal(localStatus(f.session).delivery!.reports[0].integrity, 'verified');
+  });
+}
+
 test('Reviewer dispatch fits below the macOS canonical PTY input limit', async t => {
   const f = runtimeFixture(mkdtempSync(path.join(tmpdir(), 'long-session-directory-' + 'x'.repeat(48))));
   try {

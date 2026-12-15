@@ -1,5 +1,6 @@
+import path from 'node:path';
 import type { WorkerRole } from '../config.js';
-import { isSlotNumber } from './validation.js';
+import { isSlotNumber, isUuid } from './validation.js';
 
 // Keep dispatch references portable. Convert to a native path only at the filesystem boundary.
 export function handoffPath(role: WorkerRole, slot: number): string {
@@ -10,6 +11,18 @@ export function handoffPath(role: WorkerRole, slot: number): string {
 export const dispatchPath = (id: string) => `handoffs/dispatch-${id}.md`;
 export const documentPath = (kind: 'requirements' | 'design', digest: string) => `handoffs/${kind}-${digest}.md`;
 export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.json`;
+
+export function draftPath(instance: string): string {
+  if (!isUuid(instance)) throw new Error('Invalid Reviewer instance');
+  return `reports/.incoming/${instance}.md`;
+}
+
+export function assertDraftTarget(dir: string, file: string) {
+  const expected = path.join(path.dirname(dir), draftPath(path.basename(file, '.md')));
+  if (!path.isAbsolute(dir) || path.resolve(dir) !== dir || path.basename(dir) !== 'reports' || file !== expected) {
+    throw new Error('Invalid Reviewer draft path');
+  }
+}
 
 export function isReviewReport(report: unknown, round: number | undefined, slot: number): report is string {
   return round !== undefined && Number.isSafeInteger(round) && round > 0 && isSlotNumber(slot)

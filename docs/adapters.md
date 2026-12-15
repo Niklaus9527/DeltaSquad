@@ -37,9 +37,9 @@ different controls from the host CLI.
 
 | Adapter | Declared isolation | Reviewer launch behavior |
 | --- | --- | --- |
-| `agy` | `soft-policy` | Requests plan mode. Verify the agent can save its report. |
+| `agy` | `soft-policy` | Requests plan mode. A verified combination can submit through one file. |
 | `codex` | `os-sandbox` | Passes `-C` with the report directory, requests workspace writes and disables sandbox network access. |
-| `claude` | `tool-policy` | Requests file reads, specific Git commands and report-directory Write/Edit permissions. Disallows NotebookEdit. |
+| `claude` | `tool-policy` | Requests reads, specific Git commands and Write/Edit for the instance's submission file on supported paths. Disallows NotebookEdit. |
 | `copilot` | `tool-policy` | Adds the report directory and a write rule for that directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
@@ -52,6 +52,20 @@ Claude Code and Copilot Reviewers return a receipt in their own terminal.
 DeltaSquad no longer preauthorizes reading or sending to another terminal
 for these roles. When the requested grants change, recover outstanding
 tasks by their original UUID before starting a fresh Reviewer.
+
+### When can a Reviewer submit without a prompt?
+
+Use the normal `reports/round-<N>-r<slot>.md` path in the handoff. If the
+launch contract specifies a submission file, the Reviewer writes only
+that file. DeltaSquad checks the receipt and report before publishing a
+separate copy. The next round reuses the same process and submission file.
+
+On macOS, `agy` 1.5.31 with `gemini-4-hydrogen-high` can use a session-only
+`write_file` rule. It replaces the CLI allow list for this Reviewer with
+one path. It grants no shell commands. Unverified combinations, explicit
+CLI `ask` rules, strict mode and unreadable settings keep interactive
+plan mode. DeltaSquad never saves settings in a provider directory.
+Project trust, account access and human approvals remain separate.
 
 These settings describe launch requests. The installed CLI, account,
 organization policy and operating system determine actual access. Plan
@@ -138,8 +152,10 @@ Implement it under `src/adapters/` and add it to the
 role combinations in [presets](../assets/presets/). The `build` method
 returns arguments, a working directory and environment data. A built-in that
 launches a Reviewer in the report directory declares `reviewerCwd: 'report_dir'`.
-When adding Reviewer tool grants, reuse `reviewerPolicy(reportDir)` in
+When adding Reviewer tool grants, reuse `reviewerPolicy(reportDir, draft)` in
 `build` so the same arguments identify which process can be reused.
+Implement `canStageReview` only for single-file submission. The coordinator
+checks it at launch and derives the path from the process instance.
 Use `modelCatalog` only for bounded discovery and return an unknown result
 when access cannot be determined. Leave process launch and orchestration
 to the coordinator.

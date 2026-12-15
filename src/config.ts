@@ -55,6 +55,7 @@ export interface BuildRequest {
   sessionId: string;
   sessionDir: string;
   reportDir: string;
+  reportDraft?: string;
   contractPath: string;
   dsqCommand: string;
 }
@@ -102,7 +103,8 @@ export interface Adapter {
   readonly builtin?: boolean;
   readonly reviewerCwd?: 'report_dir';
   /** Report tool grants used by both the launch arguments and the selection fingerprint. */
-  reviewerPolicy?(reportDir: string): string[];
+  reviewerPolicy?(reportDir: string, draft?: string): string[];
+  canStageReview?(reportDir: string, model: string, env: NodeJS.ProcessEnv): Promise<boolean>;
   readonly commandModel?: boolean;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
@@ -187,12 +189,13 @@ function writeNewFile(file: string, text: string): void {
     closeSync(descriptor);
   }
 }
-export function atomicWriteText(file: string, text: string): void {
+export function atomicWriteText(file: string, text: string, mode: 'replace' | 'create' = 'replace'): void {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
     writeNewFile(temp, text);
-    renameSync(temp, file);
+    if (mode === 'create') linkSync(temp, file);
+    else renameSync(temp, file);
     if (process.platform !== 'win32') {
       const directory = openSync(path.dirname(file), 'r');
       try { fsyncSync(directory); } finally { closeSync(directory); }

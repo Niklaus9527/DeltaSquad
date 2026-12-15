@@ -1,11 +1,12 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { canonicalWorkspace, configDir, resolveAssetsDir, ROLE_DEFS, withStateLock, type RoleId } from '../config.js';
+import { atomicWriteText, canonicalWorkspace, configDir, resolveAssetsDir, ROLE_DEFS, withStateLock, type RoleId } from '../config.js';
 import { getAdapter, buildAdapterCommand, launchDirectory, type BuiltCommand } from '../adapters/index.js';
 import { HcClient, workerName, isTerminalNotFound, type Terminal, closeView } from '../hc.js';
 import { modelFingerprint, sha256 } from '../shared/hash.js';
-import { handoffPath } from '../shared/assignment-paths.js';
+import { draftPath, handoffPath } from '../shared/assignment-paths.js';
+import { localPath } from '../control/candidate.js';
 import { appendEvent, effectiveRoles, isLive } from './store.js';
 import { listRuntime, prepareTransition, providerKey, inspectProvider, terminalProof, tryTerminalIdentity, tryTerminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider } from './runtime.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
@@ -21,9 +22,18 @@ export function roleContract(role: RoleId, env = process.env): { path: string; t
   return { path: contractPath, text: readFileSync(contractPath, 'utf8') };
 }
 
+function submissionFile(session: Session, instance: string, create = false): string {
+  const file = localPath(session.dir, draftPath(instance));
+  if (realpathSync(session.dir) !== session.dir) throw new Error('Invalid Reviewer draft directory');
+  if (create && !existsSync(file)) atomicWriteText(file, '', 'create');
+  const entry = lstatSync(file, { throwIfNoEntry: false });
+  if (entry && (!entry.isFile() || entry.nlink !== 1 || realpathSync(file) !== file)) throw new Error('Invalid Reviewer draft');
+  return file;
+}
+
 // Compute the selection the same way at preflight, launch and re-verification.
 // An explicitly empty model selects the CLI default and is not an absent override.
-export function resolveRole(session: Session, role: RoleId, options: Partial<WorkerOptions> = {}) {
+export function resolveRole(session: Session, role: RoleId, options: Partial<WorkerOptions> = {}, provider?: ProviderRecord) {
   const { cli, model, env } = options;
   const selected = effectiveRoles(session.roles, undefined, { [role]: { cli, model } }, env)[role];
   const adapter = getAdapter(selected.cli, env);
@@ -31,9 +41,12 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   const reportDir = path.join(session.dir, 'reports');
   const cwd = launchDirectory(adapter, role, workspace, reportDir);
   const identity = [selected.cli, selected.model, workspace, cwd];
-  if (role === 'reviewer' && adapter.reviewerPolicy) identity.push(...adapter.reviewerPolicy(reportDir));
+  const reportDraft = role === 'reviewer' && adapter.canStageReview && provider?.reportDraft
+    ? submissionFile(session, provider.instance) : undefined;
+  if (reportDraft && provider?.phase === 'running' && !existsSync(reportDraft)) throw new Error('Missing Reviewer draft');
+  if (role === 'reviewer' && adapter.reviewerPolicy) identity.push(...adapter.reviewerPolicy(reportDir, reportDraft));
   const selection = sha256(JSON.stringify(identity));
-  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection };
+  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection, reportDraft };
 }
 
 export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: string, env = process.env, overrides: Partial<WorkerOptions> = {}): BuiltCommand {
@@ -41,7 +54,7 @@ export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: str
   return roleCommand(session, role, resolved, overrides.slot ?? 1, dsqCommand, env);
 }
 
-function roleCommand(session: Session, role: RoleId, { selected, adapter, workspace }: ReturnType<typeof resolveRole>,
+function roleCommand(session: Session, role: RoleId, { selected, adapter, workspace, reportDraft }: ReturnType<typeof resolveRole>,
   slot: number, dsqCommand: string, env = process.env): BuiltCommand {
   if (!dsqCommand.trim()) throw new Error('A runnable command entrypoint is required');
   const contract = roleContract(role, env);
@@ -50,12 +63,14 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
   const prompt = [
     contract.text, `Workspace: ${workspace}`, `Session: ${session.sessionId}`, `Session directory: ${session.dir}`,
     `Report directory: ${reportDir}`, `Role: ${role}`, `CLI: ${selected.cli} (${selected.isolation})`,
+    ...(reportDraft ? [`Submission file: ${reportDraft}`,
+      'On each dispatch replace only this file with the complete report. DSQ publishes it to the report path.'] : []),
     handoff ? `Slot: ${slot}\nHandoff path: ${handoff}` : `DeltaSquad command: ${dsqCommand}`, '',
   ].join('\n');
   const command = buildAdapterCommand(adapter, { role, mode: ROLE_DEFS[role].mode, writeScope: ROLE_DEFS[role].writeScope,
     model: selected.model, prompt,
     cwd: workspace, workspaceDir: workspace,
-    sessionId: session.sessionId, sessionDir: session.dir, reportDir, contractPath: contract.path, dsqCommand });
+    sessionId: session.sessionId, sessionDir: session.dir, reportDir, reportDraft, contractPath: contract.path, dsqCommand });
   if (handoff) {
     command.env.DELTASQUAD_SLOT = String(slot);
     command.env.DELTASQUAD_HANDOFF = handoff;
@@ -84,19 +99,31 @@ async function findLaunch(session: Session, hc: RuntimeHc, runtime: Runtime, key
   if (matches.length > 1) throw new Error('Ambiguous startup generation: ' + key);
   return matches[0];
 }
+function acceptReview(session: Session, task: Assignment): string | undefined {
+  const { id, slot, report, candidateId, approvalId, round, lens, documents, digest, provider } = task;
+  if (!reportMatches(session.dir, task)) return 'Reviewer completion requires the exact report with matching assignment identity';
+  if (!report || !candidateId || !approvalId || !round || !lens) {
+    if (provider?.reportDraft) return 'Missing staged report identity';
+    return;
+  }
+  try {
+    sealReport(session, { id, slot, report, candidateId, approvalId, round, lens, documents, digest,
+      draftInstance: provider?.reportDraft ? provider.instance : undefined });
+  } catch (error) {
+    if (!provider?.reportDraft) throw error;
+    // A bad submission can be corrected in place. Do not wedge explicit stop.
+    return 'Cannot archive Reviewer draft. Check the DSQ_REVIEW record, submission file and target for this assignment.';
+  }
+}
 function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnType<typeof collectReceipt>>,
   absent?: 'gone' | 'reused_address') {
   const { id } = task;
   const previous = task.state;
-  if (reply?.status === 'completed' && task.role === 'reviewer' && !reportMatches(session.dir, task)) {
+  const error = reply?.status === 'completed' && task.role === 'reviewer' && acceptReview(session, task);
+  if (error) {
     if (task.state !== 'blocked') task.state = 'dispatch_unknown';
-    task.error = 'Reviewer completion requires the exact report with matching assignment identity';
+    task.error = error;
   } else if (reply) {
-    const { report, candidateId, approvalId, round, lens } = task;
-    if (reply.status === 'completed' && task.role === 'reviewer' && report && candidateId && approvalId && round && lens) {
-      sealReport(session, { id, slot: task.slot, report, candidateId, approvalId, round, lens,
-        documents: task.documents, digest: task.digest });
-    }
     task.state = reply.status;
     if (reply.status !== 'completed' && typeof reply.summary === 'string') {
       task.error = escapeTerminalText(reply.summary.replace(/\s+/g, ' ').trim().slice(0, 400));
@@ -213,12 +240,14 @@ async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, 
 }
 export async function reconcileRole(session: Session, role: RoleId, slot: number, options: WorkerOptions, hc: RuntimeHc = new HcClient(options.env)): Promise<Terminal> {
   const key = providerKey(role, slot);
-  const resolved = resolveRole(session, role, options);
-  const { selected, workspace, cwd, model, selection } = resolved;
   return withStateLock(slotLock(session, key), async () => {
     const state = await updateRuntime(session, hc, async runtime => runtime);
     if (state.stopping) throw new Error('Session is stopping; resume the explicit stop operation');
     let record: ProviderRecord | undefined = state.providers[key];
+    let resolved = resolveRole(session, role, options, record);
+    const { selected, workspace, cwd, model, adapter } = resolved;
+    const canStage = () => adapter.canStageReview && realpathSync(session.dir) === session.dir
+      && adapter.canStageReview(path.join(session.dir, 'reports'), selected.model, options.env ?? process.env);
     if (record?.phase === 'stopping') {
       await finishProviderStop(session, hc, key);
       record = undefined;
@@ -236,6 +265,8 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
           current.phase = 'running';
           return current;
         });
+      } else if (record.reportDraft && !await canStage()) {
+        throw new Error('Reviewer policy changed during startup. Stop this generation before retrying.');
       }
     }
     if (record?.address) {
@@ -243,7 +274,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       try { terminal = await verifyProvider(session, hc, state, key, record, true); }
       catch (error) { if (!isTerminalNotFound(error)) throw error; }
       if (terminal && isLive(terminal) && record.cli === selected.cli && record.model === model && record.cwd === cwd
-        && (record.workspace ?? record.cwd) === workspace && (record.selection === selection || (!record.selection && role === 'advisor'))) {
+        && (record.workspace ?? record.cwd) === workspace && (record.selection === resolved.selection || (!record.selection && role === 'advisor'))) {
         return terminal;
       }
       await finishProviderStop(session, hc, key);
@@ -257,7 +288,10 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
         if (existing[0].labels.ds_project || role === 'advisor') throw new Error('Unattested existing provider: ' + key);
         record = legacyRecord(session, state, existing[0], key, selected.cli, model, cwd);
       } else {
-        record = { address: '', instance: randomUUID(), cli: selected.cli, model, cwd, workspace, selection, phase: 'starting' };
+        record = { address: '', instance: randomUUID(), cli: selected.cli, model, cwd, workspace, phase: 'starting' };
+        if (role === 'reviewer' && await canStage()) record.reportDraft = true;
+        resolved = resolveRole(session, role, options, record);
+        record.selection = resolved.selection;
       }
       const next = record;
       await updateRuntime(session, hc, async runtime => {
@@ -267,10 +301,11 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       if (record.legacy) return verifyProvider(session, hc, state, key, record);
     }
     if (record.cli !== selected.cli || record.model !== model || record.cwd !== cwd || (record.workspace ?? record.cwd) !== workspace
-      || record.selection !== selection) throw new Error('Pending startup configuration differs; recover or stop that generation first');
+      || record.selection !== resolved.selection) throw new Error('Pending startup configuration differs; recover or stop that generation first');
     const parent = role === 'advisor' ? undefined : state.providers['advisor/1'];
     if (role !== 'advisor' && !parent?.address) throw new Error('A managed Advisor is required before worker startup');
     if (parent) await verifyProvider(session, hc, state, 'advisor/1', parent);
+    if (resolved.reportDraft) submissionFile(session, record.instance, true);
     const built = roleCommand(session, role, resolved, slot, options.dsqCommand, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');
     const labels = roleLabels(session, state, key, record);

@@ -40,7 +40,8 @@ the scope yourself.
   Test a failing example and a normal case that must keep working. Explain
   what the previous attempt missed and challenge proposed fixes with evidence.
   The Reviewer determines resolution. Do not weaken tests to obtain a pass.
-- Run only authorized development checks within the assigned environment.
+- Use native file tools and the supplied paths before running commands.
+  Run only authorized development checks within the assigned environment.
   Record the actual commands, working directory, exit codes, counts and
   limitations. If a check hits a sandbox limit, record the failure, continue
   allowed work and return your receipt without requesting elevation.
