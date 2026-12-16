@@ -22,6 +22,8 @@ export interface WorkerOptions {
   model?: string;
   timeoutMs?: number;
   noWait?: boolean;
+  // Supplied only by the writable view for an approved built-in launch.
+  pinLaunch?: (executable: string) => string;
 }
 type HcApi = Pick<HcClient, 'listTerminals' | 'runWorker' | 'killAndRemove'>;
 export interface RuntimeHc extends HcApi {

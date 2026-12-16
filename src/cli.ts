@@ -20,6 +20,7 @@ import {
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
 import { approvalListener, hasContinuityState, localStatus, recentEvents, renderContinuityPanel, quoteCliArgument, registerControl, renderStatus, timeoutMs, manualDecision } from './control/commands.js';
+import { requestRepair, serialTools, serialView, waitForSerial } from './serial.js';
 import { pendingApproval } from './control/approvals.js';
 import { interactiveAttachment, MenuInput, requireHuman, showContinuityPanel } from './control/interaction.js';
 import { registerVerification, serviceChecks } from './control/verification.js';
@@ -38,7 +39,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.12.2');
+  .version('0.13.0');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -152,7 +153,8 @@ async function attachment(session: Session, id: string, address: string, observe
   }
   const checkWriter = () => { if (!ownsInput()) controller.abort(); };
   const verify = async () => await verifiedAdvisorAddress(session, hc) === address && ownsInput();
-  const serviceGate = approvalListener(session, ownsInput);
+  const serial = serialView(session, { dsqCommand: invocation(), viewerArgv, env: process.env }, hc, controller.signal, ownsInput);
+  const serviceGate = approvalListener(session, ownsInput, serial.prepare);
   const warnings = new Set<string>();
   async function poll(source: string, action: () => Promise<void>) {
     if (!ownsInput()) return;
@@ -176,7 +178,8 @@ async function attachment(session: Session, id: string, address: string, observe
     if (!ownsInput()) return 0;
     return await interactiveAttachment(input, controller, run, verify, async ask => {
       await poll('approval', () => serviceGate(ask));
-      await poll('verification', () => serviceChecks(session, ask, controller.signal, ownsInput));
+      await poll('verification', () => serviceChecks(session, ask, controller.signal, ownsInput, serialTools));
+      await poll('serial', serial.poll);
     });
   } finally {
     watcher?.close();
@@ -395,7 +398,7 @@ program.command('attach [session]', { hidden: true })
     if (!runtime) throw new Error('Use start to explicitly restore this legacy session');
     await attachAdvisor(session, runtime.providers['advisor/1']?.address, Boolean(options.write));
   });
-registerControl(program, invocation());
+registerControl(program, invocation(), waitForSerial);
 registerVerification(program);
 program.command('dispatch', { hidden: true })
   .description('Dispatch the assignment in the selected slot handoff')
@@ -408,9 +411,19 @@ program.command('dispatch', { hidden: true })
   .option('--model <model>')
   .option('--timeout <seconds>')
   .option('--no-wait', 'Send without waiting for completion')
+  .option('--repair <token>', 'Request one in-scope serial repair for the current evidence')
+  .option('--note <text>', 'Advisor diagnosis for this repair')
   .option('--status <uuid>', 'Recover an existing assignment result')
   .action(async (options: WorkerCommandOptions) => {
     const session = existing(workspace(options), String(options.session));
+    if (options.repair !== undefined || options.note !== undefined) {
+      if (typeof options.repair !== 'string' || typeof options.note !== 'string'
+        || Object.keys(options).some(key => !['session', 'dir', 'repair', 'note', 'wait'].includes(key)) || options.wait === false) {
+        throw new Error('Use --repair <token> with --note <diagnosis> only');
+      }
+      console.log(JSON.stringify(await requestRepair(session, options.repair, options.note), diagnosticField, 2));
+      return;
+    }
     const timeout = timeoutMs(options.timeout);
     if (options.status !== undefined) {
       console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc, timeout), diagnosticField, 2));

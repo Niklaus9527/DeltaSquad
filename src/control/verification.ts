@@ -5,7 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWriteJson } from '../config.js';
 import { pending as outstanding } from '../scope.js';
-import { advisorInput, processExists, readRuntime } from '../session/binding.js';
+import { advisorInput, processExists, readRuntime, writerIdentity } from '../session/binding.js';
 import { loadSession, recordDiagnostic, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { isUuid } from '../shared/validation.js';
@@ -26,6 +26,7 @@ interface Request {
   retry?: boolean;
   probeRetries?: 1;
   owner?: number;
+  writer?: string;
   decisionRequested?: true;
   until: number;
   status: string;
@@ -47,6 +48,10 @@ function read(s: Session, probe: boolean): Request | undefined {
   if (!isUuid(request.id) || !Number.isSafeInteger(request.until)) throw new Error('Invalid verification request');
   if (probe !== (request.candidate === undefined)) throw new Error('Verification mode changed');
   // Keep the on-disk protocol compatible with clients that also use until.
+  if (request.status === 'waiting' && request.writer) {
+    const runtime = readRuntime(s);
+    if (!runtime || runtime.stopping || writerIdentity(runtime) !== request.writer) request.status = 'interrupted';
+  }
   if (request.status === 'waiting' && request.until <= Date.now()) request.status = 'expired';
   if (request.status === 'running' && !processExists(request.owner ?? 0)) {
     request.status = 'unknown';
@@ -108,7 +113,7 @@ export function verificationHint(s: Session, candidate: string, check: string) {
   return `Advisor: inspect ${check} and the original verification (${request.status}) before retrying`;
 }
 
-export async function requestVerification(s: Session, candidate?: string, retry = false, combined?: true) {
+export async function requestVerification(s: Session, candidate?: string, retry = false, combined?: true, writer?: string) {
   return withCurrentSession<Request>(s, current => {
     const probe = candidate === undefined;
     const prior = read(current, probe);
@@ -137,6 +142,11 @@ export async function requestVerification(s: Session, candidate?: string, retry 
     if (!hasWriter(current)) return response('undelivered', 'No verification was queued. ' + reconnect);
     // Workspace checks can be slow. Only the time after enqueue counts.
     const request = response('waiting');
+    if (writer) {
+      const runtime = readRuntime(current);
+      if (!runtime || writerIdentity(runtime) !== writer || runtime.stopping || pendingApproval(current)) throw new Error('Serial verification owner changed');
+      request.writer = writer;
+    }
     if (!probe) request.queuedAt = Date.now();
     if (combined) request.combined = true;
     atomicWriteJson(file(current, probe), request);
@@ -145,10 +155,20 @@ export async function requestVerification(s: Session, candidate?: string, retry 
   });
 }
 
+export async function checkEnvironment(s: Session, plan: ReturnType<typeof draftPlan>) {
+  if (!plan.checks.some(c => c.action)) throw new Error('No automatic checks. Use record-checks for reported evidence.');
+  const tools = plan.checks.some(c => c.action === 'local') ? localTools(plan, s.dir) : undefined;
+  const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,
+    projectCompatibility: tools.projectCompatibility } : await preflight(plan, s.dir);
+  const requiredReports = plan.checks.filter(c => !c.action && !c.optional).map(c => c.id);
+  return { ...capabilities, requiresBatchConfirmation: !!tools, requiredReports };
+}
+
 // Called only inside the active, user-owned writable view. Never hold the
 // session lock over a process or prompt. A lost owner leaves an unknown run,
 // which a new writer must not automatically replay.
-export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, ownsInput: () => boolean) {
+export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, ownsInput: () => boolean,
+  checkSerial?: (session: Session, plan: ReturnType<typeof draftPlan>) => unknown) {
   const active = () => !signal.aborted && ownsInput();
   const next = read(s, false);
   const probe = next?.status !== 'waiting';
@@ -171,7 +191,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     const current = read(s, probe);
     return current?.id === id && current.status === 'running' && current.owner === process.pid && current.candidate === candidate;
   };
-  const valid = () => active() && ownsRequest();
+  const valid = () => active() && ownsRequest() && (!request.writer || !pendingApproval(s));
   const finish = (status: string, details?: unknown) => {
     if (!ownsRequest()) return;
     atomicWriteJson(file(s, probe), { ...request, status, details });
@@ -179,16 +199,12 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       durationMs: started === undefined ? undefined : Math.round(performance.now() - started) });
   };
   try {
+    if (!valid()) throw new Error('Verification owner or request changed');
     if (candidate === undefined) {
       const plan = draftPlan(s);
-      if (!plan.checks.some(c => c.action)) throw new Error('No automatic checks. Use record-checks for reported evidence.');
-      const tools = plan.checks.some(c => c.action === 'local') ? localTools(plan, s.dir) : undefined;
-      const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,
-        projectCompatibility: tools.projectCompatibility } : await preflight(plan, s.dir);
-      const requiredReports = plan.checks.filter(c => !c.action && !c.optional).map(c => c.id);
-      return await withCurrentSession(s, () => finish('available', {
-        ...capabilities, requiresBatchConfirmation: !!tools, requiredReports,
-      }));
+      if (plan.execution && !checkSerial?.(s, plan)) throw new Error('Serial execution unavailable');
+      const result = await checkEnvironment(s, plan);
+      return await withCurrentSession(s, () => finish('available', result));
     }
     const { approval, actions, result, details } = target(s, candidate, request.combined);
     if ('source' in result && (!request.retry || result.status === 'passed')) {
@@ -249,8 +265,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
   }
 }
 
-async function waitForVerification(s: Session, { candidate, retry, combined }: Pick<Request, 'candidate' | 'retry' | 'combined'>) {
-  let request = await requestVerification(s, candidate, retry, combined);
+export async function waitForVerification(s: Session, { candidate, retry, combined, writer }: Pick<Request, 'candidate' | 'retry' | 'combined' | 'writer'>, signal?: AbortSignal) {
+  let request = await requestVerification(s, candidate, retry, combined, writer);
   // The installed view enforces a per-command timeout. Give a complete
   // ordered batch enough time, including when a caller reconnects.
   const steps = candidate && !combined ? approvedPlan(s).plan.checks.filter(c => c.action).length : 1;
@@ -261,7 +277,7 @@ async function waitForVerification(s: Session, { candidate, retry, combined }: P
     return update;
   };
   while (pending(request)) {
-    await delay(250);
+    await delay(250, undefined, { signal });
     request = refresh(s);
     // A view may have claimed the request immediately before the deadline
     // but not finished publishing its ownership yet.

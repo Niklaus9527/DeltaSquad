@@ -30,7 +30,17 @@ export function readHandoff(session: { dir: string; workspace: string }, role: W
   if (realpathSync(file) !== file || !statSync(file).isFile()) throw new Error('Handoff must be a canonical file inside this session');
   const bytes = readFileSync(file);
   if (!isUtf8(bytes)) throw new Error('Expected a UTF-8 handoff');
-  const text = bytes.toString('utf8');
+  return parseHandoff(dir, source, role, slot, bytes.toString('utf8'), file);
+}
+
+// Generated instructions enter the same parser and immutable snapshot path.
+// Never read, replace or publish a generated message as an Advisor draft.
+export function generatedHandoff(session: Context, role: WorkerRole, id: string, body: string) {
+  return parseHandoff(realpathSync(session.dir), handoffPath(role, 1), role, 1,
+    `assignment_id: ${id}\nrole: ${role}\nslot: 1\n${body}\n`);
+}
+
+function parseHandoff(dir: string, source: string, role: WorkerRole, slot: number, text: string, file?: string) {
   const field = (name: string) => {
     const values = [...text.matchAll(new RegExp(`^${name}: ([^\\r\\n]+)$`, 'gm'))];
     if (values.length > 1) throw new Error(`Duplicate handoff field: ${name}`);
@@ -132,7 +142,7 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
     const repairOf = assignments?.[id]?.repairOf;
     const current = approvedPlan(session, role === 'builder' && !repairOf ? id : undefined);
     if (current.id !== approval.id || (role === 'builder' && current.assignmentId !== approval.assignmentId)
-      || realpathSync(file) !== file || !readFileSync(file).equals(Buffer.from(text))) {
+      || (file && (realpathSync(file) !== file || !readFileSync(file).equals(Buffer.from(text))))) {
       throw new Error('Approval or handoff changed during startup');
     }
     dispatchScope(current, handoff, assignments);

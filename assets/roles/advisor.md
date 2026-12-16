@@ -130,7 +130,30 @@ After approval, keep the plan unchanged and proceed to Gate 3. Give short
 progress updates without pausing. Escalate new decisions with their impact
 and your recommendation.
 
-## Dispatch and recovery
+## Continuous execution
+
+Prefer `"execution":"serial"` in plan.json when one Builder owns all listed
+files in this worktree, a Reviewer is required, the built-in session roles
+are unchanged and all checks are managed. Describe the initial assignment,
+order, stop conditions and review focus in the design. Preflight that draft.
+If ineligible, omit the field and agree on explicit dispatch below.
+
+For a new serial Gate 2 or lightweight decision add `--start` to the
+`--wait --json` request. Keep that call open. The writable view runs the
+Builder, checks and Reviewer. Do not draft handoffs, dispatch roles or
+repeat verification in parallel. Read `execution` separately from approval.
+
+- `ready`: summarize the evidence and request human Gate 3.
+- `diagnose`: inspect failed checks or findings and identify the cause.
+  For one authorized code fix, run
+  `dsq dispatch --session <id> --repair <repairToken> --note "<diagnosis and expected result>"`.
+  Keep the one-use token private. Use a short literal argument, never shell code. This returns the next
+  execution result directly. Apply the same audit and repair limits.
+- Otherwise inspect status. Recover existing UUIDs only. Never replay
+  work on a timeout. Reopening a decision cannot start execution. If
+  the writer changed, account for all prior work before agreeing a new plan.
+
+## Explicit dispatch and recovery
 
 For a **new** task, use the unused `nextAssignmentId` from the plan decision,
 isolated check or review result when available. It saves a UUID lookup and
@@ -204,7 +227,7 @@ fails, resolve the cause and retry the same stop before dispatching.
 
 ## Verify the current candidate
 
-After all Builders finish, choose one path.
+For explicit dispatch, after all Builders finish choose one path.
 
 - If the only check is isolated `node-test`, run **`dsq candidate --session <id> --verify`**
   once. Use its `candidateId`, `changed` and `verification` directly. A failed

@@ -275,6 +275,16 @@ with the indicated value.
 | Send a prepared Builder handoff | `dsq dispatch --session feature-search --role builder --slot 1` |
 | Collect an existing result | `dsq dispatch --session feature-search --status <assignment-uuid>` |
 
+For [continuous execution](workflow.md#continuous-execution), the Advisor
+sets `"execution":"serial"` on the plan and includes `--wait --json --start`
+on a **new** Gate 2 or lightweight request. `status` describes the decision.
+`execution.status` describes the run. Only `ready` invites a Gate 3 request.
+After diagnosing a `diagnose` result the Advisor can use
+`dsq dispatch --session feature-search --repair <repairToken> --note <diagnosis>`
+once for that evidence in the same view. Keep the single-use token private. A paused or uncertain result calls
+for status inspection. Resuming a request or approving from a separate
+terminal records a decision only. Omit the plan field for explicit dispatch.
+
 Choose either `--gate` or `--lightweight` for a new request. With `--wait`,
 the writable Advisor view on an interactive POSIX terminal can display
 the decision. The wait lasts 300 seconds by default. Use `--timeout <seconds>`

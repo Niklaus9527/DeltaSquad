@@ -74,6 +74,10 @@ or **Return to discussion**. If the window cannot take a decision, use the
 you can approve requirements and design together. Checks, review and final
 acceptance still apply.
 
+For [serial plans](docs/workflow.md#continuous-execution), approving the
+plan in this view starts the Builder, checks and independent review in order.
+The Advisor steps in when a check fails or a finding needs a decision.
+
 If the Reviewer finds that a saved search restores a cleared filter, the
 Advisor coordinates the fix and recheck without another plan decision.
 Keep the writable view open for [up to three repair rounds](docs/workflow.md#resolve-findings).
