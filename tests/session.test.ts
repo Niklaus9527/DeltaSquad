@@ -2934,6 +2934,80 @@ test('a CLI still blocked at the deadline returns a transient hint and permits r
   assert.equal(f.sends.length, 1);
 });
 
+test('persistent CLI error ends the wait without releasing or resending the review', async t => {
+  const f = await pendingWorker(t, false, true);
+  f.row.status = 'error';
+  f.hc.readOutput = async () => 'Individual quota reached. Private text.';
+  let waits = 0;
+  f.hc.waitForOutput = async () => { assert.equal(++waits, 1, 'kept waiting after a confirmed error'); };
+  const result = await f.recover(60_000);
+  assert.equal(waits, 1);
+  assert.equal(result.cliError, true);
+  assert.equal(result.state, 'dispatch_unknown');
+  assert.equal(result.cliBlocked, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /Private text/);
+  assert.equal(existsSync(f.receipt), false);
+  assert.ok(!('cliError' in (await f.state()).assignments[f.id]));
+  assert.equal(localStatus(f.session).delivery?.ready, false);
+  assert.equal((await f.recover()).cliError, true);
+  f.review();
+  f.save('completed');
+  const done = await f.recover(60_000);
+  assert.equal(done.state, 'completed');
+  assert.ok(!('cliError' in done));
+  assert.equal(f.sends.length, 1);
+});
+
+test('a Reviewer receipt ahead of its report still needs two CLI errors to end the wait', async t => {
+  for (const recovers of [true, false]) {
+    const f = await pendingWorker(t, false, true);
+    f.save('completed');
+    f.row.status = 'error';
+    let waits = 0;
+    f.hc.waitForOutput = async () => {
+      assert.equal(++waits, 1);
+      if (recovers) {
+        f.row.status = 'working';
+        f.review();
+      }
+    };
+    const result = await f.recover(60_000);
+    assert.equal(waits, 1);
+    assert.equal(result.state, recovers ? 'completed' : 'dispatch_unknown');
+    assert.equal(result.cliError, recovers ? undefined : true);
+    assert.equal(f.sends.length, 1);
+  }
+});
+
+test('temporary CLI errors and quota text alone do not interrupt a healthy worker', async t => {
+  const f = await pendingWorker(t);
+  const series = ['error', 'working', 'error', 'working'];
+  f.hc.readOutput = async () => {
+    f.row.status = series.shift();
+    if (!series.length) f.save('completed');
+    return 'Individual quota reached.';
+  };
+  f.hc.waitForOutput = async () => {};
+  const result = await f.recover(60_000);
+  assert.equal(result.state, 'completed');
+  assert.ok(!('cliError' in result));
+  assert.equal(f.sends.length, 1);
+});
+
+test('a CLI error cannot mask a receipt arriving during confirmation or release a busy slot', async t => {
+  const f = await pendingWorker(t);
+  f.row.status = 'error';
+  f.hc.readOutput = async () => '';
+  f.hc.waitForOutput = async () => {
+    assert.throws(() => captureCandidate(f.session, approvedPlan(f.session)), /active/);
+    f.save('completed');
+  };
+  const done = await f.recover(60_000);
+  assert.equal(done.state, 'completed');
+  assert.equal(done.cliError, undefined);
+  assert.equal(f.sends.length, 1);
+});
+
 test('a retired worker tab keeps the slot exclusive until its input reader exits', async t => {
   const f = await pendingWorker(t);
   assert.equal((await f.recover()).state, 'completed');

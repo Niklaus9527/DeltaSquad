@@ -11,7 +11,7 @@ import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { isLive, recordDiagnostic } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider, workerInputActive } from './session/runtime.js';
-import { collectTaskReceipt, reconcileRole, resolveRole, type ReceiptClock } from './session/providers.js';
+import { collectTaskReceipt, reconcileRole, resolveRole, type ReceiptClock, type ReceiptRead } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
 import type { AttachOptions, DispatchResult, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
 
@@ -214,7 +214,10 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (options.noWait) throw error;
     const recovered = await recoverAssignment(session, id, hc, deadline - performance.now(), 'failed-send', clock);
     if (recovered.state === 'dispatch_unknown') {
-      if (recovered.cliBlocked) throw new Error(`${String(error)}. ${key} is blocked. Check --status ${id} before any further dispatch.`);
+      if (recovered.cliBlocked || recovered.cliError) {
+        const issue = recovered.cliBlocked ? 'is blocked' : 'reports a CLI error';
+        throw new Error(`${String(error)}. ${key} ${issue}. Check --status ${id} before any further dispatch.`);
+      }
       throw error;
     }
     return recovered;
@@ -230,18 +233,21 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
   let interval = 1000;
   let useSignal = true;
   let earlyRead = true;
+  let read: ReceiptRead = 'poll';
   for (;;) {
     const final = performance.now() >= deadline;
     let task: DispatchResult | undefined;
     try {
-      const result = await readAssignment(session, id, hc, final, clock);
+      const result = await readAssignment(session, id, hc, final ? 'final' : read, clock);
       task = result.task;
+      read = task.cliError ? 'confirm-error' : 'poll';
       // Core may have rejected delivery to an already blocked worker.
       // An explicit status wait can still collect a late receipt by UUID.
       if (mode === 'failed-send' && task.cliBlocked) return task;
       if (result.stopWaiting || final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
     } catch (error) {
       if (final || !(error instanceof HcError) || isTerminalNotFound(error)) throw error;
+      read = 'poll';
     }
     // No lock spans a wait. An early wakeup may be an unrelated notification
     // or a Core without output matching. Fall back to polling after a fast wakeup.
@@ -263,10 +269,10 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
   }
 }
 
-async function readAssignment(session: Session, id: string, hc: RuntimeHc, final: boolean, clock: ReceiptClock) {
+async function readAssignment(session: Session, id: string, hc: RuntimeHc, read: ReceiptRead, clock: ReceiptClock) {
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');
   if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true };
-  return collectTaskReceipt(session, snapshot, prior, hc, final, clock);
+  return collectTaskReceipt(session, snapshot, prior, hc, read, clock);
 }
