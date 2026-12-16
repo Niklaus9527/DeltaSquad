@@ -218,6 +218,25 @@ from a verified review of the current candidate. Older single-assignment
 approvals retain their UUID limit. Only a standard plan can explicitly
 waive review at Gate 2.
 
+[Serial execution](src/serial.ts) is opt-in. Only a new interactive
+approval with an explicit start intent creates a continuation in the
+writable view. This keeps Core access in the view. The Advisor waits for
+a result without writing a new file for each handoff. A separate async
+task uses the existing dispatch, receipt, candidate and verification
+paths while the input loop remains available for batch decisions.
+
+The view pins built-in executables before the decision. Generated handoffs
+use the same parser and immutable snapshots as manual ones. The response
+slot accepts a time-limited repair note only while the original writer
+holds the matching failed evidence in memory. The initial approval binds
+a public key. Only the waiting Advisor receives the one-use repair token.
+Each signed note binds the evidence, writer, request, expiry and next key.
+Keep tool transcripts private. This protects against replay and edits to
+the request slot within the existing same-user trust model. The view checks the lease,
+approval, pending work and delivery evidence again before recording send
+intent. Losing the view discards the continuation. Receipt collection by
+UUID remains available. No historical record launches a new worker.
+
 The coordinator checks the slot and declared file scope before startup.
 After selecting an instance it verifies identity, rechecks the approval,
 handoff and Builder paths, then seals the snapshots. Reusing a snapshot

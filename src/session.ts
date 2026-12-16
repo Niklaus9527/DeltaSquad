@@ -5,7 +5,7 @@ import { roleIds, withStateLock, type RoleConfig, type RoleId, type WorkerRole }
 import { HcClient, HcError, isTerminalNotFound, type Terminal } from './hc.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
-import { dispatchScope, prepareDispatch, readHandoff } from './dispatch.js';
+import { dispatchScope, generatedHandoff, prepareDispatch, readHandoff } from './dispatch.js';
 import { handoffPath } from './shared/assignment-paths.js';
 import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
@@ -22,6 +22,7 @@ export * from './session/providers.js';
 export * from './session/views.js';
 
 type DispatchOptions = (AttachOptions | WorkerOptions) & {
+  serial?: { id: string; body: string; guard: (checkEvidence?: boolean) => void };
   preflight?: (role: WorkerRole, selection: RoleConfig) => Promise<void>;
 };
 
@@ -89,7 +90,8 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const enteredAt = new Date().toISOString();
   if (role === 'advisor') throw new Error('Advisor cannot receive worker dispatch');
   const key = providerKey(role, slot);
-  const handoff = readHandoff(session, role, slot);
+  const serial = options.serial;
+  const handoff = serial ? generatedHandoff(session, role, serial.id, serial.body) : readHandoff(session, role, slot);
   const { id, report, round, lens } = handoff;
   const configured = Number((options.env ?? hc.env ?? process.env).DELTASQUAD_DISPATCH_TIMEOUT_MS);
   const timeout = options.noWait ? 0 : options.timeoutMs ?? (Number.isSafeInteger(configured) && configured > 0 ? configured : 600000);
@@ -98,7 +100,12 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     ? existingTask(JSON.parse(readFileSync(runtimePath(session), 'utf8')), handoff) : undefined;
   if (prior) return recoverAssignment(session, id, hc, timeout);
   const approval = approvedPlan(session);
-  function recheckApproval(when: string) {
+  if (!!approval.plan.execution !== !!serial || (serial && slot !== 1)) {
+    throw new Error('Serial plans require the approved writable view. Recover existing work by UUID or agree a new plan.');
+  }
+  serial?.guard();
+  function recheckApproval(when: string, checkEvidence = false) {
+    serial?.guard(checkEvidence);
     const current = approvedPlan(session);
     if (current.id !== approval.id) throw new Error('Approval changed ' + when);
     return current;
@@ -113,7 +120,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (runtime.core !== initial.core) throw new Error('Core changed before reservation');
     if (runtime.stopping) throw new Error('Session is stopping');
     if (existingTask(runtime, handoff)) return;
-    const fresh = recheckApproval('before reservation');
+    const fresh = recheckApproval('before reservation', true);
     const scope = dispatchScope(fresh, handoff, runtime.assignments);
     const tasks = Object.values(runtime.assignments);
     if (role === 'builder' && fresh.lightweight && tasks.some(a => a.approvalId === fresh.id && a.role === 'builder' && pending(a))) {
@@ -148,6 +155,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   try {
     // A matching live generation has already launched. A catalog query only informs a new launch.
     if (!worker) await options.preflight?.(role, plan.roles[role]);
+    serial?.guard();
     const provider = worker ?? await reconcileRole(session, role, slot, launch, hc);
     const target = await prepareTransition(session, hc);
     const snapshot: Runtime = JSON.parse(readFileSync(runtimePath(session), 'utf8'));
@@ -164,7 +172,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
         throw new Error('Provider changed before dispatch intent');
       }
       verifyTarget(session, role, key, runtime, resolveRole(session, role, launch, record));
-      const fresh = recheckApproval('during startup');
+      const fresh = recheckApproval('during startup', true);
       if (role === 'builder' && assertCanBuild(session, fresh, id) !== assignment.repairOf) {
         throw new Error('Repair candidate changed before dispatch');
       }
@@ -228,13 +236,14 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
 // A later --status call has its own monotonic clock, never a duration since another process sent.
 export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0,
   mode: 'recover' | 'failed-send' = 'recover',
-  clock: ReceiptClock = { source: 'recovery', started: performance.now() }): Promise<DispatchResult> {
+  clock: ReceiptClock = { source: 'recovery', started: performance.now() }, signal?: AbortSignal): Promise<DispatchResult> {
   const deadline = performance.now() + timeoutMs;
   let interval = 1000;
   let useSignal = true;
   let earlyRead = true;
   let read: ReceiptRead = 'poll';
   for (;;) {
+    signal?.throwIfAborted();
     const final = performance.now() >= deadline;
     let task: DispatchResult | undefined;
     try {

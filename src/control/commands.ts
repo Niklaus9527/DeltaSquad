@@ -16,6 +16,7 @@ import {
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
 import { captureAndVerify, verificationHint } from './verification.js';
+import { repairKey } from './repair-key.js';
 import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
 import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
@@ -88,7 +89,7 @@ function decide(s: Session, preview: ReturnType<typeof previewApproval>, revise 
   appendEvent(s, revise ? 'approval_returned' : 'approval', { gate, id, digest });
 }
 
-export function approvalListener(session: Session, ownsInput: () => boolean) {
+export function approvalListener(session: Session, ownsInput: () => boolean, prepare?: (id: string) => Promise<() => void>) {
   const opts = { session: session.sessionId, dir: session.workspace };
   let shown: string | undefined;
   return async (ask: Ask) => {
@@ -99,7 +100,7 @@ export function approvalListener(session: Session, ownsInput: () => boolean) {
       try {
         const pending = pendingApproval(session);
         return pending?.id === ref.id && pending.digest === ref.digest && pending.until === ref.until &&
-          pending.until! > Date.now() && ownsInput();
+          pending.start === ref.start && pending.until! > Date.now() && ownsInput();
       } catch { return false; }
     };
     try {
@@ -109,11 +110,16 @@ export function approvalListener(session: Session, ownsInput: () => boolean) {
         return { preview, summary: evidence ? deliverySummary(s, evidence) : planSummary(s, preview) };
       });
       if (preview.approved || !valid()) return;
-      const choice = await ask({ summary, details: preview.summary }, valid);
+      const start = ref.start ? await prepare?.(ref.id) : undefined;
+      if (ref.start && !start) throw new Error('Serial execution unavailable in this view');
+      const choice = await ask({ summary: start ? summary + '\nAccept to start now in this view.' : summary, details: preview.summary }, valid);
       await locked(opts, s => {
         if (!valid()) return;
         if (choice === 'cancel') setApprovalWait(s, ref.id);
-        else decide(s, preview, choice === 'revise', valid);
+        else {
+          decide(s, preview, choice === 'revise', valid);
+          if (choice === 'accept' && start && approvedPlan(s).id === ref.id) start();
+        }
       });
     } catch (error) {
       appendEvent(session, 'approval_fallback', { id: ref.id, reason: String(error) });
@@ -122,7 +128,8 @@ export function approvalListener(session: Session, ownsInput: () => boolean) {
   };
 }
 
-type RequestOptions = Target & { gate?: string; lightweight?: boolean; json?: boolean; wait?: boolean; request?: string; timeout?: string };
+type SerialWait = (session: Session, id: string, key: ReturnType<typeof repairKey>) => Promise<unknown>;
+type RequestOptions = Target & { start?: boolean; gate?: string; lightweight?: boolean; json?: boolean; wait?: boolean; request?: string; timeout?: string };
 
 function decisionCommand(invocation: string, session: Session, request?: string) {
   const base = request ? 'approve' : 'acknowledge-retrospective';
@@ -144,11 +151,13 @@ export function manualDecision(session: Session, status: Status, invocation: str
   return 'Review in a separate ' + (process.platform === 'win32' ? 'PowerShell window' : 'terminal') + '\n' + command;
 }
 
-async function requestDecision(opts: RequestOptions, invocation: string) {
+async function requestDecision(opts: RequestOptions, invocation: string, waitSerial?: SerialWait) {
+  if (opts.start && (!opts.wait || opts.request || !opts.json || !waitSerial)) throw new Error('--start requires a fresh --wait --json request');
   if (opts.timeout !== undefined && !opts.wait) throw new Error('--timeout requires --wait');
   const duration = timeoutMs(opts.timeout) ?? 300_000;
   const until = process.platform === 'win32' ? undefined : Date.now() + duration;
   const session = current(opts);
+  const key = opts.start ? repairKey(session) : undefined;
   const approve = (id: string) => decisionCommand(invocation, session, id);
   let request;
   if (opts.request !== undefined) {
@@ -160,7 +169,8 @@ async function requestDecision(opts: RequestOptions, invocation: string) {
       throw new Error('Choose --gate 1, 2, 3 or --lightweight');
     }
     const gate = (opts.lightweight ? 'lightweight' : Number(opts.gate)) as Gate;
-    request = await locked(opts, s => requestApproval(s, gate, gate === 3 ? delivery(s) : undefined, opts.wait ? until : undefined));
+    request = await locked(opts, s => requestApproval(s, gate, gate === 3 ? delivery(s) : undefined,
+      opts.wait ? until : undefined, key?.publicKey));
     if (!opts.wait) {
       if (opts.json) return json(request);
       const shell = process.platform === 'win32' ? 'PowerShell window' : 'terminal';
@@ -182,20 +192,22 @@ async function requestDecision(opts: RequestOptions, invocation: string) {
   if (!approved) process.exitCode = 1;
   const fallback = status === 'timeout' || status === 'fallback' ? approve(id) : undefined;
   if (fallback) appendEvent(session, 'approval_fallback', { id, reason: status });
-  if (opts.json) return json({ id, gate: request.gate, status, approved, fallback,
-    nextAssignmentId: approved && (request.gate === 2 || request.gate === 'lightweight') ? randomUUID() : undefined });
+  const execution = approved && key ? await waitSerial!(session, id, key) : undefined;
+  if (opts.json) return json({ id, gate: request.gate, status, approved, fallback, execution,
+    nextAssignmentId: approved && !opts.start && (request.gate === 2 || request.gate === 'lightweight') ? randomUUID() : undefined });
   console.log(clean(`${status} · ${id}` + (fallback ? '\nIn a separate terminal, run\n' + fallback : '')));
 }
 
-export function registerControl(program: Command, invocation: string) {
+export function registerControl(program: Command, invocation: string, waitSerial?: SerialWait) {
   const command = (name: string, help: string) => program.command(name, { hidden: true }).description(help)
     .requiredOption('--session <name>').option('--dir <path>');
   command('request-approval', 'Freeze a request for independent human approval')
     .option('--gate <1|2|3>').option('--lightweight').option('--json')
     .option('--wait', 'Wait for the writable Advisor view or independent approval')
+    .option('--start', 'Start an approved serial plan in this writable view')
     .option('--request <id>', 'Resume a previous wait without replacing its request')
     .option('--timeout <seconds>', 'Wait duration (default 300)')
-    .action((opts: RequestOptions) => requestDecision(opts, invocation));
+    .action((opts: RequestOptions) => requestDecision(opts, invocation, waitSerial));
   command('approve', 'Review and confirm a pending request in a separate terminal')
     .option('--request <id>').option('--gate <number>', 'Legacy, use request-approval')
     .option('--evidence <text>', 'Legacy, cannot grant approval').option('--approver <name>', 'Legacy, cannot grant approval')
@@ -345,7 +357,7 @@ export function localStatus(session: Session, events = recentEvents(session)) {
       source: role.provider ? 'declared' : 'unknown' };
   }
   function scope(plan: Plan) {
-    return { workspace: plan.workspace, files: plan.files, review: plan.review,
+    return { workspace: plan.workspace, files: plan.files, review: plan.review, ...(plan.execution && { execution: plan.execution }),
       checks: plan.checks.map(({ id, optional, action, counts }) => ({ id, optional: !!optional, action, counts })),
       roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
   }

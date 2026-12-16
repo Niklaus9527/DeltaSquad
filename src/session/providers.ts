@@ -368,6 +368,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     if (record.sessionFiles && role === 'advisor') checkAdvisorDrafts(session);
     const built = roleCommand(session, role, resolved, slot, options.dsqCommand, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');
+    if (options.pinLaunch) built.argv[0] = options.pinLaunch(built.argv[0]);
     const labels = roleLabels(session, state, key, record);
     const terminal = await hc.runRole({ name: workerName(session.ws6, session.sessionId, role, slot), cwd: built.cwd, argv: built.argv,
       env: built.env, labels }, parent?.address);

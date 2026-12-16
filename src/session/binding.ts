@@ -31,6 +31,11 @@ export function advisorInput(writer: Runtime['writer']) {
   return writer.pending ? 'connecting' : 'writable';
 }
 
+// A replacement writer may inspect an old run but never inherit its continuation.
+export function writerIdentity(runtime: Runtime) {
+  return sha256(JSON.stringify([runtime.core, runtime.execution?.generation, runtime.writer, runtime.providers['advisor/1']?.instance]));
+}
+
 // Inspection must never repair a stale launch, revoke a writer or persist changes.
 export function readRuntime(s: Pick<Session, 'dir' | 'workspace'>): Runtime | undefined {
   const file = runtimePath(s);

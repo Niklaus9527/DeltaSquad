@@ -60,6 +60,8 @@ dsq
 若当前窗口无法安全接收选择，可在[独立终端审批](docs/cli.md#review-a-pending-decision)。
 [小而可逆的改动](docs/workflow.md#lightweight-alternative)可以合并需求和方案两次确认，仍需检查、独立审查和最终验收。
 
+若方案标明[连续执行](docs/workflow.md#continuous-execution)，在当前窗口批准后，DSQ 会依次安排实现、验证和独立审查。检查失败或审查发现问题时，Advisor 再介入判断。
+
 例如，Reviewer 发现恢复已保存的搜索时，清空的分类又出现了。Advisor 会在已批准的范围内协调修复和复审，无需你再次确认方案。
 保持可写窗口打开，小队最多可[自动修复三轮](docs/workflow.md#resolve-findings)。如果要用你的系统权限[在本机执行一批命令](docs/workflow.md#trusted-local-checks)，每个候选版本仍需单独授权。
 

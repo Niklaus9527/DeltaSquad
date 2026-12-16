@@ -22,6 +22,7 @@ export interface CheckSpec {
   action?: typeof nodeTest.action | 'local'; argv?: string[];
 }
 export interface Plan {
+  execution?: 'serial';
   workspace: string;
   files: string[];
   roles: Record<WorkerRole, RoleConfig & { provider?: string }>;
@@ -52,7 +53,8 @@ function fields(value: unknown, allowed: readonly string[], name: string): asser
 // Commands are descriptive evidence requirements. Nothing in this module executes them.
 function validatedPlan(raw: string) {
   const plan: unknown = JSON.parse(raw);
-  fields(plan, ['workspace', 'files', 'roles', 'checks', 'review'], 'root');
+  fields(plan, ['workspace', 'files', 'roles', 'checks', 'review', 'execution'], 'root');
+  if (plan.execution !== undefined && plan.execution !== 'serial') throw new Error('Unknown execution mode');
   const workspace = plan.workspace;
   if (!text(workspace) || !path.isAbsolute(workspace) || canonicalWorkspace(workspace) !== workspace
     || !statSync(workspace).isDirectory()) throw new Error('plan.json workspace must be an absolute canonical directory');
@@ -111,6 +113,9 @@ function validatedPlan(raw: string) {
     ids.add(check.id);
   }
   if (!plan.checks.some(check => !check.optional)) throw new Error('plan.json needs at least one mandatory check');
+  if (plan.execution && (!plan.review.required || plan.checks.some(check => !check.action))) {
+    throw new Error('Serial execution requires independent review and only managed checks');
+  }
   return { plan: plan as unknown as Plan, scope };
 }
 
@@ -119,7 +124,7 @@ export function parsePlan(raw: string): Plan {
 }
 
 type Reference = { id: string; gate: Gate; digest: string };
-type Pending = Reference & { until?: number };
+type Pending = Reference & { until?: number; start?: string };
 type Decision = Reference & { approvedAt: string };
 interface Ledger {
   version: 1;
@@ -141,6 +146,7 @@ interface Snapshot {
   requestedAt: string;
   parent?: string;
   repairLimit?: number;
+  start?: string;
   inputs: Record<string, string>;
   changes: string[];
 }
@@ -321,8 +327,9 @@ function capture(ctx: Context, state: Ledger, gate: Gate, delivery?: Delivery) {
   if (gate !== 1) {
     const plan = parsePlan(inputs[manifest]);
     if (gate === 'lightweight' && !plan.review.required) throw new Error('Lightweight approval still requires independent review');
+    return { parent: gate === 2 ? state.gate1 : undefined, inputs, execution: plan.execution };
   }
-  return { parent: gate === 2 ? state.gate1 : undefined, inputs };
+  return { parent: undefined, inputs };
 }
 
 function priorDecision(state: Ledger, gate: Gate) {
@@ -348,6 +355,7 @@ function structuredChanges(name: string, previous: string, value: string): Chang
   };
   if (name === manifest) {
     const before: Plan = JSON.parse(previous), after: Plan = JSON.parse(value);
+    compare('execution', before.execution, after.execution);
     compare('workspace', before.workspace, after.workspace);
     for (const file of before.files) if (!after.files.includes(file)) result.push({ field: 'files', change: 'removed', name: file });
     for (const file of after.files) if (!before.files.includes(file)) result.push({ field: 'files', change: 'added', name: file });
@@ -395,6 +403,7 @@ function executionTerms(saved: Snapshot, plan: Plan) {
   if (saved.gate === 'lightweight') lines.push(saved.repairLimit
     ? 'One small Builder assignment. Repairs run one at a time within its files.'
     : 'One small, reversible Builder assignment only.');
+  if (plan.execution) lines.push('Serial · Builder 1 (all approved files) → checks → Reviewer 1. Advisor directs in-scope repairs. Human Gate 3.');
   if (saved.repairLimit) lines.push(`Up to ${saved.repairLimit} in-scope repair rounds for failed checks or review findings before a human decision.`);
   const action = plan.checks.find(check => check.action)?.action;
   if (action === 'local') lines.push('Local batch · confirm each candidate separately.', localCheckScope);
@@ -428,10 +437,13 @@ function preview(ref: Reference, saved: Snapshot): View {
 
 // Mutations run under the caller's session lock. No user interaction is performed while locked.
 // Only the atomic index makes a separately persisted request eligible for confirmation.
-export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, until?: number): View {
+export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, until?: number, start?: string): View {
   if (![1, 2, 3, 'lightweight'].includes(gate)) throw new Error('Choose Gate 1, 2, 3 or lightweight');
   const state = ledger(ctx);
-  const { parent, inputs } = capture(ctx, state, gate, delivery);
+  const { parent, inputs, execution } = capture(ctx, state, gate, delivery);
+  if (!!execution !== !!start || (start && !until)) {
+    throw new Error('--start requires a new serial Gate 2 or lightweight request with --wait');
+  }
   const prior = priorDecision(state, gate);
   let previous = prior && snapshot(ctx, prior);
   if (gate === 'lightweight') {
@@ -443,12 +455,13 @@ export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, u
   }
   const id = randomUUID();
   const saved: Snapshot = { id, gate, requestedAt: new Date().toISOString(), workspace: ctx.workspace,
+    start,
     repairLimit: gate === 2 || gate === 'lightweight' ? repairLimit : undefined,
     sessionId: ctx.sessionId, parent, inputs, changes: describeChanges(inputs, previous) };
   const file = control(ctx, `request-${id}.json`);
   const bytes = JSON.stringify(saved, null, 2) + '\n';
   atomicWriteText(file, bytes);
-  state.pending = { id, gate, digest: hash(bytes), ...(until && { until }) };
+  state.pending = { id, gate, digest: hash(bytes), ...(start && { start }), ...(until && { until }) };
   atomicWriteJson(indexPath(ctx), state);
   return preview(state.pending, saved);
 }
@@ -459,6 +472,7 @@ function currentRequest(ctx: Context, state: Ledger, id: string, delivery?: Deli
   const ref = state.pending;
   if (!ref || ref.id !== id) throw new Error('Unknown or superseded approval request');
   const saved = snapshot(ctx, ref);
+  if (ref.start && ref.start !== saved.start) throw new Error('Unapproved start request');
   const { parent, inputs } = capture(ctx, state, ref.gate, delivery);
   if (parent !== saved.parent) throw new Error('Approval request has a stale parent');
   verify(saved, inputs);
@@ -502,6 +516,8 @@ export function planSummary(ctx: Context, ref: Reference): string {
 export function setApprovalWait(ctx: Context, id: string, until?: number) {
   const state = ledger(ctx);
   if (state.pending?.id === id) {
+    // Reopening a decision is never a request to start work.
+    delete state.pending.start;
     if (until) state.pending.until = until;
     else delete state.pending.until;
     atomicWriteJson(indexPath(ctx), state);

@@ -27,6 +27,25 @@ the plan, the Advisor coordinates implementation, verification, review and
 You can step away if the checks run in isolation and your tools need no
 additional permissions.
 
+## Continuous execution
+
+Look for **Serial** on the plan decision. Accepting it in the writable
+Advisor view starts one Builder on all listed files. DeltaSquad captures
+the result, verifies it and requests independent review only after the
+checks pass. The Advisor diagnoses failures and directs each repair.
+You still decide whether to accept the result at Gate 3.
+
+This path requires the original Git worktree, built-in session roles,
+one Reviewer and only managed checks. Keep the interactive macOS or Linux
+view open. A trusted local batch still needs your permission on each
+revision. Native CLI prompts may also appear. Multi-Builder work, external
+evidence, custom commands and Windows use explicit dispatch.
+
+After disconnection, check status and collect outstanding receipts using
+their original IDs. Reattaching or resuming an approval never starts new
+work. If the original execution owner is gone, reconcile the existing
+changes and agree a fresh plan before starting another run.
+
 ## Approve the requirements
 
 The Advisor first checks project and subdirectory rules, docs, code, tests
