@@ -317,13 +317,16 @@ See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 | --- | --- |
 | Check execution conditions before Gate 2 | `dsq verify --session feature-search --preflight` |
 | Capture a candidate after all Builders finish, before checks | `dsq candidate --session feature-search` |
+| Capture and check in one call when isolated `node-test` is the only check | `dsq candidate --session feature-search --verify` |
 | Run the [local batch](workflow.md#trusted-local-checks) or [isolated Node tests](workflow.md#automatic-node-tests) | `dsq verify --session feature-search --candidate <id>` |
 | Import [reported results and logs](workflow.md#reported-checks) | `dsq record-checks --session feature-search --file checks.json` |
 | Send a prepared review handoff | `dsq dispatch --session feature-search --role reviewer --slot 1` |
 | Inspect current evidence and outstanding findings | `dsq status feature-search --json` |
 | Request final acceptance when `delivery.ready` is true | `dsq request-approval --session feature-search --gate 3 --wait` |
 
-Use the `id` from `candidate` with `verify`. Keep the writable Advisor view
+The combined call returns `candidateId`, `changed` and `verification`.
+Inspect the status even on a nonzero exit. A recorded failure needs diagnosis.
+For other plans, use the `id` from `candidate` with `verify`. Keep the writable Advisor view
 open. A `local` batch needs one explicit decision for this candidate. It runs
 with your account's permissions outside the Builder sandbox. Reissue the
 same command to check the original run. Add `--retry` only to request

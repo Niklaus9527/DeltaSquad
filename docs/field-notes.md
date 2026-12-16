@@ -59,6 +59,7 @@ running version. Focus on one question at a time.
 | v0.11.0 | Could you reopen a task with `dsq`? During an update, did the active roles keep working? Record both versions and any lost, duplicated or manually recovered work. |
 | v0.11.1 | After a worker stopped, could you send a message and see the next decision in the same Advisor view? Separate time spent on dispatch, model work, permissions, checks and review retries when observable. |
 | v0.12.0 | Did you reach Gate 3? Count every intervention after plan approval, including delegated clicks. Distinguish check failures from review findings and record how many repairs each required. |
+| v0.12.1 | Measure from plan approval to the Gate 3 request. Separate time before each dispatch, worker response, verification and final preparation. Compare first-pass and repair runs separately. |
 
 For comparisons, use similar tasks with the same acceptance checks, starting
 context, model capabilities and budget. Count time spent clarifying the

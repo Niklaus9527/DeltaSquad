@@ -7,7 +7,7 @@ import { HcClient, workerName, isTerminalNotFound, type Terminal, closeView } fr
 import { modelFingerprint, sha256 } from '../shared/hash.js';
 import { advisorDrafts, workerInputPath, draftPath, handoffPath } from '../shared/assignment-paths.js';
 import { localPath } from '../control/candidate.js';
-import { appendEvent, effectiveRoles, isLive } from './store.js';
+import { appendEvent, effectiveRoles, isLive, recordDiagnostic } from './store.js';
 import { listRuntime, prepareTransition, providerKey, inspectProvider, terminalProof, tryTerminalIdentity, tryTerminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider } from './runtime.js';
 import { releaseIfIdle } from './continuity.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
@@ -130,8 +130,9 @@ function acceptReview(session: Session, task: Assignment): string | undefined {
     return 'Cannot archive Reviewer draft. Check the DSQ_REVIEW record, submission file and target for this assignment.';
   }
 }
+export type ReceiptClock = { source: 'dispatch' | 'recovery'; started: number };
 function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnType<typeof collectReceipt>>,
-  absent?: 'gone' | 'reused_address') {
+  absent?: 'gone' | 'reused_address', clock?: ReceiptClock) {
   // Restoring a snapshot cannot validate work already done against changed inputs.
   if (task.inputsRejected) return;
   const { id } = task;
@@ -159,14 +160,18 @@ function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnT
     const reason = 'Terminal ' + absent + '. Verify the original assignment manually before explicit stop.';
     if (!task.error?.includes(reason)) task.error = [task.error, reason].filter(Boolean).join(' ');
   }
-  if (previous !== task.state) appendEvent(session, 'dispatch_result', { assignment_id: id, role: task.role, slot: task.slot, state: task.state });
+  if (previous !== task.state) recordDiagnostic(session, 'dispatch_result', {
+    assignment_id: id, role: task.role, slot: task.slot, state: task.state, receiptStatus: reply?.status,
+    source: clock?.source ?? 'stop', elapsedMs: clock && Math.round(performance.now() - clock.started),
+  });
 }
 
 function receiptLock(session: Session, id: string) {
   return path.join(session.dir, '.receipt-' + id + '.lock');
 }
 
-export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: RuntimeHc, final: boolean) {
+export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: RuntimeHc, final: boolean,
+  clock?: ReceiptClock) {
   const { id } = prior;
   const key = providerKey(prior.role, prior.slot);
   let cliBlocked = false;
@@ -200,7 +205,7 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
     if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
       || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
     if (!pending(task)) return task;
-    applyReceipt(session, task, reply, absent);
+    applyReceipt(session, task, reply, absent, clock);
     const current = runtime.providers[key];
     if (cliBlocked && (task.state === 'intent' || task.state === 'dispatch_unknown') && runtime.core === snapshot.core
       && current?.phase === 'running' && current.instance === provider.instance && current.address === provider.address) {
@@ -374,7 +379,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
       current.phase = 'running';
       // A recovered launch or a pre-existing process has no attested argv.
       current.approvalPolicy = built.approvalPolicy;
-      appendEvent(session, 'provider_start', { role, slot, address: terminal.address, instance, core: runtime.core });
+      recordDiagnostic(session, 'provider_start', { role, slot, address: terminal.address, instance, core: runtime.core });
       return terminal;
     });
   });

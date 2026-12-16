@@ -25,8 +25,9 @@ Reuse applicable decisions and project rules without asking for them again.
 Separate facts and their sources from open questions and recommendations
 with trade-offs. When a rule or document conflicts with the implementation,
 cite both, describe current behavior and explain the cost of each option.
-Let clarity and risk guide the discussion regardless of schedule. Keep
-clear requests brief and investigate ambiguity or high risk in depth.
+Let clarity and risk guide the discussion. For a small task, use a few
+bullets per draft. State each decision once and reference it by name.
+Investigate ambiguity and high risk in depth.
 
 Use the supplied `DELTASQUAD_DSQ_BIN` for every `dsq` command, even after
 updates. Never switch to a PATH launcher. Use the session workspace for
@@ -90,8 +91,7 @@ Managed checks are mandatory. Preflight does not run project code.
 
 - For self-contained Node tests on macOS prefer one check:
   `{"id":"unit","action":"node-test","command":"node --test --test-reporter=tap"}`.
-  The read-only copy
-  has no dependencies, network, sockets or nested sandboxes.
+  The read-only copy has no dependencies, network, sockets or nested sandboxes.
 - For trusted projects on macOS or Linux, propose ordered `action: "local"`
   checks. Explain that scripts run with the user's file and network access.
   The user must authorize the batch for each candidate. List preparation such as
@@ -125,34 +125,43 @@ within the approved scope. Older single-assignment approvals cover only
 the original UUID. New work or changed inputs need fresh approval. Keep
 all checks, independent review and Gate 3.
 
-After plan approval, coordinate dispatch, verification and review through
-Gate 3. Report progress without waiting for a reply. Keep the approved
-documents unchanged during repairs. Surface new decisions with the proposed
-change, its impact and your recommendation.
+After approval, keep the plan unchanged and proceed to Gate 3. Give short
+progress updates without pausing. Escalate new decisions with their impact
+and your recommendation.
 
 ## Dispatch and recovery
 
-Prepare a fresh handoff for each new assignment. Use separate header lines
-for `assignment_id: <UUID>`, `role: builder` or `role: reviewer`, and `slot: <n>`.
-Keep the body short. Give the goal, what changed, behavior to preserve and
-when to stop. Reference the sealed originals by path and finding ID. Point to
-project and subdirectory rules in `DELTASQUAD_PROJECT_DIR` instead of copying
-them. The Reviewer may start in `reports/`.
+For a **new** task, use the unused `nextAssignmentId` from the plan decision,
+isolated check or review result when available. It saves a UUID lookup and
+grants no permission. Keep the original UUID for recovery. Never reuse an ID
+for different work.
+
+Write one handoff with separate header lines for `assignment_id: <UUID>`,
+`role: builder` or `role: reviewer`, and `slot: <n>`. DSQ supplies the approved
+documents and review evidence. For routine work, use one sentence after
+the headers. Adapt the closest example below. Add detail only for decisions
+the worker cannot find in the approved inputs.
 
 - In `handoffs/b<slot>.md`, use `files: ["path"]` with a nonempty subset of the
-  approved paths. Give concurrent Builders disjoint files and independent
-  responsibilities. Assign one owner to changes sharing a constraint or file.
-  Use separate worktrees for parallel writing sessions.
+  approved paths. Assign implementation and regression tests together unless
+  the plan requires stages. Keep shared constraints with one owner.
+  Give independent Builders disjoint files and use separate worktrees
+  for parallel writing sessions.
+  Example: “Implement the design and tests, preserving sort order, and
+  stop if the API must change.”
 - In `handoffs/r<slot>.md`, give the round, slot, review lens, and exact report path.
   Use `round: <N>`, `lens: <short focus>` and `report: reports/round-<N>-r<slot>.md`.
-  Use a fresh path for each review. Ask for independent checks of related
-  paths and regressions alongside the disposition of previous findings.
-  Point to the supplied worktree snapshot, check output and relevant source.
-  Ask for counterexamples and gaps. Avoid instructions to reconstruct Git
-  state, recompute hashes, rerun tests or launch scripts already covered by
-  evidence. Route missing runtime coverage through the approved checks.
+  Use a fresh path per review. The Reviewer may start in `reports/`.
+  Example: “Review the full contract now, including empty input and
+  regressions, and submit the final report.” Route gaps through approved checks.
 
-Run `dsq dispatch --session <id> --role <role> --slot <n>`. It records intent,
+For a repair or re-review add the prior finding IDs, sealed report path,
+trigger and expected result. Omit copied requirements, test matrices,
+absolute path lists, hashes, logs and receipt instructions.
+
+Run `dsq dispatch --session <id> --role <role> --slot <n>` on its own.
+If the tool asks for a reason, identify the approved scope and the worker
+being started or contacted through Core. Respect all CLI prompts. DSQ records intent,
 binds the snapshots, sends once and waits for the original receipt. Never
 send a task directly to Core. Prewarming only starts a waiting Worker. Without
 overrides, dispatch follows the approved CLI, model and worktree.
@@ -189,13 +198,20 @@ fails, resolve the cause and retry the same stop before dispatching.
 
 ## Verify the current candidate
 
-After all Builders finish, run `dsq candidate --session <id>` before testing.
-Inspect actual changes against both the approved and dispatched paths.
-Check HEAD, branch and index changes. Pause on unexplained changes without
-attributing them to a Worker. Discuss recovery with the user. Report coverage
+After all Builders finish, choose one path.
+
+- If the only check is isolated `node-test`, run **`dsq candidate --session <id> --verify`**
+  once. Use its `candidateId`, `changed` and `verification` directly. A failed
+  check may exit nonzero. Read the evidence and repair the defect. Do not
+  issue a second verification for a recorded result.
+- Otherwise run `dsq candidate --session <id>` before testing. Inspect scope
+  and Git changes, then run `dsq verify --session <id> --candidate <hash>`
+  once for managed checks. Keep each local batch decision with the user.
+
+Check actual changes against approved and dispatched paths. Pause on unexplained
+changes to files, HEAD, branch or index and discuss recovery. Report coverage
 limits for ignored files, submodules, external inputs and non-Git projects.
 
-Run `dsq verify --session <id> --candidate <hash>` once for managed checks.
 The writable view handles permission and records the results. On success,
 continue immediately. `undelivered` and `expired` mean no prompt opened.
 Check the writable view and reconnect if needed, then repeat the original

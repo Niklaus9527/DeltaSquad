@@ -11,7 +11,7 @@ import { reserveWorkspace } from '../src/scope.js';
 import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, watchSessionViews, advisorConnection, claimSessionWriter, releaseSessionWriter, type RuntimeHc } from '../src/session.js';
 import { approvalStatus, approvedPlan, requestApproval, confirmApproval, planTemplate, type Gate } from '../src/control/approvals.js';
 import { captureCandidate, ensureBaseline, recordChecks } from '../src/control/evidence.js';
-import { localStatus, renderContinuityPanel } from '../src/control/commands.js';
+import { localStatus, recentEvents, renderContinuityPanel } from '../src/control/commands.js';
 import { inspectProvider, matchesProvider } from '../src/session/runtime.js';
 import { HcClient, HcError, HcTargetError, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
 import { modelFingerprint } from '../src/shared/hash.js';
@@ -517,6 +517,10 @@ test('missing or stale Gate evidence rejects dispatch before external effects', 
     assert.equal(f.sends.length, 0);
   } finally { f.cleanup(); }
 });
+function dispatchEvents(f: ReturnType<typeof runtimeFixture>, id: string) {
+  return recentEvents(f.session).filter(event => event.assignment_id === id);
+}
+
 test('assignment completes only with matching explicit result and repeat ID never resends', async () => {
   const f = runtimeFixture();
   try {
@@ -532,7 +536,35 @@ test('assignment completes only with matching explicit result and repeat ID neve
     assert.equal(f.starts.length, 2);
     const message = f.sends[0].message;
     assert.equal(createHash('sha256').update(readFileSync(path.join(f.session.dir, String(message.handoff)))).digest('hex'), message.digest);
+    const events = dispatchEvents(f, id);
+    assert.deepEqual(events.map(e => e.type), ['dispatch_start', 'dispatch_send_start', 'dispatch_send_end', 'dispatch_result']);
+    const [start, sending, sent, result] = events;
+    assert.ok(Number.isFinite(Date.parse(String(start.enteredAt))));
+    assert.equal(sent.outcome, 'ack');
+    assert.equal(result.source, 'dispatch');
+    assert.equal(result.receiptStatus, 'completed');
+    for (const ms of [sending.prepareMs, sent.sendMs, result.elapsedMs]) {
+      assert.ok(Number.isSafeInteger(ms) && Number(ms) >= 0 && Number(ms) <= Number(result.elapsedMs));
+    }
+    assert.doesNotMatch(JSON.stringify(events), /handoff|slot1\.ts|Execute only|DSQ_RESULT/);
   } finally { f.cleanup(); }
+});
+
+test('an unavailable event log cannot change a cold send, receipt or lost acknowledgement', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  f.approve();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const file = path.join(f.session.dir, 'events.jsonl');
+  rmSync(file);
+  mkdirSync(file);
+  f.handoff();
+  assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).state, 'completed');
+  f.setBehavior('throw');
+  const id = f.handoff();
+  await assert.rejects(dispatchAssignment(f.session, 'builder', 1, f.options, f.hc), /socket timed out/);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'dispatch_unknown');
+  assert.equal(f.sends.length, 2);
 });
 test('a new assignment with identical scope gets a new task turn after completion', async () => {
   const f = runtimeFixture();
@@ -556,6 +588,9 @@ test('idle readiness is unknown and rejects a competing task or overlapping file
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const id = f.handoff();
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).state, 'dispatch_unknown');
+    const last = dispatchEvents(f, id).at(-1)!;
+    assert.equal(last.state, 'dispatch_unknown');
+    assert.equal(last.receiptStatus, undefined);
     const saved = () => ['runtime.json', 'events.jsonl'].map(file => statSync(path.join(f.session.dir, file), { bigint: true }).mtimeNs);
     const before = saved();
     assert.equal((await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc)).id, id);
@@ -610,6 +645,26 @@ test('dispatch reads before waiting and recovers the original receipt after a lo
     assert.equal(reads, 2);
     assert.equal(f.sends.length, 1);
   } finally { f.cleanup(); }
+});
+
+test('a fast empty wake at maximum backoff gets one early reread for a partial receipt', async t => {
+  const f = await pendingWorker(t);
+  let waits = 0, reads = 0, wake = 0;
+  f.hc.waitForOutput = async (_, timeout) => {
+    assert.equal(timeout, [1000, 2000, 4000][waits++]);
+    if (waits < 3) await new Promise(resolve => setTimeout(resolve, 120));
+    else wake = performance.now();
+  };
+  f.hc.readOutput = async () => {
+    if (!wake) return '';
+    if (++reads === 1) return 'DSQ_RESULT {"assignment_id":"';
+    return 'DSQ_RESULT ' + JSON.stringify({ assignment_id: f.id, role: 'builder', slot: 1, status: 'completed' });
+  };
+  assert.equal((await f.recover(60_000)).state, 'completed');
+  const elapsed = performance.now() - wake;
+  assert.ok(elapsed >= 200 && elapsed < 3000, 'reread after ' + Math.round(elapsed) + ' ms');
+  assert.equal(reads, 2);
+  assert.equal(f.sends.length, 1);
 });
 
 test('a short Core outage still permits the final bounded read without another send', async () => {
@@ -742,8 +797,34 @@ test('send timeout is persisted and late reply recovers without retransmission',
     f.output.set(runtime.assignments[id].provider.address, `DSQ_RESULT ${JSON.stringify({ assignment_id: id, role: 'builder', slot: 1, status: 'completed' })}\n`);
     assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'completed');
     assert.equal(f.sends.length, 1);
+    const events = dispatchEvents(f, id);
+    assert.deepEqual(events.map(e => e.type), ['dispatch_start', 'dispatch_send_start', 'dispatch_send_end', 'dispatch_unknown', 'dispatch_result']);
+    assert.equal(events[2].outcome, 'error');
+    assert.equal(events[4].source, 'recovery');
+    assert.ok(Number.isSafeInteger(events[4].elapsedMs));
   } finally { f.cleanup(); }
 });
+
+test('a missing acknowledgement records no command output or receipt until explicit recovery', async t => {
+  const f = runtimeFixture();
+  t.after(f.cleanup);
+  f.approve();
+  await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const id = f.handoff();
+  const send = f.hc.sendAssignment;
+  f.hc.sendAssignment = async (address, message) => {
+    await send(address, message);
+    return { ok: false, stdout: message, stderr: 'private stderr' };
+  };
+  await assert.rejects(dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc), /acknowledgement unavailable/);
+  const events = dispatchEvents(f, id);
+  assert.equal(events.find(e => e.type === 'dispatch_send_end')?.outcome, 'no_ack');
+  assert.ok(!events.some(e => e.type === 'dispatch_result'));
+  assert.doesNotMatch(JSON.stringify(events), /handoff|private stderr/);
+  assert.equal((await recoverAssignment(f.session, id, f.hc)).state, 'completed');
+  assert.equal(f.sends.length, 1);
+});
+
 test('same assignment ID with changed handoff is rejected without another task turn', async () => {
   const f = runtimeFixture();
   try {
@@ -1274,6 +1355,7 @@ if (process.env.DSQ_TEST_AGY_SETTINGS === '1')
     const reports = localStatus(f.session).delivery!.reports;
     assert.deepEqual(reports.map(r => r.assignmentId), [first.id, second.id]);
     for (const [index, review] of [first, second].entries()) {
+      assert.match(String(f.sends[index].message.instruction), /Submit final report/);
       assert.equal(reports[index].integrity, 'verified');
       assert.equal(readFileSync(review.file, 'utf8'), review.body);
       assert.equal(readFileSync(path.join(f.session.dir, reports[index].original), 'utf8'), review.body);
@@ -2205,6 +2287,10 @@ test('an acknowledgement error cannot undo a concurrent successful status check'
     assert.equal(task.state, 'completed');
     assert.equal(task.error, undefined);
     assert.equal(f.sends.length, 1);
+    const events = dispatchEvents(f, id);
+    assert.deepEqual(events.map(e => e.type), ['dispatch_start', 'dispatch_send_start', 'dispatch_result', 'dispatch_send_end']);
+    assert.equal(events[2].source, 'recovery');
+    assert.equal(events[3].outcome, 'error');
   } finally { f.cleanup(); }
 });
 
@@ -3386,8 +3472,10 @@ for (const [role, status] of [['builder', 'completed'], ['builder', 'failed'], [
     try { await stopping; } finally { resumeRecovery.release(); }
     assert.equal((await recovery).state, status);
     assert.equal((await f.state()).assignments[f.id].state, status);
-    const events = readFileSync(path.join(f.session.dir, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.equal(events.filter(e => e.type === 'dispatch_result' && e.assignment_id === f.id && e.state === status).length, 1);
+    const results = dispatchEvents(f, f.id).filter(e => e.type === 'dispatch_result' && e.state === status);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].source, 'stop');
+    assert.equal(results[0].elapsedMs, undefined);
     if (role === 'reviewer') {
       const reports = localStatus(f.session).delivery!.reports;
       assert.deepEqual(reports.map(r => [r.assignmentId, r.status]), [[f.id, 'verified']]);

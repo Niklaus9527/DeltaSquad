@@ -12,6 +12,7 @@ import { nextAction, renderContinuityPanel } from '../src/control/commands.js';
 import { captureCandidate, ensureBaseline, recordChecks, sealReport } from '../src/control/evidence.js';
 import { hasPendingVerification } from '../src/control/verification.js';
 import { loadSession } from '../src/session/store.js';
+import { isUuid } from '../src/shared/validation.js';
 
 function fixture(project = 'project') {
   const createdRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-cli-')));
@@ -661,7 +662,7 @@ test('M11 records current checks and reviewer evidence, then invalidates Gate 3 
       assert.equal(result.state, 'completed');
       return result;
     };
-    task('builder', 'files: ["change-1.ts"]');
+    assert.equal(task('builder', 'files: ["change-1.ts"]').nextAssignmentId, undefined);
     const file = path.join(f.workspace, 'change-1.ts');
     writeFileSync(file, 'version A');
     const candidate = JSON.parse(f.ok('candidate', '--session', 'task').stdout);
@@ -680,6 +681,9 @@ test('M11 records current checks and reviewer evidence, then invalidates Gate 3 
     f.env.DSQ_TEST_REVIEW_ROOT = dir;
     const review = task('reviewer', 'round: 1\nlens: behavior\nreport: reports/round-1-r1.md');
     assert.equal(review.candidateId, candidate.id);
+    assert.ok(isUuid(review.nextAssignmentId));
+    assert.notEqual(review.nextAssignmentId, review.id);
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'runtime.json'), 'utf8')).assignments[review.nextAssignmentId], undefined);
     assert.equal(control.status().delivery.ready, true);
     control.approve(3);
     assert.equal(control.status().approvals.gate3, true);
@@ -690,7 +694,9 @@ test('M11 records current checks and reviewer evidence, then invalidates Gate 3 
     assert.equal(current.delivery.checks[0].status, 'stale');
     assert.equal(current.delivery.reports[0].status, 'stale');
     assert.notEqual(f.run('record-checks', '--session', 'task', '--file', 'checks.json').status, 0);
-    assert.equal(JSON.parse(f.ok('dispatch', '--session', 'task', '--status', review.id).stdout).state, 'completed');
+    const recovered = JSON.parse(f.ok('dispatch', '--session', 'task', '--status', review.id).stdout);
+    assert.equal(recovered.state, 'completed');
+    assert.equal(recovered.nextAssignmentId, undefined);
 
     // New code inside the original scope needs fresh evidence, not a new design.
     const second = JSON.parse(f.ok('candidate', '--session', 'task').stdout);

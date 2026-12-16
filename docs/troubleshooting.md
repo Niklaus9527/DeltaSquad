@@ -212,7 +212,8 @@ resolve outside the target worktree.
 - **No prompt appeared.** `undelivered` means there was no writable view.
   `expired` means no view claimed the request in time. Neither started
   a batch. Reconnect the Advisor, then repeat the original verification
-  request without `--retry`. A live agent alone cannot display a decision.
+  request. Keep `--retry` only if the expired request was itself a retry.
+  A live agent alone cannot display a decision.
 - **Timeout or disconnect during execution.** Repeat `dsq verify --session feature-search --candidate <id>`
   to inspect the original request. If its outcome is unknown, establish
   whether the process is still active before requesting another run.
