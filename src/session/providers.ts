@@ -170,11 +170,12 @@ function receiptLock(session: Session, id: string) {
   return path.join(session.dir, '.receipt-' + id + '.lock');
 }
 
-export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: RuntimeHc, final: boolean,
+export type ReceiptRead = 'poll' | 'confirm-error' | 'final';
+export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: RuntimeHc, read: ReceiptRead,
   clock?: ReceiptClock) {
   const { id } = prior;
   const key = providerKey(prior.role, prior.slot);
-  let cliBlocked = false;
+  let hint: Pick<DispatchResult, 'cliBlocked' | 'cliError'> | undefined;
   let absent: 'gone' | 'reused_address' | undefined;
   const provider = prior.provider;
   if (!provider) throw new Error('Assignment has no attested provider');
@@ -192,13 +193,15 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
       const output = await hc.readOutput(provider.address);
       const after = await inspect();
       if (after.kind !== 'match') throw new Error('Provider ownership changed during receipt collection: ' + key);
-      cliBlocked = after.live && after.terminal.status === 'blocked';
+      if (after.live && after.terminal.status === 'blocked') hint = { cliBlocked: true };
+      if (after.live && after.terminal.status === 'error') hint = { cliError: true };
       return output;
     }));
-  // A permission prompt can clear while the same dispatch is waiting.
-  // Only a receipt, loss of the original terminal or the deadline ends that wait.
-  if (!reply && !final && !absent) {
-    return { task: cliBlocked ? { ...prior, cliBlocked: true as const } : prior, stopWaiting: false };
+  // A prompt may clear during the wait. Confirm an error on the next poll
+  // before interrupting the wait, without treating activity as a receipt.
+  const endOnError = read !== 'poll' && !!hint?.cliError;
+  if (!reply && read !== 'final' && !absent && !endOnError) {
+    return { task: hint ? { ...prior, ...hint } : prior, stopWaiting: false };
   }
   const task = await updateRuntime<DispatchResult>(session, hc, async runtime => {
     const task = runtime.assignments[id];
@@ -207,13 +210,15 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
     if (!pending(task)) return task;
     applyReceipt(session, task, reply, absent, clock);
     const current = runtime.providers[key];
-    if (cliBlocked && (task.state === 'intent' || task.state === 'dispatch_unknown') && runtime.core === snapshot.core
+    if (hint && (task.state === 'intent' || task.state === 'dispatch_unknown') && runtime.core === snapshot.core
       && current?.phase === 'running' && current.instance === provider.instance && current.address === provider.address) {
-      return { ...task, cliBlocked: true };
+      return { ...task, ...hint };
     }
     return task;
   });
-  return { task, stopWaiting: !!absent || !!task.cliBlocked };
+  // A Reviewer receipt can precede its report. The same confirmation rule
+  // applies while that receipt is still awaiting validation.
+  return { task, stopWaiting: !!absent || !!task.cliBlocked || (endOnError && !!task.cliError) };
 }
 
 async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, expected?: ProviderRecord) {
@@ -235,7 +240,7 @@ async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, 
   const ids: string[] = [];
   if (expected) {
     for (const task of Object.values(state.assignments).filter(belongs)) {
-      const result = await collectTaskReceipt(session, state, task, hc, true);
+      const result = await collectTaskReceipt(session, state, task, hc, 'final');
       if (pending(result.task)) ids.push(task.id);
     }
   }

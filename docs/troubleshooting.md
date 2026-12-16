@@ -121,11 +121,12 @@ loss. An uncaptured reply can scroll out of reach.
 
 Read the assignment's `error` and `next` in `status --json`.
 A missing Reviewer report requires the exact assigned report and UUID.
-Check **Live (Core)** in plain `status` before reading any terminal output.
+Check **Live (Core)** in `status --details` before reading any terminal output.
 An idle terminal alone cannot establish success.
 
 | Diagnostic | Safe recovery |
 | --- | --- |
+| `cliError: true` | Check the original worker tab for quota, connectivity or another CLI error. Pause retries. Once the worker can continue, collect the same UUID with `dsq dispatch --session feature-search --status <uuid>`. A live error alone cannot release the slot or prove failure. |
 | `cliBlocked: true` in a dispatch response | Check the role and slot. Core saw a blocked CLI, possibly for a reason unrelated to permissions. Use existing evidence or allowed tools first. Keep the original UUID. Offline status cannot see live prompts. |
 | Completed review with changed inputs | Check `delivery.reports[].integrity`. A receipt can arrive after the dispatch, approval snapshot, documents or evidence changed. Recover trusted inputs, repeat affected checks and use a new review round and path. Never overwrite a sealed file. |
 | `gone` or `reused_address` | Recovery returns immediately. Verify what happened to the original work. Never read or kill a replacement terminal. |

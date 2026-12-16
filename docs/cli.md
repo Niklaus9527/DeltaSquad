@@ -31,6 +31,10 @@ session unchanged. Without a terminal, bare `dsq` prints help and exits 1.
 | Check offline | `dsq status feature-search --local` | Shows the session directory and a local summary without contacting Core. |
 | Inspect structured evidence | `dsq status feature-search --json` | Returns local status as JSON, including the current candidate and blockers when available. |
 
+Inside a managed Advisor, plain `status` for its own session shows the saved
+summary without opening a Core connection. Use `--details` for live diagnostics.
+In a regular terminal, plain `status` includes live roles as usual.
+
 Without a name, `dsq resume` offers a picker. In scripts it requires a name.
 To end a task, [choose which roles to stop](#stop-a-task).
 If a session lacks `runtime.json`, see [Recover a session without runtime
@@ -303,7 +307,10 @@ to collect immediately, or add `--timeout <seconds>` to wait for the reply.
 Recovery needs no role and never sends another assignment. It checks saved
 receipts first. A missing or reused terminal ends the wait immediately,
 even with `--timeout`. The assignment stays reserved without a final receipt.
-Inspect the returned JSON `state` before acting on the result. A timed
+Inspect the returned JSON `state` before acting on the result. Two consecutive
+live `error` observations end a timed wait early with `cliError: true`.
+An immediate or final read can show this hint after one observation.
+It does not identify the cause or release the assignment. A timed
 wait continues through a CLI prompt. An immediate status check or expired
 wait can return `cliBlocked: true`. If sending failed while the CLI was
 blocked, check `--status` with the original UUID before deciding how to

@@ -38,7 +38,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.12.1');
+  .version('0.12.2');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -515,7 +515,10 @@ program.command('status [session]')
         const running = readRuntime(session)?.execution?.version ?? 'unbound';
         console.log(escapeTerminalText(`DSQ running: ${running} · installed: ${installedVersion()}`));
       }
-      if (options.local) continue;
+      // A routine progress check in the Advisor sandbox needs no Core socket.
+      const ownSummary = !options.all && !options.details && process.env.DELTASQUAD_ROLE === 'advisor'
+        && process.env.DELTASQUAD_SESSION_DIR === session.dir;
+      if (options.local || ownSummary) continue;
       const live = await probeLiveRoles(session, true);
       console.log('Live (Core)\n' + live.lines.join('\n'));
       if (live.mismatch) throw new Error('Core identity mismatch. Connect to the original Core.');

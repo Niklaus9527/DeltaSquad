@@ -150,9 +150,13 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   writeFileSync(worker, `require('node:readline').createInterface({ input: process.stdin, terminal: false }).on('line', text => {
     const { assignment_id, role, slot } = JSON.parse(text);
     const receipt = JSON.stringify({ assignment_id, role, slot, status: 'completed' });
-    process.stdout.write('\\x1b]7501;state=blocked:app=dsq-test\\x1b\\\\');
+    const activity = state => process.stdout.write('\\x1b]7501;state=' + state + ':app=dsq-test\\x1b\\\\');
+    const signal = name => require('node:fs').existsSync(require('node:path').join(__dirname, name));
+    activity('error');
+    let blocked = false;
     const pending = setInterval(() => {
-      if (!require('node:fs').existsSync(require('node:path').join(__dirname, 'continue'))) return;
+      if (!blocked && signal('resume')) { blocked = true; activity('blocked'); }
+      if (!signal('continue')) return;
       clearInterval(pending);
       console.log('• DSQ_RESULT ' + receipt.replace('-', '-\\n  '));
     }, 50);
@@ -179,6 +183,11 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   assert.deepEqual(assignment.scope, [join(plan.workspace, 'change.ts')]);
   assert.equal(assignment.state, 'intent');
   const saved = async () => (await listRuntime(session, client))!.assignments[assignment.id];
+  const interrupted = await recoverAssignment(session, assignment.id, client, 15000);
+  assert.equal(interrupted.cliError, true);
+  assert.equal(interrupted.state, 'dispatch_unknown');
+  assert.ok(!('cliError' in (await saved())));
+  writeFileSync(join(scratch, 'resume'), '');
   const beforeWait = await saved();
   const deadline = Date.now() + 10000;
   while ((await client.getTerminal(drifted.address)).status !== 'blocked') {

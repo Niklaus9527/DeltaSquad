@@ -870,6 +870,26 @@ test('model preflight probes cold launches but skips verified live workers and r
   } finally { f.clean(); }
 });
 
+test('Advisor progress stays local for its own session unless live details are requested', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const summary = f.ok('status', 'task', '--local').stdout;
+  assert.match(f.ok('status', 'task').stdout, /Live \(Core\)/);
+  f.env.DELTASQUAD_ROLE = 'advisor';
+  f.env.DELTASQUAD_SESSION_DIR = dir;
+  const before = f.calls().length;
+  assert.equal(f.ok('status', 'task').stdout, summary);
+  assert.equal(f.ok('status').stdout, summary);
+  assert.ok(JSON.parse(f.ok('status', 'task', '--json').stdout).approvals);
+  f.ok('status', 'task', '--local', '--details');
+  assert.equal(f.calls().length, before);
+  assert.match(f.ok('status', 'task', '--details').stdout, /Live \(Core\)/);
+  f.env.DELTASQUAD_SESSION_DIR = path.join(dir, 'other');
+  assert.match(f.ok('status', 'task').stdout, /Live \(Core\)/);
+});
+
 test('M1/M4/M5: only existing progress gets the offline and live Advisor brief on non-TTY attach and resume', t => {
   const f = fixture();
   t.after(f.clean);
