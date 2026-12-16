@@ -9,13 +9,14 @@ import { tmpdir } from 'node:os';
 import { atomicWriteJson, writeGlobalConfig } from '../src/config.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { sha256 } from '../src/shared/hash.js';
+import { isUuid } from '../src/shared/validation.js';
 import { resolveCommand } from '../src/hc.js';
 import { newRuntime, persistRuntime } from '../src/session/runtime.js';
 import { initSession } from '../src/session/store.js';
 import { approvedPlan, confirmApproval, nodeTest, parsePlan, planTemplate, requestApproval, type Plan } from '../src/control/approvals.js';
 import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewBasis } from '../src/control/evidence.js';
 import { testCounts } from '../src/control/executor.js';
-import { hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
+import { captureAndVerify, hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
 import { localStatus } from '../src/control/commands.js';
 
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
@@ -56,20 +57,152 @@ function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?:
   const status = () => deliveryStatus(s, approval);
   // The child must use the same private state root and workspace as initSession.
   // In particular, Windows can inherit the host's LOCALAPPDATA at process launch.
-  const verify = (flag: string, ...args: string[]) => ({
-    args: [cli, 'verify', '--session', s.sessionId, '--dir', s.workspace, flag, ...args],
+  const command = (name: string, ...args: string[]) => ({
+    args: [cli, name, '--session', s.sessionId, '--dir', s.workspace, ...args],
     options: { env, cwd: project, shell: false as const, encoding: 'utf8' as const, timeout: 5000 },
   });
-  return { s, runtime, plan, check, source, write, read, run, approval, candidate, status, observer, verify };
+  const verify = (...args: string[]) => command('verify', ...args);
+  const events = () => readFileSync(path.join(s.dir, 'events.jsonl'), 'utf8').trimEnd().split('\n')
+    .map(row => JSON.parse(row)).filter(event => event.type.startsWith('verification'));
+  return { s, runtime, plan, check, source, write, read, run, approval, candidate, status, observer, verify, command, events };
 }
 
 const cli = path.resolve(import.meta.dirname, '../src/cli.js');
+
+test('only an effective plan decision suggests a fresh assignment UUID without reserving it', t => {
+  const f = fixture(t);
+  const wait = (id: string, code = 0) => {
+    const { args, options } = f.command('request-approval', '--wait', '--json', '--request', id);
+    const result = spawnSync(process.execPath, args, options);
+    assert.equal(result.status, code, result.stderr);
+    return JSON.parse(result.stdout).nextAssignmentId;
+  };
+  assert.ok(isUuid(wait(f.approval.id)));
+  const first = confirmApproval(f.s, requestApproval(f.s, 1).id);
+  assert.equal(wait(first.id), undefined);
+  const plan = confirmApproval(f.s, requestApproval(f.s, 2).id);
+  assert.ok(isUuid(wait(plan.id)));
+  assert.equal(wait(f.approval.id, 1), undefined);
+  assert.deepEqual(f.read('runtime.json').assignments, {});
+});
+
+const isolated = { id: 'unit', action: nodeTest.action, command: nodeTest.command };
+const external = { id: 'audit', command: 'manual audit' };
+for (const checks of [[local('build')], [external], [isolated, external], [isolated, { ...external, optional: true }]]) {
+  test('candidate --verify rejects ' + checks.map(row => row.id).join('+') + (checks.length > 1 && 'optional' in checks[1] ? ' optional' : ''), async t => {
+    const f = fixture(t, '', checks);
+    writeFileSync(f.source, 'changed');
+    await assert.rejects(captureAndVerify(f.s), /single isolated node-test/);
+    assert.equal(f.read('evidence/index.json').candidates.length, 1);
+    assert.equal(existsSync(path.join(f.s.dir, 'control/verification.json')), false);
+  });
+}
+
+test('combined verification rejects scope or Git drift, outstanding work and pending decisions before capture', async t => {
+  const f = fixture(t);
+  const outside = path.join(f.s.workspace, 'outside.cjs');
+  writeFileSync(outside, 'outside');
+  await assert.rejects(captureAndVerify(f.s), /outside approved scope/);
+  rmSync(outside);
+  const head = path.join(f.s.workspace, '.git', 'HEAD');
+  const original = readFileSync(head);
+  writeFileSync(head, 'ref: refs/heads/dsq-verification-other\n');
+  await assert.rejects(captureAndVerify(f.s), /Git HEAD/);
+  writeFileSync(head, original);
+  f.write('runtime.json', JSON.stringify({ ...f.runtime, assignments: { review: { state: 'intent', role: 'reviewer' } } }));
+  await assert.rejects(captureAndVerify(f.s), /outstanding assignment/);
+  persistRuntime(f.s, f.runtime);
+  requestApproval(f.s, 'lightweight');
+  await assert.rejects(captureAndVerify(f.s), /existing approval/);
+  assert.equal(f.read('evidence/index.json').candidates.length, 1);
+  assert.equal(existsSync(path.join(f.s.dir, 'control/verification.json')), false);
+});
+
+test('combined verification rechecks approvals after enqueue without starting a check or prompting', async t => {
+  const f = fixture(t);
+  const queued = await requestVerification(f.s, f.candidate.id, false, true);
+  requestApproval(f.s, 'lightweight');
+  await f.run();
+  const result = f.read('control/verification.json');
+  assert.equal(result.id, queued.id);
+  assert.equal(result.status, 'blocked');
+  assert.match(result.details, /existing approval/);
+  assert.deepEqual(f.events().map(event => event.type), ['verification_queued', 'verification']);
+  assert.equal(f.events().at(-1).durationMs, undefined);
+  assert.equal(f.read('evidence/index.json').results.length, 0);
+});
+
+if (process.platform === 'darwin') test('combining cannot replay an unknown run or a declined retry', async t => {
+  const f = fixture(t);
+  const queued = await requestVerification(f.s, f.candidate.id);
+  const file = 'control/verification.json';
+  f.write(file, JSON.stringify({ ...queued, status: 'running', owner: 0 }));
+  const unknown = await captureAndVerify(f.s);
+  assert.equal(unknown.verification.id, queued.id);
+  assert.equal(unknown.verification.status, 'unknown');
+  assert.equal(unknown.nextAssignmentId, undefined);
+  await requestVerification(f.s, f.candidate.id, true);
+  await assert.rejects(captureAndVerify(f.s), /original verification/);
+  await f.run(async () => 'revise');
+  const refused = await captureAndVerify(f.s);
+  assert.equal(refused.verification.status, 'declined');
+  assert.equal(refused.nextAssignmentId, undefined);
+  assert.equal(f.read('evidence/index.json').results.length, 0);
+  assert.equal(f.events().some(event => event.type === 'verification_started'), false);
+});
+
+if (process.platform === 'darwin') for (const status of ['passed', 'failed'] as const) {
+  test('candidate --verify runs one isolated check and collects the same ' + status + ' result on replay', async t => {
+    const f = fixture(t);
+    writeFileSync(f.source, "require('node:test')('example', () => {" + (status === 'failed' ? "throw Error('expected')" : '') + '});');
+    const { args, options } = f.command('candidate', '--verify');
+    const file = 'control/verification.json';
+    const output = await new Promise<string>((resolve, reject) => {
+      const poll = setInterval(() => {
+        if (!existsSync(path.join(f.s.dir, file))) return;
+        clearInterval(poll);
+        f.run().catch(reject);
+      }, 20);
+      execFile(process.execPath, args, { ...options, timeout: 20000 }, (error, stdout, stderr) => {
+        clearInterval(poll);
+        if ((error?.code ?? 0) === (status === 'passed' ? 0 : 1) && stdout) resolve(stdout);
+        else reject(new Error(stderr || stdout || String(error)));
+      });
+    });
+    const { candidateId, changed, verification, nextAssignmentId } = JSON.parse(output);
+    assert.notEqual(candidateId, f.candidate.id);
+    assert.deepEqual(changed, [path.basename(f.source)]);
+    assert.equal(verification.status, status, JSON.stringify(f.read(file)));
+    assert.equal(verification.details[status], 1);
+    assert.equal(verification.details.digest, sha256(readFileSync(path.join(f.s.dir, verification.details.output))));
+    assert.ok(isUuid(nextAssignmentId));
+    assert.deepEqual((await captureAndVerify(f.s)).verification, verification);
+    assert.equal(f.read('evidence/index.json').results.length, 1);
+    const events = f.events();
+    assert.deepEqual(events.map(event => event.type), ['verification_queued', 'verification_started', 'verification']);
+    assert.ok(events.every(event => event.id === verification.id && event.candidate === candidateId && !('details' in event)));
+    assert.ok(events[1].queueMs >= 0 && events[2].durationMs >= 0);
+    assert.equal(f.status().ready, false);
+    f.write(verification.details.output, 'stale');
+    const changedLog = await captureAndVerify(f.s);
+    assert.equal(changedLog.verification.status, 'output changed');
+    assert.equal(changedLog.verification.details, undefined);
+    assert.equal(changedLog.nextAssignmentId, undefined);
+    assert.equal(f.events().length, 3);
+  });
+}
 
 test('verify reports an undelivered request immediately when no writable view can claim it', async t => {
   const f = fixture(t);
   f.runtime.writer!.revoked = true;
   persistRuntime(f.s, f.runtime);
   assert.equal((await requestVerification(f.s, f.candidate.id)).status, 'undelivered');
+  if (process.platform === 'darwin') {
+    const result = await captureAndVerify(f.s);
+    assert.equal(result.verification.status, 'undelivered');
+    assert.equal(result.verification.id, undefined);
+    assert.equal(result.nextAssignmentId, undefined);
+  }
   delete f.runtime.writer;
   persistRuntime(f.s, f.runtime);
   const { args, options } = f.verify('--preflight');
@@ -302,6 +435,14 @@ test('a missing verifier leaves an unknown result and needs positive confirmatio
   assert.equal(orphaned.decisionRequested, undefined);
   await f.run();
   assert.equal(f.read(file).id, request.id);
+  const retry = await requestVerification(f.s, f.candidate.id, true);
+  f.write(file, JSON.stringify({ ...retry, until: 1 }));
+  for (const combined of [true, undefined] as const) {
+    await assert.rejects(requestVerification(f.s, f.candidate.id, false, combined), /--retry/);
+  }
+  if (process.platform === 'darwin') await assert.rejects(captureAndVerify(f.s), /--retry/);
+  assert.equal(f.read(file).id, retry.id);
+  assert.match(localStatus(f.s).next, /--retry/);
   await requestVerification(f.s, f.candidate.id, true);
   let asked = false;
   await f.run(async () => { asked = true; return 'revise'; });
@@ -387,6 +528,20 @@ test('a reported-only plan never promises a runnable check', async t => {
 });
 
 if (process.platform !== 'win32') {
+  test('missing diagnostic writes cannot cancel a queued check or change its recorded result', async t => {
+    const f = fixture(t, '', [local('unit', false, 'small.test.cjs')]);
+    const log = path.join(f.s.dir, 'events.jsonl');
+    rmSync(log);
+    mkdirSync(log);
+    const queued = await requestVerification(f.s, f.candidate.id);
+    assert.equal(queued.status, 'waiting');
+    await f.run(async () => 'accept');
+    const result = f.read('control/verification.json');
+    assert.equal(result.id, queued.id);
+    assert.equal(result.status, 'passed');
+    assert.equal(f.status().checks[0].status, 'passed');
+  });
+
   test('local preflight separates batch trust from required external reports without exposing PATH', async t => {
     const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit' }, { id: 'extra', command: 'sample', optional: true }]);
     await requestVerification(f.s);

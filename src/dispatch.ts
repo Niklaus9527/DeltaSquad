@@ -116,9 +116,9 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
   const encode = (files?: string[]) => JSON.stringify({
     assignment_id: id, role, slot, handoff: dispatchPath(id), source, digest: hash,
     ...documents, files, candidateId: candidate?.id, round, lens, report,
-    instruction: evidence || files
-      ? 'Paths from DELTASQUAD_SESSION_DIR. DSQ verifies SHA-256. Emit DSQ_RESULT JSON.'
-      : 'Paths from DELTASQUAD_SESSION_DIR. Verify SHA-256. Emit DSQ_RESULT JSON.',
+    instruction: evidence
+      ? 'DELTASQUAD_SESSION_DIR. DSQ verifies SHA-256. Submit final report. DSQ_RESULT.'
+      : `Paths from DELTASQUAD_SESSION_DIR. ${files ? 'DSQ verifies' : 'Verify'} SHA-256. Emit DSQ_RESULT JSON.`,
   });
   // Bind the complete write scope before edits. A large assignment keeps the
   // original pre-edit hash check rather than sending a partial file list.

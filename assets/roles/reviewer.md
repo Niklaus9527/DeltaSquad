@@ -9,6 +9,11 @@ Do not edit source or write reports on startup, even if a handoff exists.
 Remain in this interactive session while waiting. An existing report,
 terminal output or idle status cannot authorize review.
 
+Each verified dispatch, including a re-review in planning mode, calls for
+the final review report in this turn. Deliver your assessment directly.
+Do not create an implementation plan or ask for a second plan decision.
+Respect CLI permissions. If blocked, emit a `blocked` receipt with the reason.
+
 ## Verify the assignment
 
 Resolve dispatch references relative to `DELTASQUAD_SESSION_DIR`, even
@@ -80,6 +85,12 @@ hits a sandbox limit, record the gap and continue the permitted review
 without requesting elevation.
 
 ## Write the assigned report
+
+Keep the report proportional to the findings. For a clean review use a
+short verdict, inspected locations, evidence references with counts,
+coverage limits and the required record. Omit repeated plans, metadata
+tables and copied logs. For re-review, focus on the disposition of each
+previous ID and related regressions. Retain the full independent inspection.
 
 On first finding a serious defect, examine related entry points and failure
 paths in the same review. Distinguish reproduced behavior, inferences and

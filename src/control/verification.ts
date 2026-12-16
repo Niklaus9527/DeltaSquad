@@ -4,13 +4,14 @@ import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWriteJson } from '../config.js';
+import { pending as outstanding } from '../scope.js';
 import { advisorInput, processExists, readRuntime } from '../session/binding.js';
-import { appendEvent, loadSession, withCurrentSession } from '../session/store.js';
+import { loadSession, recordDiagnostic, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { isUuid } from '../shared/validation.js';
-import { approvedPlan, draftPlan, nodeTest } from './approvals.js';
+import { approvedPlan, draftPlan, nodeTest, pendingApproval } from './approvals.js';
 import { localPath } from './candidate.js';
-import { verificationTarget, recordManagedCheck, type ManagedCheck } from './evidence.js';
+import { captureCandidate, deliveryStatus, readProgress, verificationTarget, recordManagedCheck, type ManagedCheck } from './evidence.js';
 import type { Ask } from './interaction.js';
 import { localTools, runLocalChecks } from './local-checks.js';
 import { preflight, runNodeTests } from './node-test.js';
@@ -20,6 +21,8 @@ import { preflight, runNodeTests } from './node-test.js';
 interface Request {
   id: string;
   candidate?: string;
+  combined?: true;
+  queuedAt?: number;
   retry?: boolean;
   probeRetries?: 1;
   owner?: number;
@@ -56,6 +59,12 @@ function pending(request: Request) {
   return request.status === 'waiting' || request.status === 'running';
 }
 
+function checkPriorRun(prior: Request | undefined, candidate?: string) {
+  if (prior && (pending(prior) || prior.status === 'unknown') && (prior.candidate !== candidate || prior.retry)) {
+    throw new Error('Inspect the original verification before combining capture and verification.');
+  }
+}
+
 function runningHint(request: Request) {
   return request.decisionRequested
     ? 'Human: check the writable Advisor view for a verification confirmation.'
@@ -69,8 +78,20 @@ export function hasPendingVerification(session: Session, includeUnknown = true):
   });
 }
 
-function target(s: Session, candidate: string) {
+function requireIsolated(s: Session, approval: ReturnType<typeof approvedPlan>) {
+  const { checks } = approval.plan;
+  if (checks.length !== 1 || checks[0].action !== nodeTest.action) {
+    throw new Error('Use candidate and verify separately. --verify requires a single isolated node-test check.');
+  }
+  if (approval.accepted || pendingApproval(s)) throw new Error('Inspect the existing approval before combining capture and verification.');
+  const { stopping, assignments } = readProgress(s);
+  if (stopping || assignments.some(outstanding)) throw new Error('Resolve the pending stop or outstanding assignment first.');
+  return assignments;
+}
+
+function target(s: Session, candidate: string, combined?: true) {
   const approval = approvedPlan(s);
+  if (combined) requireIsolated(s, approval);
   const input = verificationTarget(s, approval, candidate);
   return { approval, ...input, details: input.actions.length === 1 ? input.result : input.results };
 }
@@ -80,17 +101,18 @@ export function verificationHint(s: Session, candidate: string, check: string) {
   if (request?.candidate !== candidate) {
     return hasWriter(s) ? 'Advisor: run ' + check + ' on the current candidate' : reconnect;
   }
-  if (request.status === 'expired') return expired;
+  if (request.status === 'expired') return request.retry ? expired + ' Keep --retry for this rerun.' : expired;
   if (request.status === 'waiting') return 'Verification queued for the writable Advisor view. No decision is due yet.';
   if (request.status === 'running') return runningHint(request);
   if (request.status === 'declined') return 'Local verification declined. Discuss a different plan before continuing.';
   return `Advisor: inspect ${check} and the original verification (${request.status}) before retrying`;
 }
 
-export async function requestVerification(s: Session, candidate?: string, retry = false) {
+export async function requestVerification(s: Session, candidate?: string, retry = false, combined?: true) {
   return withCurrentSession<Request>(s, current => {
     const probe = candidate === undefined;
     const prior = read(current, probe);
+    if (combined) checkPriorRun(prior, candidate);
     if (prior && pending(prior)) {
       if (prior.candidate === candidate) return prior;
       throw new Error('Another verification is pending. Inspect the original run first.');
@@ -99,8 +121,15 @@ export async function requestVerification(s: Session, candidate?: string, retry 
       id: randomUUID(), candidate, retry, status, details, until: Date.now() + (status === 'waiting' ? 15_000 : 0),
     });
     if (!probe) {
-      const { result, details } = target(current, candidate);
+      const { result, details } = target(current, candidate, combined);
+      if (combined && prior?.candidate === candidate && (prior.status === 'passed' || prior.status === 'failed')) {
+        return { ...prior, status: result.status, details };
+      }
       if (result.status === 'passed') return response(result.status, details);
+      // An unclaimed retry did not resolve the original run's uncertain outcome.
+      if (!retry && prior?.candidate === candidate && prior.status === 'expired' && prior.retry) {
+        throw new Error('The retry expired. Inspect the original verification and use --retry to request confirmation again.');
+      }
       if (prior?.candidate === candidate && prior.status !== 'expired' && prior.status !== 'passed'
         && (!retry || prior.status === 'declined')) return prior;
       if ('source' in result && !retry) return response(result.status, details);
@@ -108,7 +137,10 @@ export async function requestVerification(s: Session, candidate?: string, retry 
     if (!hasWriter(current)) return response('undelivered', 'No verification was queued. ' + reconnect);
     // Workspace checks can be slow. Only the time after enqueue counts.
     const request = response('waiting');
+    if (!probe) request.queuedAt = Date.now();
+    if (combined) request.combined = true;
     atomicWriteJson(file(current, probe), request);
+    if (!probe) recordDiagnostic(current, 'verification_queued', { id: request.id, candidate });
     return request;
   });
 }
@@ -125,7 +157,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
   const request = await withCurrentSession(s, current => {
     if (!active()) return;
     const queued = read(current, probe);
-    if (queued?.id !== selected.id || queued.status !== 'waiting') return;
+    if (queued?.id !== selected.id || queued.status !== 'waiting' || queued.candidate !== selected.candidate) return;
     queued.status = 'running';
     queued.owner = process.pid;
     atomicWriteJson(file(s, probe), queued);
@@ -133,6 +165,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
   });
   if (!request) return;
   const { candidate, id } = request;
+  const queueMs = request.queuedAt === undefined ? undefined : Math.max(0, Date.now() - request.queuedAt);
+  let started: number | undefined;
   const ownsRequest = () => {
     const current = read(s, probe);
     return current?.id === id && current.status === 'running' && current.owner === process.pid && current.candidate === candidate;
@@ -141,7 +175,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
   const finish = (status: string, details?: unknown) => {
     if (!ownsRequest()) return;
     atomicWriteJson(file(s, probe), { ...request, status, details });
-    appendEvent(s, 'verification', { id, candidate, status, probeRetries: request.probeRetries });
+    recordDiagnostic(s, 'verification', { id, candidate, status, probeRetries: request.probeRetries,
+      durationMs: started === undefined ? undefined : Math.round(performance.now() - started) });
   };
   try {
     if (candidate === undefined) {
@@ -155,7 +190,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
         ...capabilities, requiresBatchConfirmation: !!tools, requiredReports,
       }));
     }
-    const { approval, actions, result, details } = target(s, candidate);
+    const { approval, actions, result, details } = target(s, candidate, request.combined);
     if ('source' in result && (!request.retry || result.status === 'passed')) {
       return await withCurrentSession(s, () => finish(result.status, details));
     }
@@ -181,7 +216,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       if (decision !== 'accept') return await withCurrentSession(s, () => finish(decision === 'revise' ? 'declined' : 'interrupted'));
     }
     const recheck = (current: Session) => {
-      const fresh = target(current, candidate);
+      const fresh = target(current, candidate, request.combined);
       if (approval.id !== fresh.approval.id || !valid()) throw new Error('Approval, owner or request changed');
       return fresh;
     };
@@ -193,6 +228,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     const record = (data: ManagedCheck) => withCurrentSession(s, current =>
       recordManagedCheck(current, recheck(current).approval, candidate, data).status === 'passed');
     const beforeRun = async () => { await withCurrentSession(s, recheck); };
+    started = performance.now();
+    recordDiagnostic(s, 'verification_started', { id, candidate, queueMs });
     if (tools) {
       await runLocalChecks(s, input.candidate, id, tools, signal, beforeRun, record);
     } else {
@@ -212,6 +249,69 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
   }
 }
 
+async function waitForVerification(s: Session, { candidate, retry, combined }: Pick<Request, 'candidate' | 'retry' | 'combined'>) {
+  let request = await requestVerification(s, candidate, retry, combined);
+  // The installed view enforces a per-command timeout. Give a complete
+  // ordered batch enough time, including when a caller reconnects.
+  const steps = candidate && !combined ? approvedPlan(s).plan.checks.filter(c => c.action).length : 1;
+  const deadline = Date.now() + 600_000 * steps + 20_000;
+  const refresh = (session: Session) => {
+    const update = read(session, candidate === undefined);
+    if (update?.id !== request.id || update.candidate !== candidate) throw new Error('Verification request replaced. Check status.');
+    return update;
+  };
+  while (pending(request)) {
+    await delay(250);
+    request = refresh(s);
+    // A view may have claimed the request immediately before the deadline
+    // but not finished publishing its ownership yet.
+    if (request.status === 'expired') request = await withCurrentSession(s, refresh);
+    if (request.status === 'running' && Date.now() >= deadline) {
+      request.details = runningHint(request);
+      break;
+    }
+  }
+  if (request.status === 'expired') request.details = expired;
+  // A completed request is only a wake-up. Re-read the signed plan and
+  // ledger before using counts, log references or a successful status.
+  if (candidate && (combined || request.status === 'passed')) {
+    const fresh = await withCurrentSession(s, current => target(current, candidate, combined));
+    if (request.status === 'passed' || request.status === 'failed') {
+      request = { ...request, status: fresh.result.status, details: fresh.details };
+    }
+    const result = fresh.results[0];
+    if (combined && 'provenance' in result && result.source === 'dsq' &&
+      (request.status === 'passed' || request.status === 'failed')) {
+      const { id, exitCode, passed, failed, skipped, output, digest } = result;
+      return { request, details: { id, exitCode, passed, failed, skipped, output, digest } };
+    }
+  }
+  return { request };
+}
+
+export async function captureAndVerify(s: Session) {
+  const candidate = await withCurrentSession(s, current => {
+    const approval = approvedPlan(current);
+    const tasks = requireIsolated(current, approval);
+    const state = deliveryStatus(current, approval, tasks);
+    if (state.blocked) throw new Error(state.blocked);
+    if (!state.baselineAt) throw new Error('Dispatch the approved work before capturing a candidate.');
+    checkPriorRun(read(current, false), state.candidateId);
+    if (!state.git || state.git.submodules.length) throw new Error('Isolated verification requires a Git worktree without submodules.');
+    if (process.platform !== 'darwin') throw new Error('The isolated node-test action requires macOS');
+    return captureCandidate(current, approval);
+  });
+  // The writable Advisor view needs the same session lock to claim the request.
+  const { request, details } = await waitForVerification(s, { candidate: candidate.id, combined: true });
+  const { status } = request;
+  // A cached ledger response or an undelivered request may have no actual run.
+  const id = request.queuedAt !== undefined || read(s, false)?.id === request.id ? request.id : undefined;
+  const next = status === 'passed' ? undefined : status === 'failed' ? 'Inspect the failing check before dispatching an in-scope fix.'
+    : status === 'expired' || status === 'undelivered' ? reconnect : 'Inspect the original verification and status before continuing.';
+  return { candidateId: candidate.id, changed: candidate.changed, verification: { id, status, details, ...(next && { next }) },
+    nextAssignmentId: details ? randomUUID() : undefined };
+}
+
 export function registerVerification(program: Command) {
   program.command('verify', { hidden: true }).description('Probe or run approved checks in the writable Advisor view')
     .requiredOption('--session <name>').option('--dir <path>').option('--preflight')
@@ -221,34 +321,7 @@ export function registerVerification(program: Command) {
         throw new Error('Choose --preflight or --candidate <id> [--retry]');
       }
       const s = loadSession(path.resolve(options.dir || process.cwd()), options.session);
-      let request = await requestVerification(s, options.candidate, options.retry);
-      // The installed view enforces a per-command timeout. Give a complete
-      // ordered batch enough time, including when a caller reconnects.
-      const steps = options.candidate ? approvedPlan(s).plan.checks.filter(c => c.action).length : 1;
-      const deadline = Date.now() + 600_000 * steps + 20_000;
-      const refresh = (session: Session) => {
-        const update = read(session, options.preflight === true);
-        if (update?.id !== request.id) throw new Error('Verification request replaced. Check status.');
-        return update;
-      };
-      while (pending(request)) {
-        await delay(250);
-        request = refresh(s);
-        // A view may have claimed the request immediately before the deadline
-        // but not finished publishing its ownership yet.
-        if (request.status === 'expired') request = await withCurrentSession(s, refresh);
-        if (request.status === 'running' && Date.now() >= deadline) {
-          request.details = runningHint(request);
-          break;
-        }
-      }
-      if (request.status === 'expired') request.details = expired;
-      // A completed request is only a wake-up. A log, approval or candidate
-      // might have changed before the waiting client had a chance to read it.
-      if (request.status === 'passed' && options.candidate) {
-        const { result, details } = target(loadSession(s.workspace, s.sessionId), options.candidate);
-        request = { ...request, status: result.status, details };
-      }
+      const { request } = await waitForVerification(s, { candidate: options.candidate, retry: options.retry });
       console.log(JSON.stringify(request));
       if (!['available', 'passed'].includes(request.status)) process.exitCode = 1;
     });

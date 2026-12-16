@@ -9,9 +9,9 @@ import { dispatchScope, prepareDispatch, readHandoff } from './dispatch.js';
 import { handoffPath } from './shared/assignment-paths.js';
 import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
-import { appendEvent, isLive } from './session/store.js';
+import { isLive, recordDiagnostic } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider, workerInputActive } from './session/runtime.js';
-import { collectTaskReceipt, reconcileRole, resolveRole } from './session/providers.js';
+import { collectTaskReceipt, reconcileRole, resolveRole, type ReceiptClock } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
 import type { AttachOptions, DispatchResult, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
 
@@ -85,6 +85,8 @@ function existingTask(runtime: Runtime, handoff: ReturnType<typeof readHandoff>)
 
 export async function dispatchAssignment(session: Session, role: RoleId, slot: number, options: DispatchOptions,
   hc: RuntimeHc = new HcClient(options.env)): Promise<DispatchResult> {
+  const clock: ReceiptClock = { source: 'dispatch', started: performance.now() };
+  const enteredAt = new Date().toISOString();
   if (role === 'advisor') throw new Error('Advisor cannot receive worker dispatch');
   const key = providerKey(role, slot);
   const handoff = readHandoff(session, role, slot);
@@ -138,6 +140,10 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const task = await (role === 'builder' ? reserveWorkspace(session, workspace, reserve) : reserve());
   if (!task) return recoverAssignment(session, id, hc, timeout);
 
+  // Only the reservation winner records entry, including the time spent acquiring it.
+  const event = (type: string, detail: Record<string, unknown>) =>
+    recordDiagnostic(session, type, { assignment_id: id, role, slot, ...detail });
+  event('dispatch_start', { enteredAt });
   let deadline = 0;
   try {
     // A matching live generation has already launched. A catalog query only informs a new launch.
@@ -173,11 +179,24 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       assignment.provider = { ...record };
       return assignment;
     });
-    deadline = performance.now() + timeout;
+    // View synchronization overlaps the send. Another reader may collect the receipt first.
+    const send = async () => {
+      event('dispatch_send_start', { prepareMs: Math.round(performance.now() - clock.started) });
+      const sending = performance.now();
+      deadline = sending + timeout;
+      let outcome = 'error';
+      try {
+        const result = await hc.sendAssignment(provider.address, task.message);
+        outcome = result.ok ? 'ack' : 'no_ack';
+        return result;
+      } finally {
+        event('dispatch_send_end', { outcome, sendMs: Math.round(performance.now() - sending) });
+      }
+    };
     const [sent] = await Promise.all([
-      hc.sendAssignment(provider.address, task.message),
+      send(),
       'viewerArgv' in options && syncSessionViews(session, { ...options, reopenRole: key }, hc)
-        .catch(error => appendEvent(session, 'view_failed', { role, slot, message: String(error) })),
+        .catch(error => event('view_failed', { message: String(error) })),
     ]);
     if (!sent.ok) throw new Error('Dispatch acknowledgement unavailable');
     if (options.noWait) return intent;
@@ -187,32 +206,35 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       if (assignment.state !== 'preparing' && assignment.state !== 'intent') return assignment;
       assignment.state = assignment.state === 'preparing' ? 'failed' : 'dispatch_unknown';
       assignment.error = String(error);
-      appendEvent(session, assignment.state, { assignment_id: id, role, slot, message: String(error) });
+      event(assignment.state, { message: String(error) });
       return assignment.state === 'dispatch_unknown' ? assignment : undefined;
     });
     if (!result) throw error;
     if (result.state !== 'dispatch_unknown') return result;
     if (options.noWait) throw error;
-    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now(), 'failed-send');
+    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now(), 'failed-send', clock);
     if (recovered.state === 'dispatch_unknown') {
       if (recovered.cliBlocked) throw new Error(`${String(error)}. ${key} is blocked. Check --status ${id} before any further dispatch.`);
       throw error;
     }
     return recovered;
   }
-  return recoverAssignment(session, id, hc, deadline - performance.now());
+  return recoverAssignment(session, id, hc, deadline - performance.now(), 'recover', clock);
 }
 
+// A later --status call has its own monotonic clock, never a duration since another process sent.
 export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0,
-  mode: 'recover' | 'failed-send' = 'recover'): Promise<DispatchResult> {
+  mode: 'recover' | 'failed-send' = 'recover',
+  clock: ReceiptClock = { source: 'recovery', started: performance.now() }): Promise<DispatchResult> {
   const deadline = performance.now() + timeoutMs;
   let interval = 1000;
   let useSignal = true;
+  let earlyRead = true;
   for (;;) {
     const final = performance.now() >= deadline;
     let task: DispatchResult | undefined;
     try {
-      const result = await readAssignment(session, id, hc, final);
+      const result = await readAssignment(session, id, hc, final, clock);
       task = result.task;
       // Core may have rejected delivery to an already blocked worker.
       // An explicit status wait can still collect a late receipt by UUID.
@@ -230,17 +252,21 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
       await hc.waitForOutput(task.provider.address, wait);
       useSignal = performance.now() - start >= 100;
     } else {
-      await delay(wait);
+      // A fast signal can precede the end of a receipt line. Give it one short
+      // reread, then keep normal backoff even if Core cannot wait for output.
+      const partial = !useSignal && earlyRead && !!task;
+      await delay(partial ? Math.min(wait, 500) : wait);
+      if (partial) earlyRead = false;
       useSignal = true;
     }
     interval = Math.min(5000, interval * 2);
   }
 }
 
-async function readAssignment(session: Session, id: string, hc: RuntimeHc, final: boolean) {
+async function readAssignment(session: Session, id: string, hc: RuntimeHc, final: boolean, clock: ReceiptClock) {
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');
   if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true };
-  return collectTaskReceipt(session, snapshot, prior, hc, final);
+  return collectTaskReceipt(session, snapshot, prior, hc, final, clock);
 }

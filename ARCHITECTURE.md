@@ -112,6 +112,13 @@ Some artifacts appear only after the corresponding operation. The event
 stream is a record of observations. Recovery also needs the runtime state,
 saved results and live Core identity.
 
+Join `dispatch_start`, `dispatch_send_start`, `dispatch_send_end` and
+`dispatch_result` by assignment UUID. Preparation includes worker startup.
+Sending can overlap view updates. A recovery duration covers only that call.
+Join `verification_queued`, `verification_started` and `verification` by request
+ID. Queue time ends at claim. Execution time starts after authorization and
+includes recording evidence. Missing timing data stays unknown.
+
 ## How sessions survive an update
 
 A normal global npm installation keeps a verified copy of each build under
@@ -362,6 +369,12 @@ The [writable view](src/control/verification.ts)
 resolves the checks from the approved plan and launches short-lived child
 processes independently of the Builder. No push or CI service is required.
 The coordinator retains any restrictions imposed by its own launch environment.
+
+For a plan with just `node-test`, `candidate --verify` captures the revision,
+releases the session lock and requests the existing verification service.
+It checks the approval, scope and outstanding work again before execution
+and reads the result from the evidence ledger. Retrying a check on unchanged
+code still needs confirmation, even if a previous retry expired unclaimed.
 
 | Execution mode | Authority and limits |
 | --- | --- |

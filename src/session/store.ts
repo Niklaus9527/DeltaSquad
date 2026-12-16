@@ -189,6 +189,12 @@ export async function listSessions(workspace = process.cwd(), env = process.env,
 export function appendEvent(session: Session, type: string, detail: Record<string, unknown> = {}): void {
   appendFileSync(path.join(session.dir, 'events.jsonl'), JSON.stringify({ ...detail, ts: new Date().toISOString(), type, sessionId: session.sessionId }) + '\n', { mode: 0o600 });
 }
+
+// Once work is reserved, a missing timing record must never change its outcome.
+export function recordDiagnostic(session: Session, type: string, detail: Record<string, unknown>) {
+  try { appendEvent(session, type, detail); } catch { /* diagnostics are best effort */ }
+}
+
 export function initSession(workspace: string, id?: string, overrides: RoleOverrides = {}, env = process.env): Session {
   const canonical = canonicalWorkspace(workspace);
   if (!existsSync(canonical) || !statSync(canonical).isDirectory()) {

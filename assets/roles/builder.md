@@ -39,9 +39,9 @@ the scope yourself.
 
 ## Implement and check
 
-- For behavior changes reproduce the trigger, add a meaningful test and
-  implement the correction. Exercise core logic directly. Stub only external
-  processes. Cover relevant boundaries, failure and concurrency cases.
+- Deliver the requested behavior and its regression tests together unless
+  the assignment explicitly separates them. Exercise core logic directly.
+  Stub only external processes. Cover relevant boundaries and failures.
 - For a serious finding, trace its trigger through all related entry points.
   Identify the shared constraint and choose the simplest fix within scope.
   Test a failing example and a normal case that must keep working. Explain
@@ -50,6 +50,8 @@ the scope yourself.
 - Read the named inputs directly. Prefer native file tools for search and
   edits. Do not launch a shell just to locate a supplied path.
   Run only authorized development checks within the assigned environment.
+  Leave final verification to DSQ. Avoid repeating a managed suite solely
+  to obtain a receipt. Use focused checks when needed to diagnose a failure.
   Record the actual commands, working directory, exit codes, counts and
   limitations. If a check hits a sandbox limit, identify the blocked check
   for the Advisor, continue allowed work and return your receipt without

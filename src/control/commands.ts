@@ -1,4 +1,5 @@
 import type { Command } from 'commander';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import path from 'node:path';
@@ -14,7 +15,7 @@ import {
   previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type ApprovalStatus, type Gate, type Plan,
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
-import { verificationHint } from './verification.js';
+import { captureAndVerify, verificationHint } from './verification.js';
 import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
 import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
@@ -181,7 +182,8 @@ async function requestDecision(opts: RequestOptions, invocation: string) {
   if (!approved) process.exitCode = 1;
   const fallback = status === 'timeout' || status === 'fallback' ? approve(id) : undefined;
   if (fallback) appendEvent(session, 'approval_fallback', { id, reason: status });
-  if (opts.json) return json({ id, gate: request.gate, status, approved, fallback });
+  if (opts.json) return json({ id, gate: request.gate, status, approved, fallback,
+    nextAssignmentId: approved && (request.gate === 2 || request.gate === 'lightweight') ? randomUUID() : undefined });
   console.log(clean(`${status} · ${id}` + (fallback ? '\nIn a separate terminal, run\n' + fallback : '')));
 }
 
@@ -209,7 +211,13 @@ export function registerControl(program: Command, invocation: string) {
       console.log('Approved ' + preview.gate + ' · ' + id);
     });
   command('candidate', 'Capture the current candidate before running checks')
-    .action(async (opts: Target) => json(await locked(opts, s => captureCandidate(s, approvedPlan(s)))));
+    .option('--verify', 'Continue with the single approved isolated Node check')
+    .action(async (opts: Target & { verify?: boolean }) => {
+      if (!opts.verify) return json(await locked(opts, s => captureCandidate(s, approvedPlan(s))));
+      const result = await captureAndVerify(current(opts));
+      if (result.verification.status !== 'passed') process.exitCode = 1;
+      json(result);
+    });
   command('record-checks', 'Record results and log digests without executing commands')
     .requiredOption('--file <relative-path>', 'JSON file relative to the session directory')
     .action(async (opts: Target & { file: string }) => json(await locked(opts, s => {

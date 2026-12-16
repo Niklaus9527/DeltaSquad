@@ -160,17 +160,18 @@ Unresolved Blocker and Major findings still need a disposition.
 
 ## Dispatch and recover a Builder
 
-The Builder works on the approved files. DeltaSquad sends each assignment
-once and waits for its receipt. If the wait times out, the Advisor can
+The Builder usually implements the change and its regression tests together.
+Split the work when the plan requires stages or independent owners.
+DeltaSquad sends each assignment once. If the wait times out, the Advisor can
 [recover the original assignment](troubleshooting.md#an-assignment-timed-out).
 
 <details>
 <summary>Inspect the Builder handoff, dispatch and recovery</summary>
 
-The Advisor prepares `handoffs/b1.md` for Builder slot 1. Use a fresh UUID for
-each new assignment. Generate one with
-`node -e "console.log(require('node:crypto').randomUUID())"`.
-The UUIDs below illustrate one run.
+The Advisor prepares `handoffs/b1.md` for Builder slot 1. Each new assignment
+needs a fresh UUID. The Advisor can take an unused `nextAssignmentId` from
+the plan decision, isolated check or review result, or generate a UUID.
+The suggestion grants no authority. Recovery always uses the original ID.
 
 ```text
 assignment_id: a4ae14fa-224a-41d7-8ae3-f373dd11d301
@@ -178,9 +179,8 @@ role: builder
 slot: 1
 files: ["src/search.ts", "tests/search.test.ts"]
 
-Check project rules and guidance for src/ and tests/ in DELTASQUAD_PROJECT_DIR.
 Combine both filters without changing sort order. Test clearing one filter
-after a zero-result search. Report the changes and any blockers.
+after a zero-result search. Stop if this requires a change to the search API.
 ```
 
 ```sh
@@ -263,7 +263,9 @@ required action in the plan's `checks` array.
 { "id": "unit", "action": "node-test", "command": "node --test --test-reporter=tap" }
 ```
 
-This fixed action runs automatically for each candidate. It uses a read-only
+When this is the only check, the Advisor can capture the revision and request
+the check in one call. The writable Advisor view still verifies the exact
+candidate against the approved plan. It uses a read-only
 copy, allows writes only to temporary storage and has no installed dependencies,
 network or socket access. On the first run for a candidate, if the isolation
 probe fails to start with `EAGAIN`, DeltaSquad retries the probe once before

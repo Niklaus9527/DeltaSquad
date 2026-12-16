@@ -1,4 +1,5 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { Command } from 'commander';
 import * as p from '@clack/prompts';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
@@ -37,7 +38,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.12.0');
+  .version('0.12.1');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -421,7 +422,9 @@ program.command('dispatch', { hidden: true })
       cli: options.cli as string | undefined, model: options.model as string | undefined,
       timeoutMs: timeout, noWait: options.wait === false, preflight: warnWorkerModel,
     }, hc);
-    console.log(JSON.stringify(assignment, diagnosticField, 2));
+    // Offer a fresh ID for a possible repair without reserving work or changing recovery.
+    const nextAssignmentId = assignment.role === 'reviewer' && assignment.state === 'completed' ? randomUUID() : undefined;
+    console.log(JSON.stringify({ ...assignment, nextAssignmentId }, diagnosticField, 2));
   });
 async function openViewer(sessionDir: string, id: string) {
   const session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8')) as Session;
