@@ -167,6 +167,30 @@ if (['models', 'debug models'].includes(args.join(' '))) {
   return { root, env, cli, workspace, run, ok, calls, start, terminals, stub, clean: () => rmSync(root, { recursive: true, force: true }) };
 }
 
+test('a GUI viewer ignores stale TUI state inherited independently of the launcher', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start();
+  const file = path.join(dir, 'runtime.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  const id = randomUUID(), provider = state.providers['advisor/1'];
+  const frontend = { kind: 'gui', endpoint: path.join(f.root, 'app'), container: 'space', caller: 'launcher' };
+  state.frontends.push(frontend);
+  state.views[id] = { role: 'advisor', slot: 1, provider, frontend,
+    target: { address: provider.address, instance: provider.instance, core: state.core, marker: 'dsq-' + id, observe: false } };
+  writeFileSync(file, JSON.stringify(state));
+  f.stub('herdr', `console.error(JSON.stringify({id:'cli:pane:get',error:{code:'pane_not_found'}}));process.exit(1);`);
+  f.stub('herdr-app', 'process.exit(1);');
+  Object.assign(f.env, { HERDR_ENV: '1', HERDR_SOCKET_PATH: path.join(f.root, 'closed.sock'),
+    HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1', HC_TERMINAL_ID: 'viewer' });
+  const before = f.calls().length;
+  const result = f.ok('_view', dir, id);
+  assert.match(result.stdout, /state=clear/);
+  assert.deepEqual(f.calls().slice(before).filter(args => args[0] === 'attach'), [['attach', provider.address]]);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).writer, undefined);
+});
+
 test('the project entry keeps non-interactive help and only advertises the eight user commands', t => {
   const f = fixture();
   t.after(f.clean);
@@ -1240,7 +1264,7 @@ for (const mode of ['terminal', 'echo-stdout', 'echo-stderr']) {
     const f = diagnosticFixture(t, mode);
     f.ok(...f.dispatch);
     f.stub('herdr', `console.log(JSON.stringify({result:{pane:{pane_id:'caller',workspace_id:'space',tab_id:'tab',terminal_id:'term'},
-      process_info:{foreground_processes:[{pid:process.ppid}]}}}))`);
+      process_info:{pane_id:'caller',foreground_processes:[{pid:process.ppid}]}}}))`);
     Object.assign(f.env, { HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'space', HERDR_PANE_ID: 'caller',
       HERDR_SOCKET_PATH: path.join(f.root, 'private.sock') });
     f.arm();

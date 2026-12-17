@@ -447,7 +447,10 @@ async function openViewer(sessionDir: string, id: string) {
   return withinSession(binding, async () => {
     const loaded = loadSession(session.workspace, session.sessionId);
     if (loaded.dir !== sessionDir) throw new Error('View session mismatch');
-    return viewAttachment(loaded, id, await readViewerTarget(sessionDir, id));
+    const { frontend, ...target } = await readViewerTarget(sessionDir, id);
+    // GUI tabs report through their own stdout and can inherit stale TUI
+    // variables from Core. TUI tabs must discover their own new pane.
+    return viewAttachment(loaded, id, target, frontend.kind === 'gui' ? frontend : undefined);
   });
 }
 program.command('_view <sessionDir> <binding>', { hidden: true })

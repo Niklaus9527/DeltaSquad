@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { HcClient, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, startViewerReporting, isTerminalNotFound } from '../src/hc.js';
+import { HcClient, canMoveFrontend, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, startViewerReporting, isTerminalNotFound } from '../src/hc.js';
 import { initSession, claimSessionWriter, releaseSessionWriter, isSessionWriter } from '../src/session.js';
 import { writeGlobalConfig } from '../src/config.js';
 
@@ -24,6 +24,7 @@ if(tool==='hc'){
 if(args[0]==='server')output(state.coreStatus||{core:{id:'core-own'},pid:42});
 else if(args[0]==='run')output({address:'t-view'});
 else if(args[0]==='get'&&state.unavailable>0){state.unavailable--;console.error(JSON.stringify({error:{kind:'unavailable'}}));process.exitCode=7;}
+else if(args[0]==='get'&&state.starting){state.starting=false;output({address:'t-view',pid:state.shellPid,state:'live',labels:{}});}
 else if(args[0]==='get')output({address:'t-view',cwd:${JSON.stringify(dir)},state:'live',created_ms:1,argv:['/bin/zsh','-lic','wrapper',...state.viewerArgv],foreground:{pid:state.foregroundPid,argv:state.viewerArgv},labels:{ds_instance:'own'}});
 else if(args[0]==='read')console.log('DSQ_RESULT exact-output');
 else if(args[0]==='attach')setInterval(()=>{},1000);
@@ -39,7 +40,11 @@ if(a[1]===state.tuiErrorAt){
 console.error(state.tuiRaw||JSON.stringify({id:state.tuiResponseId||('cli:pane:'+a[1].replace('-','_')),error:{code:state.tuiCode,message:'pane_not_found diagnostic context'}}));
 if(state.tuiConflict)output({id:'cli:pane:get',error:{code:'permission_denied'}});
 process.exitCode=state.tuiExit||1;
-}else if(a[0]==='tab'&&a[1]==='create')output({result:{root_pane:{pane_id:'pane-own',workspace_id:'workspace-own',tab_id:'tab-own',terminal_id:'term-own'}}});
+}else if(a[0]==='workspace'&&a[1]==='list')output({result:{workspaces:state.workspaces}});
+else if(a[1]==='list')output({result:{panes:state.panes}});
+else if(a[1]==='process-info'&&state.panes)output({result:{process_info:{pane_id:a[3],
+  foreground_processes:[{pid:state.panes.find(p=>p.pane_id===a[3])?.pid}]}}});
+else if(a[0]==='tab'&&a[1]==='create')output({result:{root_pane:{pane_id:'pane-own',workspace_id:'workspace-own',tab_id:'tab-own',terminal_id:'term-own'}}});
 else if(a[1]==='report-agent'){state.agent=a[a.indexOf('--agent')+1];output({ok:true});}
 else if(a[1]==='report-metadata'){state.display=a[a.indexOf('--display-agent')+1];output({ok:true});}
 else if(a[1]==='release-agent'){delete state.agent;output({ok:true});}
@@ -64,6 +69,71 @@ fs.renameSync(pending,file);`;
   delete env.HERDR_ENV;
   return { env, stateFile, read: () => JSON.parse(readFileSync(stateFile, 'utf8')) };
 }
+
+test('expired TUI caller requires a unique foreground PID in the same Herdr session', async () => {
+  const f = fixture();
+  delete f.env.HC_TERMINAL_ID;
+  const env = { ...f.env, HERDR_ENV: '1', HERDR_SOCKET_PATH: 'private.sock', HERDR_SESSION: 'private',
+    HERDR_PANE_ID: 'w1:p1', HERDR_WORKSPACE_ID: 'w1' };
+  const setup = (pids: number[], tuiCode = 'pane_not_found') => writeFileSync(f.stateFile, JSON.stringify({
+    calls: [], tuiErrorAt: 'get', tuiCode, panes: pids.map((pid, i) => ({
+      pane_id: 'w' + (i + 2) + ':p1', workspace_id: 'w' + (i + 2), focused: !i, pid
+    }))
+  }));
+  setup([process.ppid, process.pid]);
+  assert.deepEqual(await detectFrontend(env), { kind: 'tui', endpoint: 'private.sock', session: 'private',
+    caller: 'w3:p1', container: 'w3' });
+  for (const call of f.read().calls) assert.deepEqual(call.slice(0, 4), ['herdr', '--session', 'private', 'pane']);
+  setup([process.ppid]);
+  await assert.rejects(detectFrontend(env), /dsq resume/);
+  setup([process.pid, process.pid]);
+  await assert.rejects(detectFrontend(env), /Ambiguous/);
+  setup([process.pid], 'permission_denied');
+  await assert.rejects(detectFrontend(env), /permission_denied/);
+  assert.equal(f.read().calls.length, 1);
+});
+
+test('switching frontends verifies foreground ownership even when both old IDs still resolve', async () => {
+  const f = fixture();
+  const env = { ...f.env, HERDR_ENV: '1', HERDR_SOCKET_PATH: 'private.sock',
+    HERDR_PANE_ID: 'pane-own', HERDR_WORKSPACE_ID: 'workspace-own' };
+  const panes = [{ pane_id: 'pane-own', workspace_id: 'workspace-own', pid: process.pid }];
+  const setup = (foregroundPid: number, closed = false) =>
+    writeFileSync(f.stateFile, JSON.stringify({ calls: [], viewerArgv: [], foregroundPid, closed, panes }));
+  setup(process.pid);
+  assert.equal((await detectFrontend(env))?.kind, 'gui');
+  assert.ok(!f.read().calls.some(([tool]: string[]) => tool === 'herdr'));
+  assert.equal((await detectFrontend({ ...env, HERDR_SOCKET_PATH: undefined }))?.kind, 'gui');
+  setup(process.pid);
+  writeFileSync(f.stateFile, JSON.stringify({ ...f.read(), starting: true, shellPid: process.ppid }));
+  assert.equal((await detectFrontend(env))?.kind, 'gui');
+  assert.equal(f.read().calls.filter(([tool]: string[]) => tool === 'hc').length, 2);
+  setup(process.ppid);
+  assert.equal((await detectFrontend(env))?.kind, 'tui');
+  setup(process.ppid, true);
+  assert.equal((await detectFrontend(env))?.kind, 'tui');
+  panes[0].pid = process.ppid;
+  setup(process.ppid);
+  await assert.rejects(detectFrontend(env), /dsq resume/);
+  panes.push({ pane_id: 'new-pane', workspace_id: 'new-workspace', pid: process.pid });
+  setup(process.ppid);
+  assert.equal((await detectFrontend(env))?.caller, 'new-pane');
+});
+
+test('returning to TUI requires a vanished old workspace and a verified new caller', async () => {
+  const f = fixture();
+  const context = { kind: 'tui' as const, endpoint: 'private.sock', caller: 'pane-own', container: 'workspace-own' };
+  const probe = (ids: unknown[], pid = process.pid) => {
+    writeFileSync(f.stateFile, JSON.stringify({ calls: [], panes: [{ pane_id: context.caller, pid }],
+      workspaces: ids.map(workspace_id => ({ workspace_id })) }));
+    return canMoveFrontend(context, 'old', f.env);
+  };
+  for (const ids of [[], ['old', context.container], [context.container, null], [context.container, context.container]]) {
+    assert.equal(await probe(ids), false);
+  }
+  assert.equal(await probe([context.container], process.ppid), false);
+  assert.equal(await probe([context.container]), true);
+});
 
 test('runtime core methods use literal argv and explicit role parent ownership', async () => {
   const f = fixture();

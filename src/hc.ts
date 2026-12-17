@@ -425,14 +425,23 @@ function guiCallerSpace(snapshot: UiObject, caller: string): string | undefined 
 }
 // Recheck both spaces in one fresh listing. A missing or malformed listing
 // cannot establish that the previous workspace has gone away.
-export async function canMoveGui(context: Frontend, previous: string, env = process.env): Promise<boolean> {
-  if (context.kind !== 'gui' || !previous) return false;
-  const snapshot = await frontendCall(context, ['ls'], env);
-  if (!Array.isArray(snapshot.spaces)) return false;
+export async function canMoveFrontend(context: Frontend, previous: string, env = process.env): Promise<boolean> {
+  if (!previous) return false;
+  const tui = context.kind === 'tui';
+  const snapshot = await frontendCall(context, tui ? ['workspace', 'list'] : ['ls'], env);
+  const spaces = tui ? snapshot.result?.workspaces : snapshot.spaces;
+  if (!Array.isArray(spaces)) return false;
   const ids = new Set<string>();
-  for (const space of snapshot.spaces) {
-    if (typeof space?.id !== 'string' || !space.id.trim() || space.id === previous || ids.has(space.id)) return false;
-    ids.add(space.id);
+  for (const space of spaces) {
+    const id = tui ? space?.workspace_id : space?.id;
+    if (typeof id !== 'string' || !id.trim() || id === previous || ids.has(id)) return false;
+    ids.add(id);
+  }
+  if (tui) {
+    if (!ids.has(context.container)) return false;
+    const pane = (await frontendCall(context, ['pane', 'get', context.caller], env)).result?.pane;
+    return pane?.pane_id === context.caller && pane.workspace_id === context.container
+      && await ownsTuiPane(context, context.caller, env);
   }
   return guiCallerSpace(snapshot, context.caller) === context.container;
 }
@@ -445,15 +454,73 @@ async function awaitViewProcess(read: () => Promise<number | undefined>): Promis
   }
   throw new Error('Role viewer did not enter the expected foreground process');
 }
-export async function detectFrontend(env = process.env): Promise<Frontend | undefined> {
-  if (env.HERDR_ENV === '1') {
-    if (!env.HERDR_SOCKET_PATH || !env.HERDR_PANE_ID || !env.HERDR_WORKSPACE_ID) throw new Error('Incomplete Herdr TUI caller identity');
-    const context: Frontend = { kind: 'tui', endpoint: env.HERDR_SOCKET_PATH, container: env.HERDR_WORKSPACE_ID,
-      caller: env.HERDR_PANE_ID, ...(env.HERDR_SESSION ? { session: env.HERDR_SESSION } : {}) };
-    const pane = (await frontendCall(context, ['pane', 'get', context.caller], env)).result?.pane;
-    if (pane?.workspace_id !== context.container) throw new Error('Herdr TUI caller workspace mismatch');
-    return context;
+async function ownsTuiPane(context: Frontend, caller: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const info = (await frontendCall(context, ['pane', 'process-info', '--pane', caller], env)).result?.process_info;
+  return info?.pane_id === caller && Array.isArray(info.foreground_processes)
+    && info.foreground_processes.some((p: UiObject) => p.pid === process.pid);
+}
+// A restored shell can retain the old pane and workspace IDs. Focus and cwd
+// are shared or mutable, so only the foreground dsq process identifies us.
+async function recoverTuiCaller(context: Frontend, env: NodeJS.ProcessEnv): Promise<Frontend> {
+  const panes = (await frontendCall(context, ['pane', 'list'], env)).result?.panes;
+  if (!Array.isArray(panes)) throw new Error('Invalid Herdr TUI pane list');
+  let match: Frontend | undefined;
+  for (const pane of panes) {
+    const { pane_id: caller, workspace_id: container } = pane;
+    if (typeof caller !== 'string' || !caller || typeof container !== 'string' || !container) {
+      throw new Error('Invalid Herdr TUI pane identity');
+    }
+    try {
+      if (!await ownsTuiPane(context, caller, env)) continue;
+      if (match) throw new Error('Ambiguous Herdr TUI caller');
+      match = { ...context, caller, container };
+    } catch (error) {
+      if (!missingPane(error)) throw error;
+    }
   }
+  if (!match) throw new Error('Herdr TUI caller pane expired. Open a new Herdr tab and run dsq resume.');
+  return match;
+}
+export async function detectFrontend(env = process.env): Promise<Frontend | undefined> {
+  if (env.HERDR_ENV !== '1') return detectGui(env);
+  // A GUI shell can inherit a complete TUI environment, even after its
+  // server has stopped. A stale GUI terminal ID must not steal a TUI caller.
+  if (env.HC_TERMINAL_ID) {
+    const gui = await detectGui(env);
+    if (gui) {
+      try {
+        const hc = new HcClient(env);
+        // Core can still report the shell or no foreground process just
+        // after tab creation. Only retry while this is our own shell.
+        const deadline = Date.now() + 1500;
+        for (;;) {
+          const terminal = await hc.getTerminal(gui.caller);
+          if (terminal.state !== 'live') break;
+          if ((terminal.foreground as { pid?: number } | undefined)?.pid === process.pid) return gui;
+          if (terminal.pid !== process.ppid || Date.now() >= deadline) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      } catch (error) {
+        if (!isTerminalNotFound(error)) throw error;
+      }
+    }
+  }
+  return detectTui(env);
+}
+async function detectTui(env: NodeJS.ProcessEnv): Promise<Frontend> {
+  if (!env.HERDR_SOCKET_PATH || !env.HERDR_PANE_ID || !env.HERDR_WORKSPACE_ID) throw new Error('Incomplete Herdr TUI caller identity');
+  const context: Frontend = { kind: 'tui', endpoint: env.HERDR_SOCKET_PATH, container: env.HERDR_WORKSPACE_ID,
+    caller: env.HERDR_PANE_ID, ...(env.HERDR_SESSION ? { session: env.HERDR_SESSION } : {}) };
+  try {
+    const pane = (await frontendCall(context, ['pane', 'get', context.caller], env)).result?.pane;
+    if (pane?.pane_id === context.caller && pane.workspace_id === context.container
+      && await ownsTuiPane(context, context.caller, env)) return context;
+  } catch (error) {
+    if (!missingPane(error)) throw error;
+  }
+  return recoverTuiCaller(context, env);
+}
+async function detectGui(env: NodeJS.ProcessEnv): Promise<Frontend | undefined> {
   if (!env.HC_TERMINAL_ID) return undefined;
   const endpoint = env.HERDR_APP_HOME || path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || env.USERPROFILE || '', '.config'), 'herdr-app');
   const context: Frontend = { kind: 'gui', endpoint, container: '', caller: env.HC_TERMINAL_ID };
