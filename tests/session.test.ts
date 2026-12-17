@@ -3563,7 +3563,7 @@ for (const condition of ['missing', 'finished', 'mismatched']) {
     const bin = path.join(path.dirname(f.session.workspace), 'tui-bin');
     mkdirSync(bin);
     const script = `console.log(JSON.stringify({result:{pane:{pane_id:'caller',workspace_id:'space',tab_id:'tab',terminal_id:'term'},
-      process_info:{foreground_processes:[{pid:${process.pid}}]}}}))`;
+      process_info:{pane_id:'caller',foreground_processes:[{pid:${process.pid}}]}}}))`;
     writeFileSync(path.join(bin, 'herdr'), '#!/usr/bin/env node\n' + script, { mode: 0o755 });
     writeFileSync(path.join(bin, 'herdr.cjs'), script);
     writeFileSync(path.join(bin, 'herdr.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0herdr.cjs" %*\r\n`);

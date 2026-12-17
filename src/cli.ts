@@ -39,7 +39,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.13.0');
+  .version('0.13.1');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -447,7 +447,10 @@ async function openViewer(sessionDir: string, id: string) {
   return withinSession(binding, async () => {
     const loaded = loadSession(session.workspace, session.sessionId);
     if (loaded.dir !== sessionDir) throw new Error('View session mismatch');
-    return viewAttachment(loaded, id, await readViewerTarget(sessionDir, id));
+    const { frontend, ...target } = await readViewerTarget(sessionDir, id);
+    // GUI tabs report through their own stdout and can inherit stale TUI
+    // variables from Core. TUI tabs must discover their own new pane.
+    return viewAttachment(loaded, id, target, frontend.kind === 'gui' ? frontend : undefined);
   });
 }
 program.command('_view <sessionDir> <binding>', { hidden: true })

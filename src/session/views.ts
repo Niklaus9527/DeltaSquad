@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ROLE_DEFS, stateRoot, validateConfig, withStateLock, ws6, type RoleId } from '../config.js';
-import { HcClient, canMoveGui, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
+import { HcClient, canMoveFrontend, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
 import { sha256 } from '../shared/hash.js';
 import { isUuid, isWorkspaceHash } from '../shared/validation.js';
 import { appendEvent, loadSession, validateSessionId } from './store.js';
@@ -330,11 +330,11 @@ async function verifyAdvisor(session: Session, hc: RuntimeHc, frontend?: Fronten
   const previous = snapshot.frontends.find(item => frontendIdentity(item) === id);
   const moved = !!previous && previous.container !== frontend?.container;
   if (moved && frontend) {
-    if (writerActive(snapshot.writer) || !await canMoveGui(frontend, previous.container, options?.env)) {
+    if (writerActive(snapshot.writer) || !await canMoveFrontend(frontend, previous.container, options?.env)) {
       throw new Error('This session is already bound to another workspace in this frontend');
     }
     for (const [key, provider] of Object.entries(snapshot.providers)) {
-      if (provider.phase !== 'running') throw new Error('Provider transition in progress. Retry GUI recovery.');
+      if (provider.phase !== 'running') throw new Error('Provider transition in progress. Retry frontend recovery.');
       if (key !== 'advisor/1') await verifyProvider(session, hc, snapshot, key, provider);
     }
   }
@@ -345,7 +345,7 @@ async function verifyAdvisor(session: Session, hc: RuntimeHc, frontend?: Fronten
       if (current?.container !== previous?.container) throw new Error('Frontend workspace changed during attach');
       if (moved) {
         if (writerActive(runtime.writer) || JSON.stringify(runtime.providers) !== JSON.stringify(snapshot.providers)) {
-          throw new Error('Writer or provider changed during GUI recovery');
+          throw new Error(`Writer or provider changed during ${frontend.kind.toUpperCase()} recovery`);
         }
         // The old space no longer exists. Retire only its bindings, never close panes.
         delete runtime.writer;
@@ -396,7 +396,7 @@ export async function attachSession(session: Session, options: AttachOptions, hc
     && stored.frontend.caller === frontend.caller && frontendIdentity(stored.frontend) === identity);
   return { frontend, target: caller?.target };
 }
-export async function readViewerTarget(sessionDir: string, id: string, env = process.env): Promise<ViewerTarget> {
+export async function readViewerTarget(sessionDir: string, id: string, env = process.env): Promise<ViewerTarget & { frontend: Frontend }> {
   if (!isUuid(id)) throw new Error('Invalid view binding');
   const session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8')) as Session;
   const expected = path.join(stateRoot(env), ws6(session.workspace), validateSessionId(session.sessionId));
@@ -409,7 +409,7 @@ export async function readViewerTarget(sessionDir: string, id: string, env = pro
       throw new Error('View target is stale or belongs to another execution instance');
     }
     const observe = binding.role !== 'advisor' || binding.target.observe !== false || !claimWriter(current, id);
-    return { ...binding.target, observe };
+    return { ...binding.target, observe, frontend: binding.frontend };
   });
 }
 export async function releaseViewerTarget(sessionDir: string, id: string, env = process.env): Promise<void> {

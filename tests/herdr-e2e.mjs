@@ -124,17 +124,56 @@ function guiRows(space) {
   return app(['ls']).spaces.find(value => value.id === space)?.tabs.flatMap(tab =>
     tab.terminals.filter(terminal => terminal.status).map(terminal => ({ label: tab.name, ...terminal }))) || [];
 }
-async function startTui(directory) {
+async function startTui(directory, returningFrom) {
   const starter = path.join(scratch, `start-${launched.length}.mjs`);
-  writeFileSync(starter, `import{spawnSync}from'node:child_process';const r=spawnSync(process.execPath,${JSON.stringify([cli, 'start', 'login', '--dir', directory])},{stdio:'inherit',shell:false});process.exit(r.status??1);`);
+  // Simulate a restored shell on the second launch, with another workspace live.
+  const stale = launched.length ? { HERDR_PANE_ID: 'w999:p1', HERDR_WORKSPACE_ID: 'w999' } : {};
+  if (returningFrom) stale.HC_TERMINAL_ID = returningFrom;
+  writeFileSync(starter, `import{spawnSync}from'node:child_process';const r=spawnSync(process.execPath,${JSON.stringify([cli, 'start', 'login', '--dir', directory])},{env:{...process.env,...${JSON.stringify(stale)}},stdio:'inherit',shell:false});process.exit(r.status??1);`);
   const result = tui(['workspace', 'create', '--cwd', directory, '--label', 'api', '--no-focus',
     '--env', `DSQ_QA_NODE=${process.execPath}`, '--env', `DSQ_QA_START=${starter}`]).result;
   const pane = result.root_pane.pane_id;
   await runInPane(pane);
-  launched.push({ directory, workspace: result.workspace.workspace_id, pane });
+  const target = { directory, workspace: result.workspace.workspace_id, pane };
+  if (!returningFrom) launched.push(target);
   coreTouched = true;
   await waitUntil(() => agentRows(result.workspace.workspace_id).some(row => row.display_agent?.startsWith('α Advisor · login @')), 'Advisor role row');
-  return launched.at(-1);
+  return target;
+}
+async function switchFrontends(target) {
+  const before = runtime(target.directory);
+  const old = before.frontends.find(item => item.kind === 'tui');
+  const released = () => {
+    const writer = runtime(target.directory).writer;
+    if (!writer) return true;
+    try { process.kill(writer.pid, 0); return false; }
+    catch (error) { return error.code === 'ESRCH'; }
+  };
+  await waitUntil(released, 'Closed TUI writer exits');
+  const preload = path.join(scratch, 'stale-tui.mjs');
+  // Core launches the tab without the test app's custom home.
+  writeFileSync(preload, `Object.assign(process.env, ${JSON.stringify({
+    HERDR_APP_HOME: env.HERDR_APP_HOME,
+    HERDR_ENV: '1', HERDR_PANE_ID: old.caller, HERDR_WORKSPACE_ID: old.container,
+    HERDR_SESSION: name, HERDR_SOCKET_PATH: old.endpoint
+  })});`);
+  const tab = appDo('tab.new', { space: target.space, name: 'resume', focus: false,
+    argv: [process.execPath, '--import', preload, cli, 'resume', 'login', '--dir', target.directory] });
+  const writable = kind => {
+    const state = runtime(target.directory);
+    return state.writer && !state.writer.pending && state.views[state.writer.id]?.frontend.kind === kind
+      && state.views[state.writer.id].view;
+  };
+  await waitUntil(() => writable('gui'), 'GUI resumes despite stale TUI variables');
+  assert.deepEqual(runtime(target.directory).providers, before.providers);
+  appDo('space.close', { id: target.space, confirmed: true });
+  await waitUntil(released, 'Closed GUI writer exits');
+  const next = await startTui(target.directory, tab.terminal);
+  await waitUntil(() => writable('tui'), 'TUI resumes after closing GUI');
+  assert.equal(writable('tui').pane, next.pane);
+  assert.deepEqual(runtime(target.directory).providers, before.providers);
+  tui(['workspace', 'close', next.workspace]);
+  passed('TUI-GUI-TUI-resume', { from: target.workspace, to: next.workspace });
 }
 async function attachGui(target, count = 1) {
   if (!gui) return;
@@ -453,7 +492,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     guiFirst: gui ? guiRows(target.space) : [], guiSecond: gui ? guiRows(second.space) : [] });
   passed('same-project-name-disambiguation', ['a/api', 'b/api']);
   tui(['workspace', 'close', second.workspace]);
-  if (gui) appDo('space.close', { id: second.space, confirmed: true });
+  if (gui) await switchFrontends(second);
   dsq(secondProject, ['stop', 'login']);
   await waitUntil(() => agentRows(target.workspace).every(row => row.display_agent.endsWith('@ api')), 'Lifecycle TUI short-name restoration');
   if (gui) await waitUntil(() => guiRows(target.space).every(row => row.label.endsWith('@ api')), 'Lifecycle GUI short-name restoration');
