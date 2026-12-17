@@ -39,7 +39,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.13.0');
+  .version('0.13.1');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
