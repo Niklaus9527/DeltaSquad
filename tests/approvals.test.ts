@@ -362,11 +362,17 @@ for (const gate of [2, 'lightweight'] as const) {
     for (const bad of [checks[0], { ...checks[0], source: 'self' },
       { id: 'unit', command: 'mvn -o clean package', source: 'self', counts: false },
       { id: 'unit', command: 'custom-command' },
-      ...['npm ci', 'node --test', 'pytest -q', 'mvn -o -Pdev dependency:tree'].map(command =>
+      ...['npm ci', 'node --test', 'pytest -q', 'mvn -o -Pdev dependency:tree', 'git diff && ./mvnw test',
+        'JAVA_HOME=/opt/jdk mvn test', '"/opt/some tools/bin/gradle" build', 'git status; npm test'].map(command =>
         ({ id: 'unit', command, source: 'self' })),
       { id: 'unit', command: 'some-other-test-runner', counts: true, source: 'self' }]) {
       write('plan.json', JSON.stringify({ ...plan, checks: [bad, ...checks.slice(1)] }));
       rejectsWithoutWrites(ctx, live, /unit.*local/);
+    }
+    for (const command of ['git grep -n "mvn" -- pom.xml', "rg -n 'npm run build' package.json",
+      'Inspect npm scripts', 'git grep -n "check && npm test"']) {
+      write('plan.json', JSON.stringify({ ...plan, checks: [{ id: 'audit', command, source: 'self' }] }));
+      assert.equal(live().automaticLocal, undefined);
     }
     const local = { id: 'unit', action: 'local', command: 'npm test', counts: true, argv: ['npm', 'test'] };
     write('plan.json', JSON.stringify({ ...plan, checks: [local, ...checks.slice(1)] }));

@@ -138,7 +138,10 @@ briefly and replace the relevant placeholders before requesting approval.
 3. For each gate, run
    `dsq request-approval --session <id> --wait --json` with the gate option.
    The writable view presents the decision. Continue on `approved` without
-   asking for another message. On `revise`, discuss the open choice. On
+   asking for another message. On `unavailable`, the view could not prepare
+   the checks. Run preflight, fix the plan and request a fresh decision
+   without asking the human to approve individual commands. On `revise`,
+   discuss the open choice. On
    timeout or a lost tool response, resume the **same ID** with
    `--request <uuid> --wait --json` instead of a gate option. Check
    `approvals.pending` and `approvals.decisions` if unsure. If the view

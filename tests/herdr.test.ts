@@ -1,12 +1,13 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { HcClient, canMoveFrontend, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, startViewerReporting, isTerminalNotFound } from '../src/hc.js';
 import { initSession, claimSessionWriter, releaseSessionWriter, isSessionWriter } from '../src/session.js';
 import { writeGlobalConfig } from '../src/config.js';
-import { differentGrid, workerFrame } from '../src/session/worker-screen.js';
+import { differentGrid, observeGrid, workerFrame } from '../src/session/worker-screen.js';
 
 test('observer reflows the current screen for mismatched grids and drops stale rows', () => {
   const worker = { address: 't7', labels: {}, state: 'live', cwd: '/', cols: 200, rows: 120 };
@@ -22,6 +23,8 @@ test('observer reflows the current screen for mismatched grids and drops stale r
   assert.ok(frame.endsWith('\r\n' + status));
   assert.equal(frame.split(status).length, 2);
   assert.equal(workerFrame(status, 7, 3), '\x1b[H\x1b[2J处理构\r\n建任务');
+  assert.equal(workerFrame('处理中', 2, 3), '\x1b[H\x1b[2J处\r\n理\r\n中');
+  assert.equal(workerFrame('1️⃣2️⃣3️⃣中', 7, 3), '\x1b[H\x1b[2J1️⃣2️⃣3️⃣\r\n中');
 });
 
 test('observer preserves grapheme boundaries and never replays terminal controls', () => {
@@ -50,9 +53,10 @@ if(args[0]==='server')output(state.coreStatus||{core:{id:'core-own'},pid:42});
 else if(args[0]==='run')output({address:'t-view'});
 else if(args[0]==='get'&&state.unavailable>0){state.unavailable--;console.error(JSON.stringify({error:{kind:'unavailable'}}));process.exitCode=7;}
 else if(args[0]==='get'&&state.starting){state.starting=false;output({address:'t-view',pid:state.shellPid,state:'live',labels:{}});}
-else if(args[0]==='get')output({address:'t-view',cwd:${JSON.stringify(dir)},state:'live',created_ms:1,argv:['/bin/zsh','-lic','wrapper',...state.viewerArgv],foreground:{pid:state.foregroundPid,argv:state.viewerArgv},labels:{ds_instance:'own'}});
+else if(state.hang===args[0])setInterval(()=>{},1000);
+else if(args[0]==='get')output({address:'t-view',cwd:${JSON.stringify(dir)},state:'live',cols:state.cols,rows:state.rows,created_ms:1,argv:['/bin/zsh','-lic','wrapper',...state.viewerArgv],foreground:{pid:state.foregroundPid,argv:state.viewerArgv},labels:{ds_instance:'own'}});
 else if(args[0]==='read')console.log('DSQ_RESULT exact-output');
-else if(args[0]==='attach')setInterval(()=>{},1000);
+else if(args[0]==='attach'){if(state.resizeOnAttach)state.cols=90;setInterval(()=>{},1000);}
 else output({ok:true});
 }else if(tool==='herdr-app'){
 if(args[0]==='ls')output({spaces:[{id:'space-own',tabs:state.closed?[]:[tab()]}]});
@@ -94,6 +98,45 @@ fs.renameSync(pending,file);`;
   delete env.HERDR_ENV;
   return { env, stateFile, read: () => JSON.parse(readFileSync(stateFile, 'utf8')) };
 }
+
+test('observer leaves native attach when only the provider grid changes at the same status', async () => {
+  const f = fixture();
+  const viewport = Object.assign(new EventEmitter(), { columns: 200, rows: 120 });
+  writeFileSync(f.stateFile, JSON.stringify({ ...f.read(), cols: 200, rows: 120, resizeOnAttach: true }));
+  const context = { kind: 'tui' as const, endpoint: path.join(path.dirname(f.stateFile), 'private.sock'), container: 'workspace-own', caller: 'pane-own' };
+  const target = { address: 't-view', instance: 'own', core: 'core-own/pid-42' };
+  const previousPath = process.env.PATH;
+  process.env.PATH = f.env.PATH;
+  try {
+    const code = await startViewerReporting(target, context, async (controller, attach) => {
+      const provider = await new HcClient().getTerminal(target.address);
+      const stop = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
+      assert.equal(await observeGrid(provider, stop, attach, viewport), 'reflow');
+      assert.equal(viewport.listenerCount('resize'), 0);
+      return 0;
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(f.read().calls.filter((a: string[]) => a[1] === 'attach'), [['hc', 'attach', '--observe', target.address]]);
+  } finally { process.env.PATH = previousPath; }
+});
+
+test('screen read and identity checks release a blocked child on detach', async () => {
+  const f = fixture(), hc = new HcClient(f.env);
+  for (const hang of ['read', 'get']) {
+    writeFileSync(f.stateFile, JSON.stringify({ ...f.read(), hang }));
+    const detach = new AbortController();
+    const child = hang === 'read' ? hc.readScreen('t-view', detach.signal) : hc.getTerminal('t-view', detach.signal);
+    const stopped = assert.rejects(child, /ABORT_ERR/);
+    const deadline = Date.now() + 2500;
+    try {
+      while (!f.read().calls.some((a: string[]) => a[1] === hang)) {
+        assert.ok(Date.now() < deadline, 'Blocked child did not start');
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    } finally { detach.abort(); }
+    await stopped;
+  }
+});
 
 test('expired TUI caller requires a unique foreground PID in the same Herdr session', async () => {
   const f = fixture();

@@ -10,7 +10,9 @@ import { atomicWriteJson, writeGlobalConfig } from '../src/config.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { sha256 } from '../src/shared/hash.js';
 import { isUuid } from '../src/shared/validation.js';
-import { resolveCommand } from '../src/hc.js';
+import { HcClient, resolveCommand } from '../src/hc.js';
+import { serialView } from '../src/serial.js';
+import { repairKey } from '../src/control/repair-key.js';
 import { newRuntime, persistRuntime } from '../src/session/runtime.js';
 import { writerIdentity } from '../src/session/binding.js';
 import { initSession } from '../src/session/store.js';
@@ -18,7 +20,7 @@ import { approvedPlan, confirmApproval, nodeTest, parsePlan, planTemplate, reque
 import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewBasis } from '../src/control/evidence.js';
 import { testCounts } from '../src/control/executor.js';
 import { captureAndVerify, hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
-import { localStatus } from '../src/control/commands.js';
+import { approvalListener, localStatus, waitOnDecision } from '../src/control/commands.js';
 import { localBatchConsent, localTools } from '../src/control/local-checks.js';
 
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
@@ -529,7 +531,60 @@ test('a reported-only plan never promises a runnable check', async t => {
   assert.match(probe.details, /record-checks/);
 });
 
+test('direct requests with unavailable tools return to the Advisor before any approval prompt', async t => {
+  const f = fixture(t);
+  confirmApproval(f.s, requestApproval(f.s, 1).id);
+  const missing = 'dsq-unavailable-' + randomUUID();
+  const check = { ...local('unit'), command: missing, argv: [missing] };
+  for (const localApproval of ['gate', 'candidate']) {
+    f.write('plan.json', JSON.stringify({ ...f.plan, checks: [check], localApproval }));
+    const until = Date.now() + 30000;
+    const gate = requestApproval(f.s, 2, undefined, until);
+    let prompts = 0;
+    await approvalListener(f.s, () => true, undefined, localBatchConsent())(async () => { prompts++; return 'cancel'; });
+    assert.equal(prompts, 0);
+    const result = await waitOnDecision(f.s, gate, until, 'dsq');
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.fallback, undefined);
+    assert.equal(localStatus(f.s).approvals.pending, undefined);
+  }
+});
+
 if (process.platform !== 'win32') {
+  test('unavailable serial roles return to the Advisor without a manual fallback', async t => {
+    const f = fixture(t, '', [local('unit')]);
+    f.write('plan.json', JSON.stringify({ ...f.plan, execution: 'serial' }));
+    process.env.DELTASQUAD_ROLE = 'advisor';
+    process.env.DELTASQUAD_SESSION_DIR = f.s.dir;
+    const until = Date.now() + 30000;
+    const gate = requestApproval(f.s, 'lightweight', undefined, until, repairKey(f.s).publicKey);
+    const options = { env: process.env, viewerArgv: () => [], dsqCommand: 'dsq' };
+    // The fixture uses custom roles. These cannot start a serial run.
+    const view = serialView(f.s, options, new HcClient(), f.observer.signal, () => true);
+    await approvalListener(f.s, () => true, view.prepare, localBatchConsent())(async () => assert.fail('Unexpected prompt'));
+    assert.equal((await waitOnDecision(f.s, gate, until, 'dsq')).status, 'unavailable');
+    assert.equal(localStatus(f.s).approvals.pending, undefined);
+  });
+
+  test('a legacy report does not prevent probing managed actions on its original decision', async t => {
+    const f = fixture(t, '', [local('unit'), external]);
+    const file = 'control/request-' + f.approval.id + '.json';
+    const saved = f.read(file);
+    const ledger = f.read('control/approvals.json');
+    const { id, command } = external;
+    saved.inputs['plan.json'] = JSON.stringify({ ...f.plan, checks: [local('unit'), { id, command }] });
+    f.write('plan.json', saved.inputs['plan.json']);
+    const bytes = JSON.stringify(saved, null, 2) + '\n';
+    f.write(file, bytes);
+    ledger.history[0].digest = sha256(bytes);
+    f.write('control/approvals.json', JSON.stringify(ledger));
+    assert.equal(approvedPlan(f.s).id, f.approval.id);
+    await requestVerification(f.s);
+    await f.run();
+    assert.equal(f.read('control/preflight.json').status, 'available');
+    assert.throws(() => requestApproval(f.s, 'lightweight'), /Resolve verification access/);
+  });
+
   test('one Gate 2 grant runs a writing check alongside five reports across an in-scope repair', async t => {
     const script = "require('node:fs').mkdirSync('target');console.log(JSON.stringify({passed:3,failed:0,skipped:0}))";
     const reports = ['diff','dev','test','pre','prod'].map(id => ({ id, command: 'inspect ' + id, source: 'self' as const }));
@@ -594,7 +649,7 @@ if (process.platform !== 'win32') {
     assert.throws(() => consent.claim(request.id, 'staged', localTools(plan, s.dir)), /Git state/);
   });
 
-  test('a replacement writer renews the effective plan once and retains earlier runs and the repair limit', async t => {
+  for (const transport of ['managed', 'direct']) test(transport + ' replacement writer renews the effective plan once and retains earlier runs and the repair limit', async t => {
     const f = fixture(t, 'console.log("initial")', [local('unit')]);
     const gate = requestApproval(f.s, 'lightweight', undefined, Date.now() + 30000);
     confirmApproval(f.s, gate.id);
@@ -609,7 +664,7 @@ if (process.platform !== 'win32') {
     assert.equal(hasPendingVerification(f.s), false);
     const verify = async () => {
       const candidate = captureCandidate(f.s, approval);
-      await requestVerification(f.s, candidate.id, false, undefined, writerIdentity(f.runtime));
+      await requestVerification(f.s, candidate.id, false, undefined, transport === 'managed' ? writerIdentity(f.runtime) : undefined);
       await serviceChecks(f.s, async panel => {
         assert.match(panel.summary, /Gate lightweight.*example/);
         assert.match(panel.summary, /Renew local execution/);

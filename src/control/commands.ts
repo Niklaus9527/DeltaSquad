@@ -19,6 +19,7 @@ import { requireHuman, type Ask } from './interaction.js';
 import { captureAndVerify, verificationHint } from './verification.js';
 import { repairKey } from './repair-key.js';
 import { localTools, type BatchConsent } from './local-checks.js';
+import { preflight } from './node-test.js';
 import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
 import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
@@ -91,6 +92,16 @@ function decide(s: Session, preview: ReturnType<typeof previewApproval>, revise 
   appendEvent(s, revise ? 'approval_returned' : 'approval', { gate, id, digest });
 }
 
+// Direct CLI requests can originate in a different sandbox. Only probe in
+// the deciding terminal, outside the lock, before showing the decision.
+async function prepareChecks(s: Session, preview: ReturnType<typeof previewApproval>, consent?: BatchConsent) {
+  if (preview.gate !== 2 && preview.gate !== 'lightweight') return;
+  const plan = draftPlan(s, preview);
+  if (preview.automaticLocal && consent) return consent.preview(s, plan, preview.id);
+  if (plan.checks.some(c => c.action === 'local')) localTools(plan, s.dir);
+  else if (plan.checks.some(c => c.action)) await preflight(plan, s.dir);
+}
+
 export function approvalListener(session: Session, ownsInput: () => boolean, prepare?: (id: string) => Promise<() => void>, consent?: BatchConsent) {
   const opts = { session: session.sessionId, dir: session.workspace };
   let shown: string | undefined;
@@ -105,16 +116,25 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
           pending.start === ref.start && pending.until! > Date.now() && ownsInput();
       } catch { return false; }
     };
+    const unavailable = (s: Session, error: unknown) => {
+      if (!valid()) return;
+      returnForDiscussion(s, ref.id, ref.digest, undefined, 'unavailable');
+      appendEvent(s, 'verification_unavailable', { id: ref.id, reason: String(error) });
+    };
     try {
-      const { preview, summary, batch } = await locked(opts, s => {
+      const { preview, summary } = await locked(opts, s => {
         const evidence = forGate3(s);
         const preview = previewApproval(s, ref.id, evidence);
-        const batch = preview.automaticLocal ? consent?.preview(s, draftPlan(s), ref.id) : undefined;
-        return { preview, batch, summary: evidence ? deliverySummary(s, evidence) : planSummary(s, preview) };
+        return { preview, summary: evidence ? deliverySummary(s, evidence) : planSummary(s, preview) };
       });
       if (preview.approved || !valid()) return;
-      const start = ref.start ? await prepare?.(ref.id) : undefined;
-      if (ref.start && !start) throw new Error('Serial execution unavailable in this view');
+      let batch, start;
+      try {
+        batch = await prepareChecks(session, preview, consent);
+        if (!valid()) return;
+        start = ref.start ? await prepare?.(ref.id) : undefined;
+        if (ref.start && !start) throw new Error('Serial execution unavailable in this view');
+      } catch (error) { return await locked(opts, s => unavailable(s, error)); }
       const tools = batch ? '\n' + batch.details : '';
       const choice = await ask({ summary: summary + tools + (start ? '\nAccept to start now in this view.' : ''),
         details: preview.summary + tools, accept: batch ? 'Approve plan and automatic local runs' : undefined }, valid);
@@ -122,7 +142,9 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
         if (!valid()) return;
         if (choice === 'cancel') setApprovalWait(s, ref.id);
         else {
-          if (choice === 'accept') batch?.validate();
+          if (choice === 'accept' && batch) {
+            try { batch.validate(); } catch (error) { return unavailable(s, error); }
+          }
           decide(s, preview, choice === 'revise', valid);
           if (choice === 'accept' && (batch || start) && approvedPlan(s).id === ref.id) {
             batch?.accept();
@@ -267,6 +289,7 @@ export function registerControl(program: Command, invocation: string, waitSerial
       const id = opts.request;
       const preview = await locked(opts, s => previewApproval(s, id, forGate3(s)));
       if (preview.approved) { console.log(clean(preview.summary)); return; }
+      await prepareChecks(current(opts), preview);
       await consent(preview.summary);
       await locked(opts, s => decide(s, preview));
       console.log('Approved ' + preview.gate + ' · ' + id);

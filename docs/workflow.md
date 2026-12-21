@@ -247,7 +247,10 @@ or alongside either mode.
 
 1. Keep the writable Advisor view open. Before Gate 2 the Advisor
    checks whether the planned tools are available without running project
-   code. The checks themselves can still fail.
+   code. If a direct CLI request reaches the view with an unavailable tool,
+   the view returns `unavailable` to the Advisor before prompting. The
+   Advisor runs preflight and corrects the plan. The checks themselves
+   can still fail.
 2. After the Builder finishes, the Advisor [captures the revision](cli.md#verify-and-accept-a-candidate)
    **before running checks** and uses its ID for verification.
 3. DeltaSquad records each result and its log digest. Review can begin once
@@ -272,8 +275,9 @@ one run per revision, up to the initial run and three repairs. A different
 tool, changed approval, Git drift or changes to copied inputs outside
 the plan invalidate that permission, even before first dispatch. An explicit
 retry needs a new decision. After reconnecting or approving separately,
-the managed view can reopen the plan's execution terms once for its
-remaining runs. It keeps the approval ID and prior results. To opt into
+the new writable view can reopen the interactive plan's execution terms
+once for its remaining runs, including for direct `dsq verify` requests.
+It keeps the approval ID and prior results. To opt into
 per-candidate approval, specify `"localApproval": "candidate"`. Plans without
 independent review also retain per-candidate confirmation.
 

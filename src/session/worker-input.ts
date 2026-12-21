@@ -1,9 +1,9 @@
 import { MenuInput, requireHuman, showContinuityPanel, workerInputMenu } from '../control/interaction.js';
-import { getView, renameView, type HcClient } from '../hc.js';
+import { getView, renameView, type HcClient, type ViewerAttach } from '../hc.js';
 import { readRuntime, sameExecution, withSessionState } from './binding.js';
-import { persistRuntime, providerKey, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
+import { matchesProvider, persistRuntime, providerKey, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
 import { currentView } from './views.js';
-import { differentGrid, observeScreen } from './worker-screen.js';
+import { observeGrid, observeScreen } from './worker-screen.js';
 import { appendEvent, isLive } from './store.js';
 import type { Runtime, Session, StoredView } from './types.js';
 
@@ -70,7 +70,7 @@ export function workerTabHint(session: Session, id: string) {
 }
 
 export async function observeWorker(session: Session, id: string, original: Runtime, hc: HcClient,
-  signal: AbortSignal, observe: (signal: AbortSignal) => Promise<number>) {
+  signal: AbortSignal, observe: ViewerAttach) {
   try { requireHuman(); } catch { return observe(signal); }
   if (process.platform === 'win32') return observe(signal);
   const input = new MenuInput();
@@ -81,21 +81,17 @@ export async function observeWorker(session: Session, id: string, original: Runt
     const verify = () => verifyProvider(session, hc, original, key, target.provider, true);
     const provider = await verify();
     if (!isLive(provider)) return 'closed';
-    const mismatch = () => differentGrid(provider, process.stdout.columns, process.stdout.rows);
-    if (!mismatch()) {
-      const resize = new AbortController();
-      const resized = () => { if (mismatch()) resize.abort(); };
-      process.stdout.on('resize', resized);
-      try {
-        const code = await observe(AbortSignal.any([signal, resize.signal]));
-        if (code || signal.aborted) return code;
-        if (!resize.signal.aborted) return isLive(await verify()) ? 0 : 'closed';
-      } finally { process.stdout.off('resize', resized); }
+    const code = await observeGrid(provider, signal, observe);
+    if (code !== 'reflow') {
+      if (code || signal.aborted) return code;
+      return isLive(await verify()) ? 0 : 'closed';
     }
     return observeScreen(input, signal, async stop => {
       const text = await hc.readScreen(provider.address, stop);
       // read has no identity fields. Discard the frame on address reuse.
-      if (stop.aborted || !isLive(await verify())) return;
+      if (stop.aborted) return;
+      const current = await hc.getTerminal(provider.address, stop);
+      if (!matchesProvider(session, original, key, target.provider, current) || !isLive(current)) return;
       return text;
     });
   };

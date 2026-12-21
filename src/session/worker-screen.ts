@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { MenuInput } from '../control/interaction.js';
-import type { Terminal } from '../hc.js';
+import type { Terminal, ViewerAttach } from '../hc.js';
 import { escapeTerminalText } from '../shared/validation.js';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -8,19 +8,20 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 // Core's cursor movements target the provider's grid. On a different grid,
 // paint only plain screen text, never a partial provider escape sequence.
 export function workerFrame(text: string, columns: number, rows: number) {
-  const width = Math.max(1, columns - 1);
+  const width = columns <= 2 ? Math.max(1, columns) : columns - 1;
   const lines: string[] = [];
   for (const line of escapeTerminalText(text).replaceAll('\t', '  ').trimEnd().split('\n')) {
     let row = '', used = 0;
     for (const { segment } of graphemes.segment(line)) {
       // Reserve two cells conservatively for wide or ambiguous clusters.
-      const cells = /^[\x20-\x7e]\p{Mark}*$/u.test(segment) ? 1 : 2;
+      const cells = /^[\x20-\x7e]\p{Mn}*$/u.test(segment) && !segment.includes('\ufe0f') ? 1 : 2;
       if (used && used + cells > width) {
         lines.push(row);
         row = '';
         used = 0;
       }
-      if (cells <= width) { row += segment; used += cells; }
+      row += cells <= width ? segment : '?';
+      used += Math.min(cells, width);
     }
     lines.push(row);
   }
@@ -30,6 +31,26 @@ export function workerFrame(text: string, columns: number, rows: number) {
 export function differentGrid(provider: Terminal, columns: number, rows: number) {
   return typeof provider.cols === 'number' && typeof provider.rows === 'number'
     && (provider.cols !== columns || provider.rows !== rows);
+}
+
+// Match both ends of the native cursor stream. Switch only after the child
+// releases its TTY. A resize is never a request for worker input.
+export async function observeGrid(provider: Terminal, signal: AbortSignal, attach: ViewerAttach,
+  viewport: NodeJS.EventEmitter & Pick<NodeJS.WriteStream, 'columns' | 'rows'> = process.stdout) {
+  const resize = new AbortController();
+  const check = () => {
+    if (differentGrid(provider, viewport.columns, viewport.rows)) resize.abort();
+  };
+  check();
+  if (resize.signal.aborted) return 'reflow';
+  viewport.on('resize', check);
+  try {
+    const code = await attach(AbortSignal.any([signal, resize.signal]), current => {
+      provider = current;
+      check();
+    });
+    return resize.signal.aborted && !signal.aborted ? 'reflow' : code;
+  } finally { viewport.off('resize', check); }
 }
 
 // The observer never writes, sends keys or resizes the worker. Leave raw mode

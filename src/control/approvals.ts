@@ -137,10 +137,22 @@ export function planBatch(plan: Plan) {
   return plan.review.required && plan.localApproval !== 'candidate' && plan.checks.some(c => c.action === 'local');
 }
 
-// This catches common build runners accidentally labelled read-only. It
-// never parses a command into argv or infers permission to run a program.
-const buildRunner = /(?:^|[\s/\\;&|'"])(?:mvnw?|gradlew?|npm|npx|pnpm|yarn|cargo|dotnet|make|cmake|pytest|jest|vitest|tsc|javac)(?:\.(?:cmd|exe|bat))?(?=$|[\s;&|'"])/i;
-const testRunner = /(?:^|[\s/\\;&|'"])(?:node(?:\.exe)?\s+--test|go\s+(?:build|test|install)|python[0-9.]*\s+-m\s+unittest)\b/i;
+// Flag common runners at command boundaries only. Quoted search patterns and
+// prose are evidence descriptions, never arguments or execution permissions.
+const buildRunner = /^(?:mvnw?|gradlew?|npm|npx|pnpm|yarn|cargo|dotnet|make|cmake|pytest|jest|vitest|tsc|javac)(?:\.(?:cmd|exe|bat))?$/i;
+const testRunner = /^(?:node(?:\.exe)?\s+--test|go\s+(?:build|test|install)|python[0-9.]*\s+-m\s+unittest)\b/i;
+function runsBuild(command: string) {
+  let start = true;
+  for (const match of command.matchAll(/[;&|]|(?:[^\s;"'&|]|"[^"]*"|'[^']*')+/g)) {
+    const word = match[0];
+    if (/^[;&|]$/.test(word)) { start = true; continue; }
+    if (!start || /^(?:\w+=|(?:env|command|exec)$)/.test(word)) continue;
+    const name = word.replace(/["']/g, '').split(/[/\\]/).at(-1)!;
+    if (buildRunner.test(name) || testRunner.test(name + command.slice(match.index + word.length))) return true;
+    start = false;
+  }
+  return false;
+}
 
 // Apply only when proposing a new plan. Reopening an older decision must not
 // reinterpret its reports, invalidate its evidence or authorize any execution.
@@ -148,7 +160,7 @@ export function checkReportAccess(plan: Plan) {
   const unresolved = plan.checks.filter(check => {
     if (check.action || check.optional) return false;
     if (!check.source) return true;
-    return check.source === 'self' && (check.counts || buildRunner.test(check.command) || testRunner.test(check.command));
+    return check.source === 'self' && (check.counts || runsBuild(check.command));
   });
   if (unresolved.length) throw new Error('Resolve verification access before Gate 2 for ' +
     unresolved.map(c => c.id).join(', ') + '. Use action "local" with literal argv and counts for builds, tests or writes, ' +
@@ -164,7 +176,7 @@ interface Ledger {
   workspace: string;
   sessionId: string;
   pending?: Pending;
-  returned?: Reference;
+  returned?: Reference & { unavailable?: true };
   history: Decision[];
   gate1?: string;
   gate2?: string;
@@ -208,7 +220,8 @@ function read(file: string): string {
   if (!bytes.equals(Buffer.from(value)) || !value.trim()) throw new Error(`Missing UTF-8 content: ${file}`);
   return value;
 }
-export function draftPlan(ctx: Context) {
+export function draftPlan(ctx: Context, ref?: Reference) {
+  if (ref) return parsePlan(snapshot(ctx, ref).inputs[manifest]);
   return parsePlan(read(path.join(realpathSync(ctx.dir), manifest)));
 }
 
@@ -572,11 +585,11 @@ export function setApprovalWait(ctx: Context, id: string, until?: number) {
   return state.returned?.id === id ? state.returned : state.history.find(item => item.id === id);
 }
 
-export function returnForDiscussion(ctx: Context, id: string, digest: string, delivery?: Delivery) {
+export function returnForDiscussion(ctx: Context, id: string, digest: string, delivery?: Delivery, reason?: 'unavailable') {
   const state = ledger(ctx);
   const request = currentRequest(ctx, state, id, delivery);
   if (request.approved || request.digest !== digest) throw new Error('Approval request changed after preview');
-  state.returned = { id, gate: request.gate, digest };
+  state.returned = { id, gate: request.gate, digest, unavailable: reason === 'unavailable' ? true : undefined };
   delete state.pending;
   atomicWriteJson(indexPath(ctx), state);
 }
@@ -591,7 +604,7 @@ export function approvalOutcome(ctx: Context, ref: Reference, evaluate: () => De
     catch { return 'stale'; }
     return state.pending?.until ? 'timeout' : 'fallback';
   }
-  if (matches(state.returned)) return 'revise';
+  if (matches(state.returned)) return state.returned?.unavailable ? 'unavailable' : 'revise';
   const key = ref.gate === 1 ? 'gate1' : ref.gate === 3 ? 'gate3' : 'gate2';
   if (state[key] !== ref.id || !state.history.some(matches)) return 'stale';
   const status = inspectApprovals(ctx, () => ref.gate === 3 ? evaluate() : undefined).approvals;
