@@ -15,6 +15,12 @@ export interface Terminal {
   address: string; labels: Record<string, string>; cwd: string; state: string;
   status?: string; [key: string]: unknown;
 }
+// Some Core versions publish startup prompts as records without setting the
+// aggregate terminal status. Never forward arbitrary record text to a client.
+export function needsFolderTrust(terminal: Terminal) {
+  const record = isObject(terminal.records) && terminal.records['startup/trust'];
+  return isObject(record) && record.kind === 'permission' && record.state === 'blocked';
+}
 export interface WorkerInput {
   name: string; cwd: string; labels: Record<string, string>;
   argv: string[]; env: Record<string, string>;
@@ -649,7 +655,7 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
   const report = async () => {
     const terminal = await verify();
     if (!active) return;
-    const state = terminal.status || 'unknown';
+    const state = needsFolderTrust(terminal) ? 'blocked' : terminal.status || 'unknown';
     if (context?.kind !== 'tui') guiStatus?.(state);
     if (state === previous) return;
     previous = state;

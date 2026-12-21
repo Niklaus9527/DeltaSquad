@@ -15,6 +15,11 @@ import { localStatus, recentEvents, renderContinuityPanel } from '../src/control
 import { inspectProvider, matchesProvider } from '../src/session/runtime.js';
 import { HcClient, HcError, HcTargetError, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
 import { modelFingerprint } from '../src/shared/hash.js';
+import { advisorActions } from '../src/control/advisor.js';
+import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
+import { advisorFiles } from '../src/shared/assignment-paths.js';
+import { isSessionWriter } from '../src/session/views.js';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const roles = { advisor: { cli: 'custom', model: 'node -e "0"' }, builder: { cli: 'custom', model: 'node -e "0"' }, reviewer: { cli: 'custom', model: 'node -e "0"' } };
 function fixture() {
@@ -611,7 +616,7 @@ test('only an attested launch records the Worker approval policy', async () => {
     await reconcileRole(f.session, 'advisor', 1, options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, options, f.hc);
     const runtime = (await listRuntime(f.session, f.hc))!;
-    assert.equal(runtime.providers['advisor/1'].approvalPolicy, 'on-request');
+    assert.equal(runtime.providers['advisor/1'].approvalPolicy, runtime.providers['advisor/1'].advisorRequests ? 'never' : 'on-request');
     assert.equal(runtime.providers['builder/1'].approvalPolicy, 'never');
     delete runtime.providers['builder/1'].approvalPolicy;
     writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
@@ -619,6 +624,196 @@ test('only an attested launch records the Worker approval policy', async () => {
     assert.equal((await listRuntime(f.session, f.hc))!.providers['builder/1'].approvalPolicy, undefined);
     assert.equal(f.starts.length, 2);
   } finally { f.cleanup(); }
+});
+
+async function coordinated(t: import('node:test').TestContext) {
+  const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-coordination-')));
+  const f = runtimeFixture(root), original = process.env;
+  process.env = f.options.env;
+  t.after(() => { process.env = original; f.cleanup(); });
+  const role = { cli: 'codex', model: 'fixture', isolation: 'os-sandbox' as const };
+  f.session.roles = { advisor: role, builder: role, reviewer: role };
+  f.plan.roles = { builder: { cli: role.cli, model: role.model }, reviewer: { cli: role.cli, model: role.model } };
+  f.savePlan();
+  writeFileSync(path.join(f.session.dir, 'session.json'), JSON.stringify(f.session));
+  writeFileSync(path.join(root, role.cli), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  process.env.PATH = (f.options.env as NodeJS.ProcessEnv).PATH = root + path.delimiter + original.PATH;
+  const advisor = await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+  const lease = await claimSessionWriter(f.session, f.hc);
+  const owns = () => isSessionWriter(f.session.dir, lease.id);
+  const actions = advisorActions(f.session, { ...f.options, viewerArgv: () => [] }, f.hc, new AbortController().signal, owns);
+  const channel = advisorChannel(f.session, owns, actions);
+  const files = advisorFiles(advisor.labels.ds_instance);
+  const request = path.join(f.session.dir, files.request), response = path.join(f.session.dir, files.response);
+  const reply = () => JSON.parse(readFileSync(response, 'utf8'));
+  return { ...f, advisor, owns, actions, channel, request, response, reply };
+}
+
+const posixView = { skip: process.platform === 'win32' };
+test('Advisor actions request human gates, dispatch once, recover and register evidence without exposing the ledger', posixView, async t => {
+  const f = await coordinated(t);
+  const argv = f.starts[0].input.argv;
+  assert.equal(argv[argv.indexOf('-a') + 1], 'never');
+  assert.equal(f.advisor.cwd, path.dirname(f.request));
+  assert.equal(argv[argv.indexOf('-C') + 1], path.dirname(f.request));
+  assert.ok(!argv.includes('--add-dir'));
+  assert.ok(!argv.includes(f.session.dir));
+  assert.ok(argv.some(arg => arg.includes('coordinate --session login')));
+  const draft = sendAdvisorAction(f.session, { action: 'draft', file: '01-requirements.md', text: 'Sample requirements' });
+  f.channel.poll();
+  await f.channel.settled();
+  assert.deepEqual(await draft, { file: '01-requirements.md', saved: true });
+  const gate = f.actions({ action: 'gate', gate: 1 });
+  for (let i = 0; i < 50 && !approvalStatus(f.session).pending; i++) await delay(10);
+  const status = approvalStatus(f.session);
+  assert.equal(status.gate1, false);
+  assert.equal(status.pending?.gate, 1);
+  const joined = f.actions({ action: 'gate', request: status.pending!.id });
+  await delay(30);
+  assert.deepEqual(approvalStatus(f.session).pending, status.pending);
+  await assert.rejects(f.actions({ action: 'approve' }), /Unsupported/);
+  confirmApproval(f.session, status.pending!.id);
+  assert.equal((await gate as { approved: boolean }).approved, true);
+  assert.equal((await joined as { approved: boolean }).approved, true);
+  f.decide(2);
+  const approval = approvedPlan(f.session).id;
+  assert.equal((await f.actions({ action: 'gate', gate: 2 }) as { id: string }).id, approval);
+  assert.equal(approvalStatus(f.session).pending, undefined);
+  const id = f.handoff();
+  const dispatch = { action: 'dispatch', role: 'builder', slot: 1, approval };
+  await assert.rejects(f.actions({ ...dispatch, approval: randomUUID() }), /Inactive/);
+  await assert.rejects(f.actions({ ...dispatch, cwd: '/tmp' }), /Unexpected/);
+  assert.equal(f.sends.length, 0);
+  assert.equal((await f.actions(dispatch) as { state: string }).state, 'completed');
+  const builder = f.starts[1].input;
+  assert.deepEqual(builder.argv.flatMap((arg, i) => arg === '--add-dir' ? [builder.argv[i + 1]] : []), [f.session.workspace]);
+  assert.equal(builder.cwd, path.join(f.session.dir, 'scratch', builder.labels.ds_instance));
+  assert.equal(builder.argv[builder.argv.indexOf('-C') + 1], builder.cwd);
+  assert.equal(builder.env.DELTASQUAD_PROJECT_DIR, f.session.workspace);
+  assert.ok(!builder.argv.includes(f.session.dir));
+  assert.ok(!builder.argv.includes('--approve-for-me'));
+  assert.equal((await f.actions({ action: 'collect', id }) as { state: string }).state, 'completed');
+  assert.equal(f.sends.length, 1);
+  const { id: candidateId } = await f.actions({ action: 'candidate' }) as { id: string };
+  const { output } = await f.actions({ action: 'log', text: 'one pass' }) as { output: string };
+  await f.actions({ action: 'record', candidateId, checks: [{ ...f.plan.checks[0], output, cwd: f.session.workspace,
+    source: 'self', exitCode: 0, passed: 1, failed: 0, skipped: 0 }] });
+  assert.equal(localStatus(f.session).delivery?.checks[0].status, 'passed');
+  await assert.rejects(f.actions({ action: 'gate', gate: 3 }), /not ready/);
+  await assert.rejects(f.actions({ action: 'release', id }), /No releasable/);
+});
+
+test('Advisor requests reject aliases, forged commands, replay and a changed writer', posixView, async t => {
+  const f = await coordinated(t);
+  const token = f.reply().token;
+  for (const file of ['control/approvals.json', '../plan.json', 'runtime.json', 'handoffs/input-1.md', 'reports/round-1-r1.md']) {
+    await assert.rejects(f.actions({ action: 'draft', file, text: 'tampered' }), /Expected/);
+  }
+  for (const action of ['stop', 'approve', 'exec', 'acknowledge-retrospective']) {
+    await assert.rejects(f.actions({ action }), /Unsupported/);
+  }
+  await assert.rejects(f.actions({ action: 'verify', command: 'node' }), /Unexpected/);
+  const message = JSON.stringify({ token, action: 'draft', file: '03-review.md', text: 'first' });
+  writeFileSync(f.request, message);
+  f.channel.poll();
+  await f.channel.settled();
+  assert.equal(f.reply().received, token);
+  assert.notEqual(f.reply().token, token);
+  const review = path.join(f.session.dir, '03-review.md');
+  writeFileSync(review, 'newer');
+  writeFileSync(f.request, message);
+  f.channel.poll();
+  await f.channel.settled();
+  assert.equal(readFileSync(review, 'utf8'), 'newer');
+  rmSync(f.request);
+  symlinkSync(review, f.request);
+  assert.throws(() => f.channel.poll(), /Invalid Advisor/);
+  const runtime = (await listRuntime(f.session, f.hc))!;
+  runtime.writer!.revoked = true;
+  writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
+  await assert.rejects(f.actions({ action: 'draft', file: 'plan.json', text: 'blocked' }), /view changed/);
+});
+
+test('Advisor retries an interrupted response write without repeating the action', posixView, async t => {
+  const f = await coordinated(t);
+  const token = f.reply().token;
+  writeFileSync(f.request, JSON.stringify({ token, action: 'draft', file: '03-review.md', text: 'first' }));
+  f.channel.poll();
+  rmSync(f.response);
+  mkdirSync(f.response);
+  await f.channel.settled();
+  const review = path.join(f.session.dir, '03-review.md');
+  assert.equal(readFileSync(review, 'utf8'), 'first');
+  writeFileSync(review, 'newer');
+  rmSync(f.response, { recursive: true });
+  f.channel.poll();
+  f.channel.poll();
+  await f.channel.settled();
+  assert.equal(f.reply().received, token);
+  assert.equal(f.reply().result.saved, true);
+  assert.equal(readFileSync(review, 'utf8'), 'newer');
+});
+
+test('structured startup trust returns immediately, then one original assignment can finish', posixView, async t => {
+  const f = await coordinated(t);
+  f.approve();
+  const id = f.handoff();
+  f.hc.sendAssignment = async address => {
+    f.rows.get(address)!.records = { 'startup/trust': { kind: 'permission', state: 'blocked', text: 'sensitive-prompt-body' } };
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  const result = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, timeoutMs: 60000 }, f.hc);
+  assert.equal(result.folderTrust, true);
+  assert.equal(result.cliBlocked, true);
+  const view = JSON.stringify(await f.actions({ action: 'status' }));
+  assert.match(view, /"folderTrust":true/);
+  assert.doesNotMatch(view, /sensitive-prompt-body/);
+  assert.ok(!JSON.stringify(await listRuntime(f.session, f.hc)).includes('folderTrust'));
+  const target = result.provider!.address;
+  f.rows.get(target)!.records = {};
+  f.output.set(target, 'DSQ_RESULT ' + JSON.stringify({ assignment_id: id, role: 'builder', slot: 1, status: 'completed' }));
+  assert.equal((await f.actions({ action: 'collect', id }) as { state: string }).state, 'completed');
+});
+
+test('coordinate client uses one bounded file exchange and rejects a different role', posixView, async t => {
+  const f = await coordinated(t);
+  const cli = path.resolve(import.meta.dirname, '../src/cli.js');
+  const command = [cli, 'coordinate', '--session', f.session.sessionId];
+  const env = { ...process.env, ...f.starts[0].input.env };
+  const input = JSON.stringify({ action: 'draft', file: '03-review.md', text: 'Check this revision' });
+  const child = spawn(process.execPath, command, { env, shell: false, cwd: f.advisor.cwd, timeout: 8000 });
+  let output = '', diagnostics = '';
+  child.stdout.on('data', part => { output += part; });
+  child.stderr.on('data', part => { diagnostics += part; });
+  const done = new Promise(resolve => child.on('close', resolve));
+  child.stdin.end(input);
+  const interval = setInterval(f.channel.poll, 20);
+  try { assert.equal(await done, 0, diagnostics); } finally { clearInterval(interval); }
+  assert.equal(JSON.parse(output).saved, true);
+  assert.equal(readFileSync(path.join(f.session.dir, '03-review.md'), 'utf8'), 'Check this revision');
+  const denied = spawnSync(process.execPath, command, { env: { ...env, DELTASQUAD_ROLE: 'reviewer' },
+    shell: false, cwd: f.session.workspace, input, encoding: 'utf8', timeout: 8000 });
+  assert.equal(denied.status, 1);
+  assert.match(denied.stderr, /session.s Advisor/);
+});
+
+test('release targets only a superseded blocked Builder in the same worktree', posixView, async t => {
+  const f = await coordinated(t);
+  f.approve();
+  const id = f.handoff();
+  f.hc.sendAssignment = async address => {
+    f.output.set(address, 'DSQ_RESULT ' + JSON.stringify({ assignment_id: id, role: 'builder', slot: 1, status: 'blocked' }));
+    return { ok: true, stdout: '', stderr: '' };
+  };
+  await dispatchAssignment(f.session, 'builder', 1, f.options, f.hc);
+  await assert.rejects(f.actions({ action: 'release', id }), /superseded/);
+  f.plan.files.push('extra.test.ts');
+  f.savePlan();
+  f.decide(2);
+  assert.deepEqual(await f.actions({ action: 'release', id }), { released: 1 });
+  assert.ok(f.rows.has(f.advisor.address));
+  assert.equal(f.rows.size, 1);
+  assert.equal(localStatus(f.session).assignments[0].state, 'interrupted');
 });
 
 test('dispatch reads before waiting and recovers the original receipt after a lost acknowledgement', async () => {
@@ -1050,7 +1245,7 @@ test('concurrent dead-generation recovery preserves new participants and launche
       child.stdout.on('data', chunk => { stdout += chunk; });
       child.stderr.on('data', chunk => { stderr += chunk; });
       child.on('error', reject);
-      child.on('exit', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(stderr)));
+      child.once('close', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(stderr)));
     })));
     const addresses = results.map(result => {
       if (result.status === 'rejected') throw result.reason;
@@ -1112,7 +1307,7 @@ test('one pending view binding grants exactly one real child process the writer 
       child.stdout.on('data', chunk => { stdout += chunk; });
       child.stderr.on('data', chunk => { stderr += chunk; });
       child.on('error', reject);
-      child.on('exit', code => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+      child.once('close', code => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
     })));
     assert.deepEqual(results.map(result => result.observe).sort(), [false, true]);
     const stored = JSON.parse(readFileSync(runtimeFile, 'utf8'));
@@ -1139,21 +1334,29 @@ test('explicit writer transfer waits for the old process to release its revoked 
     `;
     const child = spawn(process.execPath, ['--input-type=module', '-e', script, module, f.session.workspace, f.session.sessionId], { env: f.options.env, shell: false });
     let output = '', errors = '';
+    // On Windows, exit can precede the last stdout chunk. Wait for both
+    // pipes to close before checking RELEASED or removing the fixture.
+    const closed = new Promise<number | null>(resolve => child.once('close', resolve));
     const ready = new Promise<void>((resolve, reject) => {
       child.stdout.on('data', chunk => { output += chunk; if (output.includes('READY ')) resolve(); });
       child.stderr.on('data', chunk => { errors += chunk; });
-      child.on('error', reject);
+      child.once('error', reject);
+      child.once('close', code => {
+        if (!output.includes('READY ')) reject(new Error(`Writer closed before READY (${code}): ${errors}`));
+      });
     });
-    const exited = new Promise<number | null>(resolve => child.on('exit', resolve));
     try {
       await ready;
       const lease = await claimSessionWriter(f.session, f.hc, randomUUID(), true);
       assert.equal(lease.observe, false);
-      assert.equal(await exited, 0, errors);
+      assert.equal(await closed, 0, errors);
       assert.match(output, /RELEASED/);
       assert.equal((await listRuntime(f.session, f.hc))?.writer?.id, lease.id);
       await releaseSessionWriter(f.session, lease.id, f.hc);
-    } finally { if (child.exitCode === null) child.kill(); }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+    }
   } finally { f.cleanup(); }
 });
 
@@ -3651,7 +3854,53 @@ for (const proof of [true, false]) {
 }
 
 for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
-  test(cli + ' scopes Advisor drafts and refreshes a prewarmed Builder input for each dispatch', async t => {
+  test(cli + ' managed Builder refreshes only idle slots and writes only its reserved source files', posixView, async t => {
+    const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-targets-')));
+    const f = runtimeFixture(root);
+    t.after(f.cleanup);
+    if (cli === 'agy') {
+      writeFileSync(path.join(root, cli), '#!/usr/bin/env node\nconsole.log("  --settings JSON")\n', { mode: 0o755 });
+      const env: NodeJS.ProcessEnv = f.options.env;
+      env.PATH = [root, path.dirname(process.execPath), process.env.PATH].join(path.delimiter);
+    }
+    const role = { cli, model: 'builder' };
+    f.plan.roles.builder = role;
+    const protectedFiles = ['.env', 'src/(escape).ts', 'AGENTS.md', 'src/CLAUDE.local.md', 'GEMINI.md', '.mcp.json'];
+    f.plan.files.push(...protectedFiles);
+    f.savePlan();
+    f.approve();
+    await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
+    const warm = await reconcileRole(f.session, 'builder', 1, { ...f.options, ...role }, f.hc);
+    const opts = { ...f.options, noWait: true, pinLaunch: (name: string) => name };
+    const dispatch = () => dispatchAssignment(f.session, 'builder', 1, opts, f.hc);
+    const first = f.handoff(1, 'builder', { files: JSON.stringify(['src/slot1.ts', ...protectedFiles]) });
+    const a = await dispatch();
+    assert.notEqual(a.provider!.instance, warm.labels.ds_instance);
+    assert.deepEqual(a.provider!.builderFiles, [path.join(f.session.workspace, 'src/slot1.ts')]);
+    const rules = () => f.starts.at(-1)!.input.argv.filter(arg => /[Ee]dit\(|write(?:_file)?\(/.test(arg)).join(' ');
+    assert.match(rules(), /slot1\.ts\)/);
+    assert.doesNotMatch(rules(), /slot2|\.env|escape|\*\*/);
+    if (cli === 'claude') {
+      assert.ok(f.starts.at(-1)!.input.argv.includes('dontAsk'));
+      assert.match(rules(), /Read,Glob,Grep,LS/);
+      assert.deepEqual(rules().match(/Bash\([^)]+\)/g),
+        ['Bash(git status)', 'Bash(git diff)', 'Bash(git diff --cached)', 'Bash(git log)']);
+    }
+    const second = f.handoff(1, 'builder', { files: '["src/slot2.ts"]' });
+    await assert.rejects(dispatch(), /busy/);
+    assert.equal(f.starts.length, 3);
+    assert.equal((await recoverAssignment(f.session, first, f.hc)).state, 'completed');
+    const b = await dispatch();
+    assert.notEqual(b.provider!.instance, a.provider!.instance);
+    assert.match(rules(), /slot2\.ts\)/);
+    assert.doesNotMatch(rules(), /slot1/);
+    assert.equal((await recoverAssignment(f.session, second, f.hc)).state, 'completed');
+    f.handoff(1, 'builder', { files: '["src/slot2.ts"]' });
+    assert.equal((await dispatch()).provider!.instance, b.provider!.instance);
+    assert.equal(f.starts.length, 4);
+  });
+
+  test(cli + ' scopes Advisor drafts and refreshes prewarmed Builder grants on direct dispatch', async t => {
     const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-role Δ-')));
     const f = runtimeFixture(root);
     t.after(f.cleanup);
@@ -3674,7 +3923,11 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
     const sessionFile = (file: string) => path.join(f.session.dir, file);
     const files = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
       'handoffs/b1.md', 'handoffs/r1.md', 'handoffs/b2.md', 'handoffs/r2.md'];
-    assert.deepEqual(native(f.starts[0].input.argv), files.map(file => rule(sessionFile(file))));
+    const expected = files.map(file => rule(sessionFile(file)));
+    const instance = f.starts[0].input.labels.ds_instance;
+    if (process.platform !== 'win32') expected.push(rule(sessionFile('requests/' + instance + '/request.json')),
+      rule(sessionFile('control/advisor-' + instance + '.json'), true));
+    assert.deepEqual(native(f.starts[0].input.argv), expected);
     const builder = await reconcileRole(f.session, 'builder', 1, { ...options, model: 'family-two' }, f.hc);
     const input = sessionFile('handoffs/input-' + builder.labels.ds_instance + '.md');
     assert.equal(readFileSync(input, 'utf8'), '');
@@ -3687,20 +3940,22 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
     for (const filename of f.plan.files.slice(0, 2)) {
       const id = f.handoff(1, 'builder', { files: JSON.stringify([filename]) });
       const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
-      const text = readFileSync(input, 'utf8');
-      assert.equal(task.provider?.instance, builder.labels.ds_instance);
+      const active = sessionFile('handoffs/input-' + task.provider!.instance + '.md');
+      const text = readFileSync(active, 'utf8');
+      assert.notEqual(task.provider!.instance, builder.labels.ds_instance);
+      assert.deepEqual(native(f.starts.at(-1)!.input.argv), [rule(active, true), rule(path.join(f.session.workspace, filename))]);
       assert.equal(task.documents?.inputDigest, createHash('sha256').update(text).digest('hex'));
       for (const item of [id, filename, 'Keep concurrent workers', 'Assign one source file']) assert.ok(text.includes(item));
       if (previous) {
         assert.ok(!text.includes(previous));
-        writeFileSync(input, 'different assignment');
+        writeFileSync(active, 'different assignment');
       }
       const result = await recoverAssignment(f.session, id, f.hc);
       assert.equal(result.state, previous ? 'blocked' : 'completed');
       if (previous) assert.match(result.error!, /assignment input changed/);
       previous = id;
     }
-    assert.equal(f.starts.length, 2);
+    assert.equal(f.starts.length, 4);
     assert.equal(f.sends.length, 2);
   });
 }
@@ -3720,7 +3975,12 @@ test('Builder input is portable when a CLI has no file rules or preserves existi
     const file = path.join(f.session.dir, 'handoffs', 'input-' + worker.labels.ds_instance + '.md');
     const promptFile = cli === 'codex' ? JSON.stringify(file).slice(1, -1) : file;
     assert.ok(argv.some(arg => arg.includes('Assignment input: ' + promptFile)));
-    assert.ok(!argv.some(arg => /--settings|--allow-tool|--add-dir|existing-tool/.test(arg)));
+    assert.ok(!argv.some(arg => /--settings|--allow-tool|existing-tool/.test(arg)));
+    if (cli === 'codex' && process.platform !== 'win32') {
+      assert.equal(argv[argv.indexOf('--add-dir') + 1], f.session.workspace);
+      assert.equal(worker.cwd, path.join(f.session.dir, 'scratch', worker.labels.ds_instance));
+      assert.deepEqual(readdirSync(worker.cwd), []);
+    } else assert.ok(!argv.includes('--add-dir'));
     assert.equal(readFileSync(file, 'utf8'), '');
   }
   assert.equal(readFileSync(settings, 'utf8'), original);
@@ -3761,22 +4021,27 @@ test('Builder receives its exact files and completes against the original approv
   assert.equal(f.sends.length, 1);
 });
 
-test('large UTF-8 Builder scopes keep pre-edit hashing and receipt verification without a partial file list', async t => {
+for (const cli of ['claude', 'copilot']) test(cli + ' large UTF-8 Builder scopes bind the full list without a shell grant', async t => {
   const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-large-'))));
   t.after(f.cleanup);
-  f.plan.roles.builder = { cli: 'copilot', model: '' };
+  f.plan.roles.builder = { cli, model: '' };
   f.plan.files = Array.from({ length: 18 }, (_, i) => `src/数据处理组件测试${i}.ts`);
   f.savePlan();
   f.decide('lightweight');
   await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
   const id = f.handoff(1, 'builder', { files: JSON.stringify(f.plan.files) });
   const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, ...f.plan.roles.builder, noWait: true }, f.hc);
-  assert.equal(task.documents?.inputDigest, null);
-  writeFileSync(path.join(f.session.dir, 'handoffs', 'input-' + task.provider!.instance + '.md'), 'ignored');
+  const input = readFileSync(path.join(f.session.dir, 'handoffs', 'input-' + task.provider!.instance + '.md'), 'utf8');
+  assert.equal(task.documents?.inputDigest, createHash('sha256').update(input).digest('hex'));
+  const full = JSON.parse(input.split('\n')[0]);
+  assert.deepEqual(full.files, f.plan.files);
+  assert.equal(full.assignment_id, id);
   const message = f.sends[0].message;
   assert.ok(Buffer.byteLength(JSON.stringify(message)) < 900);
   assert.ok(!('files' in message));
-  assert.match(String(message.instruction), /Verify SHA-256/);
+  assert.equal(message.filesInInput, true);
+  assert.equal(full.digest, message.digest);
+  assert.match(String(message.instruction), /DSQ verifies SHA-256/);
   writeFileSync(path.join(f.session.dir, String(message.design)), 'changed');
   const recovered = await recoverAssignment(f.session, id, f.hc);
   assert.equal(recovered.state, 'blocked');

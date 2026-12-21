@@ -169,6 +169,25 @@ test('codex readonly and empty model remain explicit without empty model argv', 
   assert.ok(!built.argv.includes('-m'));
   assert.equal(built.cwd, req().cwd);
 });
+test('managed Codex Advisor opens only its request inbox with escalation disabled', t => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-auto-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const adapter = adapters.codex;
+  const advisorInstance = randomUUID();
+  const sessionDir = canonicalWorkspace(path.join(root, 'state'));
+  const managed = req({ role: 'advisor', mode: 'advisor', writeScope: 'session_dir', advisorInstance,
+    sessionDir, reportDir: path.join(sessionDir, 'reports') });
+  const { argv, approvalPolicy, cwd } = buildAdapterCommand(adapter, managed);
+  assert.equal(cwd, path.join(sessionDir, 'requests', advisorInstance));
+  assert.equal(valueAfter(argv, '-C'), cwd);
+  assert.equal(approvalPolicy, 'never');
+  assert.equal(valueAfter(argv, '-a'), 'never');
+  assert.equal(valueAfter(argv, '-s'), 'workspace-write');
+  assert.ok(argv.includes('sandbox_workspace_write.network_access=false'));
+  assert.ok(!argv.some(arg => /--add-dir|approve-for-me|dangerous|yolo|full-access|trust_level/.test(arg)));
+  assert.throws(() => buildAdapterCommand(adapter, { ...managed, reportDir: root }), /permissions/);
+  assert.throws(() => buildAdapterCommand({ ...adapter, build: r => ({ ...adapter.build(r), cwd: root }) }, managed), /differs/);
+});
 test('TOML injection escapes quotes, slashes, control characters without line breaks', () => {
   assert.equal(tomlQuote('a"\\\n\r\t\x00\x07\x7f'), '"a\\"\\\\\\n\\r\\t\\u0000\\u0007\\u007f"');
   assert.equal(tomlQuote('Unicode Δ'), '"Unicode Δ"');

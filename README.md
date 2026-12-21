@@ -81,8 +81,12 @@ The Advisor steps in when a check fails or a finding needs a decision.
 If the Reviewer finds that a saved search restores a cleared filter, the
 Advisor coordinates the fix and recheck without another plan decision.
 Keep the writable view open for [up to three repair rounds](docs/workflow.md#resolve-findings).
-[Local batches](docs/workflow.md#trusted-local-checks) still need your
-permission for each revision.
+On supported CLIs the view handles dispatch, progress, receipt collection
+and evidence. The CLI can still ask you to trust a new project folder.
+
+With independent review, interactive Gate 2 includes [local checks](docs/workflow.md#trusted-local-checks)
+by default. Check the commands and access carefully. Project scripts, including
+future repairs, run with your OS permissions. The grant ends with this view.
 
 ## Pick up where you left off
 

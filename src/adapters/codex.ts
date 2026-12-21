@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog } from '../config.js';
 import { parseCatalog } from './shared/catalog.js';
+import { advisorFiles, builderScratch } from '../shared/assignment-paths.js';
 
 async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {
   const result = await execSafe('codex', ['debug', 'models'], { env, timeout });
@@ -28,7 +29,7 @@ export function tomlQuote(value: string): string {
 export const codex: Adapter = {
   id: 'codex', displayName: 'Codex',
   familyHint: 'openai', isolation: 'os-sandbox',
-  builtin: true, reviewerCwd: 'report_dir',
+  builtin: true, reviewerCwd: 'report_dir', builderCwd: 'scratch', advisorRequests: 'directory',
   install: {
     kind: 'npm', package: '@openai/codex', minimumNode: 20,
     hint: 'npm install -g @openai/codex',
@@ -51,14 +52,24 @@ export const codex: Adapter = {
   build(req) {
     const argv = ['codex', '--no-daemon', '--no-alt-screen'];
     const report = req.writeScope === 'report_dir';
-    const approvalPolicy = req.mode === 'worker' ? 'never' : 'on-request';
-    if (report) argv.push('-C', req.reportDir);
-    argv.push('-s', req.writeScope === 'readonly' ? 'read-only' : 'workspace-write',
-      '-a', approvalPolicy, '-c', 'check_for_update_on_startup=false');
+    const inbox = req.role === 'advisor' && req.advisorInstance && req.writeScope === 'session_dir'
+      ? path.dirname(path.join(req.sessionDir, advisorFiles(req.advisorInstance).request)) : undefined;
+    const approvalPolicy = req.mode === 'worker' || inbox ? 'never' : 'on-request';
+    const scratch = req.role === 'builder' && req.writeScope === 'workspace' && req.builderInstance
+      ? path.join(req.sessionDir, builderScratch(req.builderInstance)) : undefined;
+    // The launch directory itself is writable. Anchor coordination in the
+    // inbox so neither the project nor the approval ledger is a write root.
+    const cwd = inbox ?? scratch ?? (report ? req.reportDir : req.cwd);
+    if (report || scratch || inbox) argv.push('-C', cwd);
+    // Open an empty DSQ directory, not a second trusted Git project. The
+    // assigned worktree remains writable without loading its CLI startup files.
+    if (scratch) argv.push('--add-dir', req.workspaceDir);
+    argv.push('-s', req.writeScope === 'readonly' ? 'read-only' : 'workspace-write', '-a', approvalPolicy);
+    argv.push('-c', 'check_for_update_on_startup=false');
     if (req.writeScope !== 'readonly') argv.push('-c', 'sandbox_workspace_write.network_access=false');
     argv.push('-c', `developer_instructions=${tomlQuote(req.prompt)}`);
     if (req.model) argv.push('-m', req.model);
     if (req.mode === 'advisor') argv.push('Start the DeltaSquad Advisor session.');
-    return { argv, approvalPolicy, cwd: report ? req.reportDir : req.cwd, env: baseDeltaSquadEnv(req) };
+    return { argv, approvalPolicy, cwd, env: baseDeltaSquadEnv(req) };
   },
 };

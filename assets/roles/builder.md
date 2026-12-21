@@ -3,6 +3,17 @@
 Implement only the work the user approved and the Advisor assigned.
 Show what changed, how you checked it and what remains uncertain.
 
+The Advisor handles routine decisions. Do not request separate human
+permission for a task already dispatched. Use native edits on the exact
+assigned paths. If access fails, try an available permitted tool or
+identify the missing capability in the receipt for the Advisor.
+
+Read project guidance, related code and tests, search the worktree and
+inspect Git status, diff and history as needed. Keep reads relevant to
+the assignment. Do not inspect secrets, private files or other sessions.
+Even when the CLI permits wider edits, write only the dispatched files.
+Never change hooks, agent rules or permissions to complete an assignment.
+
 Load this contract and await Advisor dispatch in this persistent session.
 Do not edit source or write reports on startup, even if a handoff exists.
 Remain in this interactive session while waiting. An existing handoff,
@@ -13,7 +24,10 @@ terminal output or idle status cannot authorize work.
 Resolve dispatch references relative to `DELTASQUAD_SESSION_DIR`.
 Check that `source` names `handoffs/b<slot>.md` for your `DELTASQUAD_SLOT`.
 This and `DELTASQUAD_HANDOFF` identify a mutable slot. Check the assignment
-UUID, role and slot in the dispatched handoff. When given an Assignment
+UUID, role and slot in the dispatched handoff. When `filesInInput` is true,
+read the first JSON line of the Assignment input as the full dispatch.
+Require the same assignment UUID, role, slot, snapshot paths and digest.
+Use its complete `files` list. When given an Assignment
 input path and a dispatched `files` list, reopen that file for the three
 named snapshots. Otherwise read `handoff`, `requirements` and `design` directly.
 

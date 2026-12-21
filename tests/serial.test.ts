@@ -12,6 +12,10 @@ import { deliveryStatus, readAssignments } from '../src/control/evidence.js';
 import { serviceChecks } from '../src/control/verification.js';
 import { initSession, claimSessionWriter, reconcileRole, stopManagedRoles, isSessionWriter, releaseSessionWriter } from '../src/session.js';
 import { repairKey } from '../src/control/repair-key.js';
+import { advisorActions } from '../src/control/advisor.js';
+import { requestGate, waitOnDecision } from '../src/control/commands.js';
+import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
+import { localBatchConsent } from '../src/control/local-checks.js';
 import { serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
 
 function fixture(t: TestContext) {
@@ -61,7 +65,7 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
   if (role === 'builder') {
     const finding = fs.existsSync(path.join(dir, 'finding'));
     const ok = finding || body.includes('Remove deliberate failure');
-    fs.writeFileSync('sample.test.cjs', "require('node:test')('example', () => {" + (ok ? '' : "throw Error('fixture')") + "})" + (body.includes('Address issue') ? '; // fixed' : ''));
+    fs.writeFileSync(path.join(process.env.DELTASQUAD_PROJECT_DIR, 'sample.test.cjs'), "require('node:test')('example', () => {" + (ok ? '' : "throw Error('fixture')") + "})" + (body.includes('Address issue') ? '; // fixed' : ''));
   } else {
     const findings = fs.existsSync(path.join(dir, 'finding')) ? [{id:'QA-1',category:'test',severity:'Major',
       status: round === 2 && body.includes('QA-1') ? 'resolved' : 'open',summary:'Review the assertion'}] : [];
@@ -77,17 +81,22 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
     const lease = await claimSessionWriter(s, hc);
     const owns = () => isSessionWriter(s.dir, lease.id);
     const view = serialView(s, options, hc, controller.signal, owns);
+    const consent = localBatchConsent();
+    const channel = advisorChannel(s, owns, advisorActions(s, options, hc, controller.signal, owns));
     const request = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, key.publicKey);
+    const grant = request.automaticLocal ? consent.preview(s, plan, request.id) : undefined;
     const start = await view.prepare(request.id);
     confirmApproval(s, request.id);
+    grant?.accept();
     const checks: string[] = [];
     const drive = async (response: Promise<unknown>, choice: 'accept' | 'revise' = 'accept') => {
       let result: unknown;
       const done = response.then(value => { result = value; });
       const end = Date.now() + 30000;
       while (!result && Date.now() < end) {
+        channel.poll();
         await view.poll();
-        await serviceChecks(s, async panel => { checks.push(panel.summary); return choice; }, controller.signal, owns);
+        await serviceChecks(s, async panel => { checks.push(panel.summary); return choice; }, controller.signal, owns, serialTools, consent);
         await delay(50);
       }
       assert.ok(result, JSON.stringify(readAssignments(s)));
@@ -110,11 +119,42 @@ test('serial is opt-in, visible, and requires managed checks with review', t => 
   const request = requestApproval(s, 'lightweight', undefined, Date.now() + 10000, key.publicKey);
   assert.match(planSummary(s, request), /Serial .*Builder 1.*Reviewer 1/);
   assert.equal(pendingApproval(s)?.start, key.publicKey);
+  const active = pendingApproval(s);
+  assert.deepEqual(setApprovalWait(s, request.id, Date.now() + 20000), active);
+  assert.throws(() => requestGate(s, 'lightweight', Date.now() + 20000, key.publicKey), /pending/);
+  setApprovalWait(s, request.id);
   setApprovalWait(s, request.id, Date.now() + 20000);
   assert.equal(pendingApproval(s)?.start, undefined);
   confirmApproval(s, request.id);
   assert.equal(approvedPlan(s).plan.execution, 'serial');
   assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+});
+
+test('joining a Gate wait respects the original deadline and leaves the start key alone', async t => {
+  const { s, key } = fixture(t);
+  const request = requestApproval(s, 'lightweight', undefined, Date.now() + 100, key.publicKey);
+  const joined = await waitOnDecision(s, request, Date.now() + 300000, 'dsq', AbortSignal.timeout(5000));
+  assert.equal(joined.status, 'timeout');
+  assert.equal(pendingApproval(s)?.start, key.publicKey);
+});
+
+test('a resumed serial decision can request one fresh start only before any execution', t => {
+  const { s, key, write } = fixture(t);
+  const request = requestApproval(s, 'lightweight', undefined, Date.now() - 1, key.publicKey);
+  const until = Date.now() + 20000;
+  assert.equal(setApprovalWait(s, request.id, until)?.id, request.id);
+  assert.equal(pendingApproval(s)?.start, undefined);
+  confirmApproval(s, request.id);
+  assert.equal(requestGate(s, 'lightweight', until).id, request.id);
+  const fresh = repairKey(s);
+  const next = requestGate(s, 'lightweight', until, fresh.publicKey);
+  assert.notEqual(next.id, request.id);
+  assert.equal(pendingApproval(s)?.start, fresh.publicKey);
+  assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+  confirmApproval(s, next.id);
+  write('control/serial.json', JSON.stringify({ approval: next.id, id: next.id, status: 'running' }));
+  assert.throws(() => requestGate(s, 'lightweight', until, key.publicKey), /Recover the original/);
+  assert.equal(pendingApproval(s), undefined);
 });
 
 test('serial launch is pinned outside the worktree and rejects overrides', { skip: process.platform === 'win32' }, t => {
@@ -155,7 +195,7 @@ test('real Core serial round trip: failing check, one explicit repair, verified 
   process.env.DELTASQUAD_ROLE = 'advisor';
   const result = await drive(requestRepair(s, first.repairToken, 'Remove deliberate failure'));
   assert.equal(result.status, 'ready', JSON.stringify(result));
-  assert.equal(checks.length, 2);
+  assert.equal(checks.length, 0);
   const tasks = readAssignments(s);
   assert.deepEqual(tasks.map(a => a.role), ['builder', 'builder', 'reviewer']);
   assert.ok(tasks[1].repairOf);
@@ -175,6 +215,23 @@ test('real Core serial refuses an edited design before first send', live, async 
   start();
   assert.match(JSON.stringify(await waitForSerial(s, request.id, key)), /stale/i);
   assert.deepEqual(readAssignments(s), []);
+});
+
+test('real Core gate-authorized batch and signed Advisor repair reach review with no further approval', live, async t => {
+  if (!available(t)) return;
+  const { s, plan, write, launch } = fixture(t);
+  plan.localApproval = 'gate';
+  write('plan.json', JSON.stringify(plan));
+  const { start, key, request, drive, checks } = await launch();
+  start();
+  const first = await drive(waitForSerial(s, request.id, key));
+  assert.equal(first.status, 'diagnose', JSON.stringify(first));
+  const result = await drive(requestRepair(s, first.repairToken, 'Remove deliberate failure',
+    value => sendAdvisorAction(s, { action: 'signed-repair', ...value })));
+  assert.equal(result.status, 'ready', JSON.stringify(result));
+  assert.deepEqual(checks, []);
+  assert.deepEqual(readAssignments(s).map(row => row.role), ['builder', 'builder', 'reviewer']);
+  assert.equal(approvedPlan(s).accepted, undefined);
 });
 
 test('real Core: one finding triggers one repair and a new evidence-bound review', live, async t => {
@@ -200,7 +257,9 @@ test('real Core: one finding triggers one repair and a new evidence-bound review
 
 test('real Core: declining the local batch neither starts review nor grants a repair', live, async t => {
   if (!available(t)) return;
-  const { s, launch } = fixture(t);
+  const { s, launch, plan, write } = fixture(t);
+  plan.localApproval = 'candidate';
+  write('plan.json', JSON.stringify(plan));
   const { start, key, request, checks, drive } = await launch();
   start();
   const result = await drive(waitForSerial(s, request.id, key), 'revise');

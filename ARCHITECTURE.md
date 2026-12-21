@@ -183,7 +183,7 @@ sequenceDiagram
         opt After Builders finish
             Advisor->>CLI: Capture candidate before checks
             Advisor->>CLI: Request approved checks or import reported results
-            opt Trusted local batch
+            opt Trusted local batch without prior plan consent
                 CLI->>User: Show the exact candidate, commands and host access
                 User->>CLI: Authorize this run
             end
@@ -208,6 +208,15 @@ return the proposal for discussion. The view reconnects and checks that it
 still owns input before recording a decision. The waiting call rechecks that
 the exact ID remains current. A timeout grants no authority. The caller can
 resume by ID or use [independent approval](docs/cli.md#review-a-pending-decision).
+
+New supported Advisors get a [request file](src/control/advisor-channel.ts)
+under `requests/<instance>/`. The writable view publishes a single-use token
+with the response under `control/`. It replaces that token after each action
+and on attachment. The token prevents accidental replay within the existing
+same-user trust model. The [action handler](src/control/advisor.ts) takes no
+shell program, tool override, terminal address or input keystrokes. It calls
+the same approval, dispatch and evidence code as the CLI. Only the user
+can accept a pending decision. A new writer never inherits queued requests.
 
 [Dispatch preparation](src/dispatch.ts) checks approval against the exact
 document contents. Gate 1 resets prior design and lightweight approval.
@@ -301,7 +310,8 @@ intent, uncertainty and a block.
   out. A Core notification or idle terminal cannot establish completion.
   Recovery by UUID skips new dispatch preparation. A repeat dispatch with
   a changed role, slot or handoff digest conflicts with the existing record.
-- **During a wait**, a CLI prompt leaves the original deadline intact.
+- **During a wait**, an initial dispatch can surface a structured folder
+  trust prompt immediately. Collecting the same UUID keeps waiting.
   A failed send to a blocked CLI surfaces immediately after checking for
   a receipt. The collector checks identity before and after reading the
   terminal and checks disk again for a late reply. The `cliBlocked` hint
@@ -398,7 +408,7 @@ code still needs confirmation, even if a previous retry expired unclaimed.
 | Execution mode | Authority and limits |
 | --- | --- |
 | `node-test` | One fixed Node test command in a read-only macOS sandbox. The isolation probe must succeed. |
-| `local` | One ordered batch in a temporary copy, with a separate human decision for that candidate. Commands run with the user's OS permissions. |
+| `local` | One ordered batch in a temporary copy with the user's OS permissions. Interactive plan consent with required review binds the current view, tools and bounded revisions by default. |
 | Reported | An authorized executor supplies results. The Advisor imports the logs for inspection. |
 
 The plan can combine reported checks with either managed mode. For a

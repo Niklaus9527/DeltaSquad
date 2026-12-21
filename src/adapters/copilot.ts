@@ -10,7 +10,7 @@ function toolPolicy(req: RolePolicy) {
 }
 export const copilot: Adapter = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',
-  builtin: true, toolPolicy, canUseRoleFiles: canTargetFile,
+  builtin: true, toolPolicy, canUseRoleFiles: canTargetFile, advisorRequests: 'files',
   install: {
     kind: 'npm', package: '@github/copilot', minimumNode: 22,
     hint: 'npm install -g @github/copilot',

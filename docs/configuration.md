@@ -121,7 +121,9 @@ the declared provider at dispatch. Editing the plan later cannot fill in
 missing declarations for earlier Builders on the same worktree.
 
 Dispatch uses the approved role and worktree by default. A matching
-prewarmed worker stays in place. If an idle worker conflicts with the
+prewarmed worker stays in place when its file grants match. DSQ replaces
+an idle Builder when its exact edit permissions need to change.
+If an idle worker conflicts with the
 plan, the Advisor can prepare a handoff for a free slot. Explicit overrides
 use the session defaults for omitted fields and must still match the plan.
 For custom commands and manifest adapters, explicitly pass changed settings

@@ -1005,7 +1005,7 @@ test('worker list, stop and live details expose only public terminal fields', t 
   const f = fixture();
   t.after(f.clean);
   f.ok('setup', '--preset', 'agy-codex', '--yes');
-  f.start('task', '--with', 'builder=1');
+  const { dir } = f.start('task', '--with', 'builder=1');
   const rows = f.terminals();
   const worker = rows.find(row => row.labels.ds_role === 'builder')!;
   const labels = { ...worker.labels };
@@ -1015,7 +1015,8 @@ test('worker list, stop and live details expose only public terminal fields', t 
   worker.labels.unrelated = secret;
   rows.find(row => row.labels.ds_role === 'advisor')!.labels.ds_model = secret;
   writeFileSync(f.env.DSQ_TEST_STATE!, JSON.stringify(rows));
-  const expected = { address: worker.address, state: 'running', status: 'idle', cwd: f.workspace, labels };
+  const cwd = process.platform === 'win32' ? f.workspace : path.join(dir, 'scratch', labels.ds_instance);
+  const expected = { address: worker.address, state: 'running', status: 'idle', cwd, labels };
   const details = f.ok('status', 'task', '--details');
   assert.ok(!details.stdout.includes(secret) && !details.stderr.includes(secret));
   for (const action of ['list', 'stop']) {

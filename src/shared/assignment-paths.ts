@@ -16,6 +16,16 @@ export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.jso
 export const advisorDrafts = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
   ...[1, 2].flatMap(slot => [handoffPath('builder', slot), handoffPath('reviewer', slot)])] as const;
 
+export function advisorFiles(instance: string) {
+  if (!isUuid(instance)) throw new Error('Invalid Advisor instance');
+  return { request: `requests/${instance}/request.json`, response: `control/advisor-${instance}.json` };
+}
+
+export function builderScratch(instance: string) {
+  if (!isUuid(instance)) throw new Error('Invalid Builder instance');
+  return 'scratch/' + instance;
+}
+
 export function workerInputPath(instance: string): string {
   if (!isUuid(instance)) throw new Error('Invalid worker instance');
   return `handoffs/input-${instance}.md`;
