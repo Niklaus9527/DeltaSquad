@@ -1,14 +1,18 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { atomicWriteText, canonicalWorkspace, configDir, resolveAssetsDir, ROLE_DEFS, withStateLock, type RoleId, type RolePolicy } from '../config.js';
-import { getAdapter, buildAdapterCommand, builderTargets, launchDirectory, type BuiltCommand } from '../adapters/index.js';
-import { approvedPlan } from '../control/approvals.js';
-import { HcClient, workerName, isTerminalNotFound, type Terminal, closeView, needsFolderTrust } from '../hc.js';
+import { atomicWriteText, withStateLock } from '../shared/files.js';
+import type { RoleId, RolePolicy } from '../core/ports/agent.js';
+import { canonicalWorkspace, configDir, resolveAssetsDir, ROLE_DEFS } from '../config.js';
+import { getAdapter, buildAdapterCommand, builderTargets, launchDirectory, type BuiltCommand } from '../adapters/agent/index.js';
+import type { Terminal } from '../core/ports/host.js';
+import { workerHint } from './observations.js';
+import { createHost, workerName, isTerminalNotFound, hostViews } from '../adapters/host/index.js';
 import { modelFingerprint, sha256 } from '../shared/hash.js';
-import { advisorDrafts, advisorFiles, builderScratch, workerInputPath, draftPath, handoffPath } from '../shared/assignment-paths.js';
+import { advisorDrafts, advisorFiles, launchSettings, builderScratch, workerInputPath, draftPath, handoffPath } from '../shared/assignment-paths.js';
+import { approvedPlan, hasApprovalRecord } from '../control/approvals.js';
 import { localPath } from '../control/candidate.js';
-import { appendEvent, effectiveRoles, isLive, recordDiagnostic } from './store.js';
+import { appendEvent, effectiveRoles, isLive, managedWorkers, recordDiagnostic } from './store.js';
 import { listRuntime, prepareTransition, providerKey, inspectProvider, terminalProof, tryTerminalIdentity, tryTerminalProof, roleLabels, hasUnresolved, discardProvider, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
 import { releaseIfIdle } from './continuity.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
@@ -16,12 +20,14 @@ import { pending } from '../scope.js';
 import { collectReceipt, reportMatches } from '../receipts.js';
 import { assignmentInputError, sealReport } from '../control/evidence.js';
 import { escapeTerminalText } from '../shared/validation.js';
-import type { Assignment, DispatchResult, Session, Runtime, RuntimeHc, WorkerOptions, ProviderRecord } from './types.js';
+import type { Assignment, DispatchResult, Session, Runtime, AgentHost, WorkerOptions, ProviderRecord } from './types.js';
 
 export function roleContract(role: RoleId, env = process.env): { path: string; text: string } {
   const override = path.join(configDir(env), 'roles', `${role}.md`);
-  const contractPath = existsSync(override) ? override : path.join(resolveAssetsDir(), 'roles', `${role}.md`);
-  return { path: contractPath, text: readFileSync(contractPath, 'utf8') };
+  if (existsSync(override)) return { path: override, text: readFileSync(override, 'utf8') };
+  const contractPath = path.join(resolveAssetsDir(), 'roles', `${role}.md`);
+  const guide = role === 'advisor' ? '\nDispatch guide: ' + path.join(resolveAssetsDir(), 'guides', 'dispatch.md') : '';
+  return { path: contractPath, text: readFileSync(contractPath, 'utf8') + guide };
 }
 
 function roleFile(session: Session, relative: string, create = false): string {
@@ -58,12 +64,18 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   if (advisorInstance) identity.push('advisor-requests', advisorInstance);
   const access: RolePolicy = { role, writeScope: ROLE_DEFS[role].writeScope, sessionDir: session.dir, reportDir, reportDraft,
     fileRuleInstance, advisorInstance, builderInstance, builderFiles: matching?.builderFiles };
+  const settings = fileRuleInstance ? adapter.sessionSettings?.(access, env ?? process.env) : undefined;
+  const settingsHash = settings && sha256(settings);
+  if (settingsHash && fileRuleInstance) {
+    access.settingsFile = roleFile(session, launchSettings(fileRuleInstance));
+    identity.push(settingsHash);
+  }
   const policy = adapter.toolPolicy?.(access);
   // An empty grant list must not match older processes whose identity omitted grants.
   if (policy) identity.push(...(policy.length ? policy : ['[]']));
   if (workerInput && !fileRuleInstance) identity.push(workerInput);
   const selection = sha256(JSON.stringify(identity));
-  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection, access, policy, workerInput };
+  return { selected, adapter, workspace, cwd, model: modelFingerprint(selected.model), selection, access, policy, workerInput, settingsHash };
 }
 
 export function buildRoleCommand(session: Session, role: RoleId, dsqCommand: string, env = process.env, overrides: Partial<WorkerOptions> = {}): BuiltCommand {
@@ -78,9 +90,12 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
   const { reportDir, reportDraft, fileRuleInstance, advisorInstance } = access;
   const files = advisorInstance && advisorFiles(advisorInstance);
   const handoff = role === 'advisor' ? undefined : path.join(session.dir, handoffPath(role, slot));
+  const workerSelections = files && managedWorkers(session);
   const prompt = [
     contract.text, `Workspace: ${workspace}`, `Session: ${session.sessionId}`, `Session directory: ${session.dir}`,
     `Report directory: ${reportDir}`, `Role: ${role}`, `CLI: ${selected.cli} (${selected.isolation})`,
+    ...(role === 'advisor' && hasApprovalRecord(session)
+      ? [`Resuming a task. Use ${files ? 'the status action' : 'dsq status <session> --json --local'} before responding. Do not ask for the goal again.`] : []),
     ...(workerInput ? [`Assignment input: ${workerInput}`] : []),
     ...(access.builderInstance ? [
       'The launch directory is empty scratch space. Use the Workspace above as the working directory for every project command.',
@@ -93,10 +108,12 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
       'Use self reports only for available read-only inspections. Coordinate verification and logs without per-command prompts.'] : []),
     ...(files ? [`Advisor request: ${path.join(session.dir, files.request)}`,
       `Advisor response: ${path.join(session.dir, files.response)}`,
+      ...(workerSelections ? ['Current worker selections for plan.json (check any older draft): ' + JSON.stringify(workerSelections)] : []),
       'Use the writable view for routine coordination. Never seek elevated shell access to poll Core or write session state.',
       adapter.advisorRequests === 'directory'
         ? `Your launch directory is the request inbox. Read project guidance from the Workspace above. Use the supplied command with coordinate --session ${session.sessionId} and one JSON action on stdin. It handles tokens and waiting.`
-        : 'Use native file tools with the request and response files.'] : []),
+        : 'Use native file tools only for coordination. Include token and action per request. For eligible serial plans set execution to serial and send start:true on the new plan gate. Wait for the result in the response file.']
+      : role === 'advisor' ? ['No managed request channel. Use native draft tools and the supplied direct CLI. Native permissions still apply.'] : []),
   ].join('\n');
   const command = buildAdapterCommand(adapter, { ...access, mode: ROLE_DEFS[role].mode,
     model: selected.model, prompt,
@@ -126,7 +143,7 @@ function legacyRecord(session: Session, runtime: Runtime, terminal: Terminal, ke
 }
 // The slot lock serializes external operations for one provider. The shared
 // state lock is only used for a transition, never while waiting on Core.
-async function findLaunch(session: Session, hc: RuntimeHc, runtime: Runtime, key: string, record: ProviderRecord) {
+async function findLaunch(session: Session, hc: AgentHost, runtime: Runtime, key: string, record: ProviderRecord) {
   const labels = roleLabels(session, runtime, key, record);
   const matches = (await hc.listTerminals(labels, true)).filter(row =>
     Object.entries(labels).every(([name, value]) => row.labels[name] === value));
@@ -189,11 +206,11 @@ function receiptLock(session: Session, id: string) {
 }
 
 export type ReceiptRead = 'poll' | 'confirm-error' | 'final';
-export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: RuntimeHc, read: ReceiptRead,
+export async function collectTaskReceipt(session: Session, snapshot: Runtime, prior: Assignment, hc: AgentHost, read: ReceiptRead,
   clock?: ReceiptClock) {
   const { id } = prior;
   const key = providerKey(prior.role, prior.slot);
-  let hint: Pick<DispatchResult, 'cliBlocked' | 'cliError' | 'folderTrust'> | undefined;
+  let hint: ReturnType<typeof workerHint>;
   let absent: 'gone' | 'reused_address' | undefined;
   const provider = prior.provider;
   if (!provider) throw new Error('Assignment has no attested provider');
@@ -211,9 +228,7 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
       const output = await hc.readOutput(provider.address);
       const after = await inspect();
       if (after.kind !== 'match') throw new Error('Provider ownership changed during receipt collection: ' + key);
-      if (after.live && after.terminal.status === 'blocked') hint = { cliBlocked: true };
-      if (after.live && after.terminal.status === 'error') hint = { cliError: true };
-      else if (after.live && needsFolderTrust(after.terminal)) hint = { cliBlocked: true, folderTrust: true };
+      if (after.live) hint = workerHint(after.terminal);
       return output;
     }));
   // A prompt may clear during the wait. Confirm an error on the next poll
@@ -240,7 +255,7 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
   return { task, stopWaiting: !!absent || !!task.cliBlocked || (endOnError && !!task.cliError) };
 }
 
-async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, expected?: ProviderRecord) {
+async function finishProviderStop(session: Session, hc: AgentHost, key: string, expected?: ProviderRecord) {
   const state = await updateRuntime(session, hc, async runtime => {
     const record = runtime.providers[key];
     if (!record) return;
@@ -290,7 +305,7 @@ async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, 
         if (reply?.status === 'failed' || reply?.status === 'completed') applyReceipt(session, task, reply);
         if (pending(task)) task.state = 'interrupted';
       }
-      discardProvider(runtime, key);
+      discardProvider(session, runtime, key);
       appendEvent(session, 'provider_stop', { key, address, instance: record.instance });
     });
   };
@@ -299,7 +314,7 @@ async function finishProviderStop(session: Session, hc: RuntimeHc, key: string, 
 export async function reconcileRole(session: Session, role: RoleId, slot: number, options: WorkerOptions & {
   preserveLive?: boolean; builderAssignment?: string; refresh?: string;
 },
-  hc: RuntimeHc = new HcClient(options.env)): Promise<Terminal> {
+  hc: AgentHost = createHost(options.env)): Promise<Terminal> {
   const key = providerKey(role, slot);
   return withStateLock(slotLock(session, key), async () => {
     const state = await updateRuntime(session, hc, async runtime => runtime);
@@ -436,6 +451,12 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
     const built = roleCommand(session, role, resolved, slot, options.dsqCommand, options.env);
     if (built.cwd !== cwd) throw new Error('Launch directory changed during startup');
     if (options.pinLaunch) built.argv[0] = options.pinLaunch(built.argv[0]);
+    // Local permissions can change while the host reserves a slot or verifies its parent.
+    if (resolved.access.fileRuleInstance && adapter.sessionSettings) {
+      const settings = adapter.sessionSettings(resolved.access, options.env ?? process.env);
+      if ((settings && sha256(settings)) !== resolved.settingsHash) throw new Error('Role policy changed during startup');
+      if (settings && resolved.access.settingsFile) atomicWriteText(resolved.access.settingsFile, settings);
+    }
     const labels = roleLabels(session, state, key, record);
     const terminal = await hc.runRole({ name: workerName(session.ws6, session.sessionId, role, slot), cwd: built.cwd, argv: built.argv,
       env: built.env, labels }, parent?.address);
@@ -460,7 +481,7 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
 function slotLock(session: Session, key: string) {
   return path.join(session.dir, '.slot-' + key.replace('/', '-') + '.lock');
 }
-export async function stopManagedRoles(session: Session, hc: RuntimeHc = new HcClient(), includeAdvisor = false,
+export async function stopManagedRoles(session: Session, hc: AgentHost = createHost(), includeAdvisor = false,
   filters: { role?: RoleId; slot?: number; guard?: (runtime: Runtime) => void } = {}): Promise<number> {
   const selected = await updateRuntime(session, hc, async runtime => {
     filters.guard?.(runtime);
@@ -481,7 +502,7 @@ export async function stopManagedRoles(session: Session, hc: RuntimeHc = new HcC
   });
   for (const { id, view } of result.views) {
     let failure: string | undefined;
-    try { await closeView(view, hc.env); } catch (error) { failure = String(error); }
+    try { await hostViews.closeView(view, hc.env); } catch (error) { failure = String(error); }
     await updateRuntime(session, hc, async runtime => {
       const stored = runtime.views[id];
       if (stored?.view?.marker === view.marker) stored.error = failure;

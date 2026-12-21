@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { adapters, adapterErrors, authenticationStatus, buildAdapterCommand, getAdapter, launchDirectory, listAdapters, loadUserAdapters, validateRoleConfig, type BuildRequest } from '../src/adapters/index.js';
-import { canonicalWorkspace, configDir, ROLE_DEFS, roleIds, writeGlobalConfig, type DeclarativeAdapterManifest } from '../src/config.js';
+import { adapters, adapterErrors, authenticationStatus, buildAdapterCommand, getAdapter, launchDirectory, listAdapters, loadUserAdapters, validateRoleConfig, type BuildRequest } from '../src/adapters/agent/index.js';
+import { roleIds, type DeclarativeAdapterManifest } from '../src/core/ports/agent.js';
+import { canonicalWorkspace, configDir, ROLE_DEFS, writeGlobalConfig } from '../src/config.js';
 import { catalogReader, diagnostics, modelWarnings, roleModelWarning } from '../src/doctor.js';
 import { initSession, resolveRole } from '../src/session.js';
 import { sha256 } from '../src/shared/hash.js';
-import { tokenizeCommand } from '../src/adapters/custom.js';
-import { tomlQuote } from '../src/adapters/codex.js';
+import { tokenizeCommand } from '../src/adapters/agent/custom.js';
+import { tomlQuote } from '../src/adapters/agent/codex.js';
 const req = (changes: Partial<BuildRequest> = {}): BuildRequest => ({ role: 'reviewer', mode: 'worker', writeScope: 'report_dir', model: 'selected model', prompt: 'read source; report only', cwd: '/work tree', workspaceDir: '/work tree', sessionId: 'session-1', sessionDir: '/state/session-1', reportDir: '/state/session-1/reports', contractPath: '/roles/reviewer.md', dsqCommand: 'node /tool/cli.js', ...changes });
 const valueAfter = (argv: string[], flag: string) => argv[argv.indexOf(flag) + 1];
 
@@ -434,13 +435,16 @@ test('agy checks advertised capabilities and preserves interactive settings', as
   if (path.sep !== '/') return;
   const settings = path.join(root, '.gemini', 'antigravity-cli', 'settings.json');
   mkdirSync(path.dirname(settings), { recursive: true });
-  for (const input of ['{', 'null', '[]', '{"permissions":1}', '{"permissions":{"ask":false}}',
+  for (const input of ['{', 'null', '[]', '{"permissions":1}', '{"permissions":{"ask":false}}', '{"permissions":{"deny":"*"}}',
+    '{"permissions":{"allow":[null]}}', '{"permissions":{"deny":[""]}}',
     '{"toolPermission":"strict"}', '{"permissions":{"ask":["write_file(*)"]}}']) {
     writeFileSync(settings, input);
     assert.equal(await canStage(), false);
     assert.equal(readFileSync(settings, 'utf8'), input);
   }
   writeFileSync(settings, '{"permissions":{"ask":[],"deny":["command(*)"]}}');
+  assert.equal(await canStage(), false);
+  env.HELP += ' or file path';
   assert.equal(await canStage(), true);
   env.HELP = settingsFlag;
   for (const role of ['advisor', 'builder'] as const) {

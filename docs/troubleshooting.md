@@ -70,6 +70,19 @@ provider's CLI. Update the plan and renew approval after a role change.
 
 ## An approval is missing or stale
 
+A writable Advisor view can receive decisions even when the model tool cannot
+save a draft or request outside the checkout. Check the denied path and
+operation. Use a narrowly scoped native permission if available. Check
+`dsq status <session> --local` before retrying. A separate terminal can decide
+only a saved request. If none exists, resolve access before requesting again.
+Avoid moving session state or granting access to every project.
+
+Keep the writable Advisor view connected for draft changes, preflight,
+gates, dispatch and signed repairs. If the Advisor uses a coordination
+channel, submit changes through it. The view saves drafts at the session
+root. Native project trust and operations outside the approved scope
+can still require separate permissions.
+
 **Decision paused** means the terminal may still be receiving a paste.
 Esc can also look like the start of a paste when control changes hands.
 Once the paste ends, make a fresh selection. If the message stays on
@@ -77,10 +90,14 @@ screen, press Ctrl+C, run `dsq attach feature-search --write` with your
 session name and press Enter on **Continue to Advisor**. Ask the Advisor
 to reopen the pending request or retry the interrupted check batch.
 
-Check `approvals.pending.id` in `dsq status feature-search --json`. If
-the waiting call timed out or the view disconnected, the Advisor can
-[resume by ID](cli.md#record-decisions-and-dispatch-work). Only the view
-with Advisor input can show a decision. On Windows or when a safe
+After a timeout or disconnection, check `dsq status feature-search --json`
+for an existing decision and assignments. The Advisor can [resume an
+ordinary decision by ID](cli.md#record-decisions-and-dispatch-work) using
+`approvals.pending.id`. If a `--start` request expired before work began,
+the Advisor needs a fresh start request and your decision. Recover any
+existing assignment under its original ID.
+
+Only the view with Advisor input can show a decision. On Windows or when a safe
 terminal handoff is unavailable, use the [matching command](cli.md#review-a-pending-decision)
 shown by the Advisor or `dsq status feature-search` after the wait ends.
 Returning to discussion withdraws the request. Ask for a fresh proposal

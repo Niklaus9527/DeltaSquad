@@ -76,7 +76,8 @@ acceptance still apply.
 
 For [serial plans](docs/workflow.md#continuous-execution), approving the
 plan in this view starts the Builder, checks and independent review in order.
-The Advisor steps in when a check fails or a finding needs a decision.
+Before you approve, the Advisor explains which steps need further permission.
+After a repair, the Reviewer can compare the checks and file changes across revisions.
 
 If the Reviewer finds that a saved search restores a cleared filter, the
 Advisor coordinates the fix and recheck without another plan decision.

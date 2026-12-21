@@ -1,9 +1,10 @@
+import type { Progress } from '../core/progress.js';
 import type { Command } from 'commander';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { atomicWriteJson } from '../config.js';
+import { atomicWriteJson } from '../shared/files.js';
 import { pending as outstanding } from '../scope.js';
 import { advisorInput, processExists, readRuntime, writerIdentity } from '../session/binding.js';
 import { loadSession, recordDiagnostic, withCurrentSession } from '../session/store.js';
@@ -14,7 +15,7 @@ import { localPath } from './candidate.js';
 import { repairLimit } from './decisions.js';
 import { captureCandidate, deliveryStatus, readProgress, verificationTarget, recordManagedCheck, type ManagedCheck } from './evidence.js';
 import type { Ask } from './interaction.js';
-import { localTools, runLocalChecks, type BatchConsent } from './local-checks.js';
+import { localTools, noAutomaticRun, runLocalChecks, type BatchConsent } from './local-checks.js';
 import { preflight, runNodeTests } from './node-test.js';
 
 // The request is a wake-up, never an execution recipe. Only the evidence
@@ -106,14 +107,16 @@ function target(s: Session, candidate: string, combined?: true) {
   return { approval, ...input, details: input.actions.length === 1 ? input.result : input.results };
 }
 
-export function verificationHint(s: Session, candidate: string, check: string) {
+export function verificationHint(s: Session, candidate: string, check: string, serial?: Progress['serial']) {
   const request = read(s, false);
   if (request?.candidate !== candidate) {
+    if (serial) return serial === 'owned' ? 'Automatic execution · preparing verification.' : 'Advisor: inspect the original serial run before requesting verification.';
     return hasWriter(s) ? 'Advisor: run ' + check + ' on the current candidate' : reconnect;
   }
   if (request.status === 'expired') return request.retry ? expired + ' Keep --retry for this rerun.' : expired;
   if (request.status === 'waiting') return 'Verification queued for the writable Advisor view. No decision is due yet.';
-  if (request.status === 'running') return runningHint(request);
+  if (request.status === 'running') return serial === 'owned' && !request.decisionRequested
+    ? 'Automatic execution · verification running.' : runningHint(request);
   if (request.status === 'declined') return 'Local verification declined. Discuss a different plan before continuing.';
   return `Advisor: inspect ${check} and the original verification (${request.status}) before retrying`;
 }
@@ -160,16 +163,29 @@ export async function requestVerification(s: Session, candidate?: string, retry 
   });
 }
 
-export async function checkEnvironment(s: Session, plan: ReturnType<typeof draftPlan>) {
+export async function checkEnvironment(s: Session, plan: ReturnType<typeof draftPlan>, consent?: BatchConsent) {
   // An effective legacy decision still binds the exact drafts. Probing its
   // managed checks must not require changing previously approved reports.
-  try { approvedPlan(s); } catch { checkReportAccess(plan); }
+  let approval;
+  try { approval = approvedPlan(s); } catch { checkReportAccess(plan); }
   if (!plan.checks.some(c => c.action)) throw new Error('No automatic checks. Use record-checks for reported evidence.');
   const tools = plan.checks.some(c => c.action === 'local') ? localTools(plan, s.dir) : undefined;
   const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,
     projectCompatibility: tools.projectCompatibility } : await preflight(plan, s.dir);
   const requiredReports = plan.checks.filter(c => !c.action && !c.optional).map(c => c.id);
-  return { ...capabilities, requiresBatchConfirmation: !!tools && !planBatch(plan), requiredReports };
+  // Drafts predict an interactive decision. After approval only the frozen
+  // terms and a grant in this very view can promise unattended local runs.
+  const automatic = approval ? approval.automaticLocal : planBatch(plan);
+  const confirmation = !tools ? 'isolated' : automatic ? 'gate' : 'per-candidate';
+  const renewalRequired = !!tools && confirmation === 'gate' && !!approval && !consent?.check(approval.id, tools);
+  const runtime = readRuntime(s);
+  const advisor = runtime?.providers['advisor/1'];
+  const managed = !runtime?.stopping && advisor?.phase === 'running' && advisor.advisorRequests && advisorInput(runtime?.writer) === 'writable';
+  return { ...capabilities, requiresBatchConfirmation: confirmation === 'per-candidate' || renewalRequired,
+    renewalRequired, requiredReports,
+    execution: plan.execution ?? 'explicit', confirmation,
+    // A service-side probe cannot attest to permissions in the model's tool context.
+    advisorDraftAccess: managed ? 'managed' : 'unknown', modelAccess: 'unknown' };
 }
 
 // Called only inside the active, user-owned writable view. Never hold the
@@ -213,7 +229,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     if (candidate === undefined) {
       const plan = draftPlan(s);
       if (plan.execution && !checkSerial?.(s, plan)) throw new Error('Serial execution unavailable');
-      const result = await checkEnvironment(s, plan);
+      const result = await checkEnvironment(s, plan, consent);
       return await withCurrentSession(s, () => finish('available', result));
     }
     const { approval, actions, result, details, candidate: captured, localRevisions } = target(s, candidate, request.combined);
@@ -234,7 +250,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       && !localRevisions.includes(captured.revision) && localRevisions.length <= repairLimit
       ? consent.preview(s, approval.plan, approval.id, captured) : undefined;
     if (plan?.automaticLocal && !renew) {
-      throw new Error('No automatic run remains. Inspect the original evidence before retrying.');
+      throw new Error(noAutomaticRun);
     }
     if (!authorized && (tools || request.retry)) {
       // Keep running as the owner reservation until the decision completes.
@@ -268,7 +284,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
           renew.validate();
           renew.accept(fresh.localRevisions);
           authorized = consent.claim(approval.id, captured.revision, tools);
-          if (!authorized) throw new Error('No automatic run remains');
+          if (!authorized) throw new Error(noAutomaticRun);
         });
       }
     }
@@ -345,7 +361,13 @@ export async function waitForVerification(s: Session, { candidate, retry, combin
       return { request, details: { id, exitCode, passed, failed, skipped, output, digest } };
     }
   }
-  return { request };
+  if (candidate) return { request };
+  // The command and the Advisor channel must describe the same probe.
+  const availability = request.status === 'available' ? 'verified' : request.status === 'blocked' ? 'unavailable' : 'unknown';
+  const next = availability === 'verified' ? 'Explain execution and confirmation requirements before requesting approval.'
+    : availability === 'unavailable' ? 'Resolve the reported constraint or agree on a revised plan before approval.'
+    : 'Inspect the original preflight and writable view. Do not assume execution is available.';
+  return { request: { ...request, availability, next } };
 }
 
 export async function captureAndVerify(s: Session) {

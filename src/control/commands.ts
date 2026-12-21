@@ -1,28 +1,25 @@
 import type { Command } from 'commander';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { redactDiagnosticsText } from '../hc.js';
-import { modelFingerprint } from '../shared/hash.js';
+import { localStatus, type Status } from './status.js';
 import { loadSession, appendEvent, withCurrentSession } from '../session/store.js';
-import type { Session, Assignment } from '../session/types.js';
-import { pending } from '../scope.js';
+import type { Session } from '../session/types.js';
 import { serialStarted } from '../serial.js';
-import { escapeTerminalText as clean, isSingleLineText, isUuid } from '../shared/validation.js';
+import { escapeTerminalText as clean, isUuid } from '../shared/validation.js';
 import {
-  approvalOutcome, approvedPlan, confirmApproval, describeDelta, draftPlan, inspectApprovals, pendingApproval, planSummary,
-  previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type ApprovalStatus, type Gate, type Plan,
+  approvalOutcome, approvedPlan, confirmApproval, draftPlan, expiredStart, pendingApproval, planSummary,
+  previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type Gate,
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
-import { captureAndVerify, verificationHint } from './verification.js';
+import { captureAndVerify } from './verification.js';
 import { repairKey } from './repair-key.js';
 import { localTools, type BatchConsent } from './local-checks.js';
 import { preflight } from './node-test.js';
-import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
-import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
+import { acknowledgeRetrospective, captureCandidate, deliveryStatus, recordChecks, retrospectiveRequest } from './evidence.js';
 
 type Target = { session: string; dir?: string };
 const current = (options: Target) => loadSession(path.resolve(options.dir || process.cwd()), options.session);
@@ -170,9 +167,9 @@ function decisionCommand(invocation: string, session: Session, request?: string)
 
 export function manualDecision(session: Session, status: Status, invocation: string) {
   const request = status.approvals.pending;
-  if (status.staleRequest || status.continuity.changes.runtimeStopping || status.continuity.completed.pending) return;
+  if (status.invalidRuntime || status.staleRequest || status.continuity.changes.runtimeStopping || status.continuity.completed.pending) return;
   if (request) {
-    if (!isUuid(request.id) || (request.until && request.until > Date.now())) return;
+    if (!isUuid(request.id) || status.expiredStart || (request.until && request.until > Date.now())) return;
   } else {
     if (!status.delivery?.blocked) return;
     try { retrospectiveRequest(session, approvedPlan(session)); }
@@ -180,6 +177,18 @@ export function manualDecision(session: Session, status: Status, invocation: str
   }
   const command = clean(decisionCommand(invocation, session, request?.id)).replaceAll('\n', '\\n');
   return 'Review in a separate ' + (process.platform === 'win32' ? 'PowerShell window' : 'terminal') + '\n' + command;
+}
+
+export function decisionTimeout(start: boolean) {
+  return start ? 900_000 : 300_000;
+}
+
+export function resumeGate(s: Session, id: string, until?: number) {
+  const prior = pendingApproval(s);
+  if (prior?.id === id && expiredStart(s, prior)) {
+    throw new Error('Automatic start expired. Check status before requesting a fresh --start decision.');
+  }
+  return setApprovalWait(s, id, until);
 }
 
 // Coordinate and CLI retries must join the same decision. A decision
@@ -191,7 +200,7 @@ export function requestGate(s: Session, gate: Gate, until: number | undefined, p
     if (prior.gate !== gate || (publicKey && prior.until && prior.until > Date.now())) {
       throw new Error('Resume the pending request ' + prior.id);
     }
-    if (!publicKey) return setApprovalWait(s, prior.id, until)!;
+    if (!publicKey) return resumeGate(s, prior.id, until)!;
   }
   const name = gate === 1 ? 'gate1' : gate === 3 ? 'gate3' : 'gate2';
   const existing = approvals.decisions?.[name];
@@ -215,7 +224,7 @@ export function requestGate(s: Session, gate: Gate, until: number | undefined, p
 async function requestDecision(opts: RequestOptions, invocation: string, waitSerial?: SerialWait) {
   if (opts.start && (!opts.wait || opts.request || !opts.json || !waitSerial)) throw new Error('--start requires a fresh --wait --json request');
   if (opts.timeout !== undefined && !opts.wait) throw new Error('--timeout requires --wait');
-  const duration = timeoutMs(opts.timeout) ?? 300_000;
+  const duration = timeoutMs(opts.timeout) ?? decisionTimeout(!!opts.start);
   const until = process.platform === 'win32' ? undefined : Date.now() + duration;
   const session = current(opts);
   const key = opts.start ? repairKey(session) : undefined;
@@ -223,7 +232,7 @@ async function requestDecision(opts: RequestOptions, invocation: string, waitSer
   let request;
   if (opts.request !== undefined) {
     if (!opts.wait || opts.gate !== undefined || opts.lightweight) throw new Error('Use --request <id> with --wait only');
-    request = await locked(opts, s => setApprovalWait(s, opts.request!, until));
+    request = await locked(opts, s => resumeGate(s, opts.request!, until));
     if (!request) throw new Error('Unknown or superseded approval request');
   } else {
     if (opts.lightweight ? opts.gate !== undefined : !/^[123]$/.test(opts.gate || '')) {
@@ -244,8 +253,8 @@ async function requestDecision(opts: RequestOptions, invocation: string, waitSer
   if (!result.approved) process.exitCode = 1;
   const execution = result.approved && key ? await waitSerial!(session, result.id, key) : undefined;
   if (opts.json) return json({ ...result, execution });
-  const { status, id, fallback } = result;
-  console.log(clean(`${status} · ${id}` + (fallback ? '\nIn a separate terminal, run\n' + fallback : '')));
+  const { status, id, fallback, next } = result;
+  console.log(clean(`${status} · ${id}` + (fallback ? '\nIn a separate terminal, run\n' + fallback : next ? '\n' + next : '')));
 }
 
 export async function waitOnDecision(session: Session, request: Pick<ReturnType<typeof requestApproval>, 'id' | 'gate' | 'digest'>,
@@ -262,9 +271,13 @@ export async function waitOnDecision(session: Session, request: Pick<ReturnType<
   }
   const status = await withCurrentSession(session, s => approvalOutcome(s, request, () => delivery(s)));
   const approved = status === 'approved';
-  const fallback = status === 'timeout' || status === 'fallback' ? decisionCommand(invocation, session, id) : undefined;
-  if (fallback) appendEvent(session, 'approval_fallback', { id, reason: status });
+  const paused = status === 'timeout' || status === 'fallback';
+  const pending = paused && pendingApproval(session);
+  const start = pending && pending.id === id && (pending.start || expiredStart(session, pending));
+  const fallback = paused && !start ? decisionCommand(invocation, session, id) : undefined;
+  if (paused) appendEvent(session, 'approval_fallback', { id, reason: status });
   return { id, gate: request.gate, status, approved, fallback,
+    next: start ? localStatus(session).next : undefined,
     nextAssignmentId: approved && (request.gate === 2 || request.gate === 'lightweight')
       && !approvedPlan(session).plan.execution ? randomUUID() : undefined };
 }
@@ -277,7 +290,7 @@ export function registerControl(program: Command, invocation: string, waitSerial
     .option('--wait', 'Wait for the writable Advisor view or independent approval')
     .option('--start', 'Start an approved serial plan in this writable view')
     .option('--request <id>', 'Resume a previous wait without replacing its request')
-    .option('--timeout <seconds>', 'Wait duration (default 300)')
+    .option('--timeout <seconds>', 'Wait duration (default 300, 900 with --start)')
     .action((opts: RequestOptions) => requestDecision(opts, invocation, waitSerial));
   command('approve', 'Review and confirm a pending request in a separate terminal')
     .option('--request <id>').option('--gate <number>', 'Legacy, use request-approval')
@@ -290,7 +303,8 @@ export function registerControl(program: Command, invocation: string, waitSerial
       const preview = await locked(opts, s => previewApproval(s, id, forGate3(s)));
       if (preview.approved) { console.log(clean(preview.summary)); return; }
       await prepareChecks(current(opts), preview);
-      await consent(preview.summary);
+      await consent(preview.summary + (preview.serialStart
+        ? '\nThis terminal records the decision only. Automatic execution requires a fresh start in the Advisor view.' : ''));
       await locked(opts, s => decide(s, preview));
       console.log('Approved ' + preview.gate + ' · ' + id);
     });
@@ -319,205 +333,4 @@ export function registerControl(program: Command, invocation: string, waitSerial
     });
 }
 
-export function recentEvents(session: Session): Record<string, unknown>[] {
-  const file = path.join(session.dir, 'events.jsonl');
-  let fd: number | undefined;
-  try {
-    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return [];
-    fd = openSync(file, 'r');
-    const size = fstatSync(fd).size;
-    const tail = Buffer.alloc(Math.min(size, 64 * 1024));
-    const bytes = readSync(fd, tail, 0, tail.length, size - tail.length);
-    const lines = tail.toString('utf8', 0, bytes).trimEnd().split('\n');
-    if (tail.length < size) lines.shift();
-    // DSQ writes flat JSON objects. Never pass unparsed legacy diagnostics
-    // (including partial writes and JSON parser errors) to a display path.
-    const events: Record<string, unknown>[] = [];
-    for (const line of lines) {
-      let event;
-      try { event = JSON.parse(line); } catch { continue; }
-      if (isSingleLineText(event?.type) && Object.values(event).every(v => v === null || typeof v !== 'object')) {
-        events.push(event);
-      }
-    }
-    return events;
-  } catch { return []; } // Optional history must not prevent offline recovery.
-  finally { if (fd !== undefined) closeSync(fd); }
-}
-
-interface Progress {
-  stopping: boolean;
-  active?: Pick<Assignment, 'state' | 'role' | 'slot' | 'id' | 'error'>;
-  approvals: ApprovalStatus;
-  staleRequest?: string;
-  priorLightweight: boolean;
-  problem?: string;
-  delivery?: Pick<ReturnType<typeof deliveryStatus>, 'ready' | 'candidateId' | 'blocked' | 'issues' | 'persistentFindings'> & {
-    repair?: ReturnType<typeof deliveryStatus>['repair'];
-  };
-  missingCheck?: string;
-}
-
-// Choose the highest-priority action from one snapshot. Only a verification
-// action needs the caller to consult the local runner's request file.
-export function nextAction(progress: Progress) {
-  const { stopping, active, approvals, staleRequest, priorLightweight, problem, delivery, missingCheck } = progress;
-  const renew = approvals.gate1 ? 'Gate 2' : 'Gate 1 before Gate 2';
-  const replace = approvals.gate2 ? 'Recheck the candidate and evidence, then request Gate 3.' : 'Renew ' + renew + '.';
-  const followUp = staleRequest ? ' Then replace the stale request. ' + replace : '';
-  if (stopping) return 'Human: incomplete stop. Check provider ownership and retry the explicit stop.' + followUp;
-  if (active?.state === 'blocked') return `Advisor: resolve ${active.role}/${active.slot} blocker · ${active.error || active.id}` + followUp;
-  if (active) return 'Advisor: collect ' + active.id + (active.error ? ' · ' + active.error : '') + followUp;
-  if (staleRequest) return 'Advisor: replace the stale request. ' + replace;
-  if (approvals.pending) return 'Human: inspect request ' + approvals.pending.id + ' for ' + approvals.pending.gate;
-  if (!approvals.gate2) return 'Advisor: request ' + renew + (priorLightweight ? ' or renew lightweight approval' : '');
-  if (problem) return 'Advisor: inspect verification failure: ' + problem;
-  if (approvals.gate3) return 'Accepted. Git and release actions require separate permission.';
-  if (delivery?.ready) return 'Advisor: request Gate 3';
-  // Unresolved findings already contribute one issue. All other issues take precedence.
-  if (delivery?.persistentFindings?.length && delivery.issues.length === 1 && !delivery.blocked) {
-    return 'Advisor: revisit the assumptions behind persistent findings before the next dispatch';
-  }
-  if (delivery?.repair) {
-    const { failures, open, prior } = delivery.repair;
-    if (prior) return 'Advisor: no new candidate after repair ' + prior + '. Inspect the original result and unchanged files.';
-    const reason = failures.length ? failures.join(', ') + ' failed' : 'open findings ' + open.join(', ');
-    return 'Advisor: ' + reason + '. Inspect the cause before retrying. Dispatch an in-scope code fix, then verify the new candidate.';
-  }
-  if (missingCheck && delivery?.candidateId && !delivery.blocked) return { candidate: delivery.candidateId, check: missingCheck };
-  return 'Advisor: ' + (delivery?.issues[0] || 'inspect evidence');
-}
-
-function publicDelivery({ persistentFindings, repair, ...details }: ReturnType<typeof deliveryStatus>) {
-  return details;
-}
-
-export function localStatus(session: Session, events = recentEvents(session)) {
-  const { sessionId, workspace, dir } = session;
-  let tasks: Assignment[] = [], runtimeStopping = false;
-  let runtimeError: string | undefined;
-  try { ({ assignments: tasks, stopping: runtimeStopping } = readProgress(session)); }
-  catch (error) { runtimeError = String(error); }
-  let coreRestartedAt: string | undefined;
-  for (const event of events) {
-    if (event.type === 'core_restarted' && event.sessionId === sessionId && typeof event.ts === 'string') coreRestartedAt = event.ts;
-  }
-  const assignments = tasks.map(task => ({
-    id: task.id, role: task.role, slot: task.slot, state: task.state, scope: task.scope,
-    error: task.error && redactDiagnosticsText(task.error),
-    workspace: task.workspace, cwd: task.provider?.cwd, report: task.report, candidateId: task.candidateId,
-    approvalId: task.approvalId, repairOf: task.repairOf, evidence: task.approvalId ? 'recorded' : 'legacy-unverified',
-  }));
-  const status = inspectApprovals(session, approval => runtimeError ? undefined : deliveryStatus(session, approval, tasks));
-  const { approvals, plan, delivery: details, history } = status;
-  const problem = runtimeError ?? status.problem;
-  let staleRequest: string | undefined;
-  if (approvals.pending) {
-    try { previewApproval(session, approvals.pending.id, details); }
-    catch (error) { staleRequest = String(error); }
-  }
-  const { decisions, lastPlan, requirementsExcerpt, staleInputs, editedDrafts, draftChanges, planChanges, draftFiles, draftWorkspace, requiredGates } = history;
-  const { lastCandidate, ...drift } = workspaceContinuity(session, lastPlan,
-    draftWorkspace && lastPlan && draftWorkspace !== lastPlan.workspace ? [] : draftFiles, details);
-  const missing = details?.checks.find((item, index) => plan?.checks[index].action && item.status !== 'passed');
-  const action = nextAction({ stopping: runtimeStopping, active: assignments.find(pending), approvals, staleRequest,
-    priorLightweight: decisions.gate2?.gate === 'lightweight', problem, delivery: details, missingCheck: missing?.id });
-  const next = typeof action === 'string' ? action : verificationHint(session, action.candidate, action.check);
-  // Custom model strings may be literal command lines. Show only their fingerprint.
-  function selection(role: {cli: string; model: string; provider?: string}) {
-    return { cli: role.cli, modelFingerprint: modelFingerprint(role.model), provider: role.provider ?? 'unknown',
-      source: role.provider ? 'declared' : 'unknown' };
-  }
-  function scope(plan: Plan) {
-    return { workspace: plan.workspace, files: plan.files, review: plan.review, ...(plan.execution && { execution: plan.execution }),
-      ...(plan.localApproval && { localApproval: plan.localApproval }),
-      checks: plan.checks.map(({ id, optional, action, counts, source }) => ({ id, optional: !!optional, action, counts, source })),
-      roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
-  }
-  const roles = Object.fromEntries(Object.entries(session.roles).map(([key, value]) =>
-    [key, { ...selection(value), isolation: value.isolation }]));
-  const approved = plan && scope(plan);
-  const count = (state: Assignment['state']) => assignments.filter(task => task.state === state).length;
-  const continuity = {
-    confirmed: { decisions, requirementsExcerpt, lastPlan: lastPlan && scope(lastPlan) },
-    completed: { completed: count('completed'), failed: count('failed'), interrupted: count('interrupted'),
-      pending: assignments.filter(pending).length, lastCandidate,
-      checks: details?.checks.map(({ id, status }) => ({ id, status })) ?? [],
-      reviews: details?.reports.map(({ assignmentId, status }) => ({ assignmentId, status })) ?? [] },
-    changes: { staleInputs, editedDrafts, draftChanges, planChanges, draftFiles, draftWorkspace, requiredGates, runtimeStopping, coreRestartedAt, ...drift },
-    next,
-  };
-  return { sessionId, workspace, dir, roles, approvals, approved, staleRequest, assignments,
-    delivery: details ? publicDelivery(details) : null, problem, next, continuity };
-}
-
-type Status = ReturnType<typeof localStatus>;
-export function hasContinuityState(status: Status) {
-  const { confirmed, changes } = status.continuity;
-  return !!(Object.keys(confirmed.decisions).length || status.approvals.pending || status.assignments.length ||
-    changes.baselineAt || changes.staleInputs.length || changes.editedDrafts.length || changes.runtimeStopping || status.problem);
-}
-
-function summary(value: Status) {
-  const { approvals: a, delivery, continuity } = value;
-  const { confirmed, completed: work, changes: drift } = continuity;
-  const { requirementsExcerpt, decisions, lastPlan } = confirmed;
-  const passed = work.checks.filter(check => check.status === 'passed').length;
-  const skipped = work.checks.filter(check => check.status === 'skipped').length;
-  const reviews = work.reviews.filter(review => review.status === 'verified').length;
-  const warning = value.problem || drift.blocked || a.reason;
-  const changes = [
-    ...drift.staleInputs, ...drift.editedDrafts, ...drift.gitDrift,
-    drift.baselineAt && `${drift.changed.length} changed files`,
-    drift.outsideApproved.length && `${drift.outsideApproved.length} outside approved scope`,
-    drift.outsideDraft?.length && `${drift.outsideDraft.length} outside draft`,
-    drift.staleChecks.length && `${drift.staleChecks.length} stale checks`,
-    drift.staleReviews.length && `${drift.staleReviews.length} stale reviews`,
-    drift.coreRestartedAt && 'Core restarted ' + drift.coreRestartedAt,
-    drift.runtimeStopping && 'stop incomplete',
-  ].filter(Boolean);
-  return [
-    'Gate 1 ' + (a.lightweight ? 'lightweight' : a.gate1 ? 'approved' : 'pending') +
-      ' · Gate 2 ' + (a.gate2 ? 'approved' : 'pending') + ' · Gate 3 ' + (a.gate3 ? 'accepted' : 'pending'),
-    'Confirmed: ' + (requirementsExcerpt || 'No approved requirements'),
-    ...Object.values(decisions).map(item => (item.gate === 'lightweight' ? 'Lightweight' : 'Gate ' + item.gate) +
-      (item.active ? ' approved ' : ' inactive · last approved ') + item.approvedAt),
-    lastPlan && `Last scope: ${lastPlan.files.length} files · ${lastPlan.files.join(', ').slice(0, 100)}`,
-    `Assignments: ${work.completed} completed · ${work.failed} failed · ${work.interrupted} interrupted · ${work.pending} pending`,
-    work.lastCandidate && `Candidate: #${work.lastCandidate.generation} · ${work.lastCandidate.id.slice(0, 12)}` +
-      (delivery?.candidateId ? ' current' : ' historical'),
-    delivery ? `Checks: ${passed}/${work.checks.length} passed · ${skipped} skipped · ${reviews} verified reviews · ${drift.unresolved.length} open Blocker/Major`
-      : work.lastCandidate && `Historical evidence · ${drift.unresolved.length} open Blocker/Major`,
-    delivery && delivery.rounds > 0 && `Repair rounds: ${delivery.rounds}/${repairLimit}`,
-    drift.persistentFindings && 'Open across three reviewed revisions: ' + drift.persistentFindings.join(', ').slice(0, 160),
-    'Changes: ' + (changes.join(' · ') || 'none recorded'),
-    warning && !value.next.includes(warning) && warning.slice(0, 180),
-    'Next: ' + value.next,
-  ].filter(Boolean).map(line => String(line).split('\n')[0]).join('\n');
-}
-
-export function renderStatus(value: Status, detailed = false) {
-  const { approvals: a, delivery, assignments, continuity } = value;
-  const header = ['Session: ' + value.sessionId, 'Session dir: ' + value.dir, 'Persisted (offline)', summary(value)];
-  if (!detailed) return clean(header.join('\n'));
-  const { draftChanges, planChanges, ...drift } = continuity.changes;
-  return clean([...header,
-    a.decisions && 'Decision IDs: ' + JSON.stringify(a.decisions),
-    value.approved && 'Approved scope: ' + JSON.stringify(value.approved),
-    'Last confirmed: ' + JSON.stringify(continuity.confirmed),
-    ...draftChanges, ...planChanges.map(describeDelta),
-    'Changes since approval and baseline',
-    ...Object.entries(drift).filter(([, value]) => value !== undefined).map(([key, value]) => key + ' · ' + JSON.stringify(value)),
-    'Progress: ' + JSON.stringify(continuity.completed),
-    a.reason, value.staleRequest, ...assignments.map(t => [t.role, t.slot, t.id, t.state, t.evidence, t.error].filter(Boolean).join(' ')),
-    delivery?.summary, 'Next: ' + value.next,
-  ].filter(Boolean).join('\n'));
-}
-
-export function renderContinuityPanel(status: Status, liveRoles: string[]) {
-  const live = clean(['Live (Core)', ...liveRoles].join('\n'));
-  return {
-    summary: clean(['Persisted (offline) · ' + status.sessionId, summary(status), live].join('\n')),
-    details: renderStatus(status, true) + '\n' + live,
-  };
-}
+export { localStatus, recentEvents, type Status } from './status.js';

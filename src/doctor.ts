@@ -1,12 +1,13 @@
-import { adapterErrors, getAdapter } from './adapters/index.js';
-import { ROLE_DEFS, roleIds, readGlobalConfig, type Adapter, type GlobalConfig, type ModelCatalog, type RoleConfig, type RoleId } from './config.js';
-import { HcClient, resolveExecutable } from './hc.js';
+import { adapterErrors, getAdapter } from './adapters/agent/index.js';
+import { roleIds, type AgentDriver, type ModelCatalog, type RoleConfig, type RoleId } from './core/ports/agent.js';
+import { ROLE_DEFS, readGlobalConfig, type GlobalConfig } from './config.js';
+import { coreDiagnostic, viewDiagnostics } from './adapters/host/index.js';
 
 // Share a single discovery result between roles in one command. A new command
 // gets a new scope so a changed account or executable cannot reuse old results.
 export function catalogReader(env: NodeJS.ProcessEnv, timeout?: number) {
   const catalogs = new Map<string, Promise<ModelCatalog>>();
-  return (adapter: Adapter): Promise<ModelCatalog> => {
+  return (adapter: AgentDriver): Promise<ModelCatalog> => {
     let catalog = catalogs.get(adapter.id);
     if (!catalog) {
       const unknown: ModelCatalog = { source: 'unknown', ids: [] };
@@ -37,7 +38,7 @@ export async function modelWarnings(config: GlobalConfig, env = process.env): Pr
   return warnings.filter((line): line is string => line !== undefined);
 }
 
-function visibility(adapter: Adapter, model: string, catalog: ModelCatalog): string {
+function visibility(adapter: AgentDriver, model: string, catalog: ModelCatalog): string {
   if (adapter.commandModel) return 'Custom command · model unknown';
   if (!model) return 'CLI default · effective model unknown';
   if (catalog.source === 'cli') return catalog.ids.includes(model) ? 'Listed by current CLI' : 'Not listed by current CLI';
@@ -49,8 +50,7 @@ export async function diagnostics(config: GlobalConfig, env = process.env, read 
   const lines: string[] = [];
   for (const error of adapterErrors(env)) lines.push(`Warning: ${error}`);
   const authentication = new Map<string, string>();
-  const core = await new HcClient(env).checkHc();
-  lines.push(`hc: ${core ? 'available' : 'MISSING — rerun setup with --install-deps; https://herdr.dev/core/'}`);
+  lines.push(await coreDiagnostic(env));
   for (const role of roleIds) {
     const { cli, model } = config.roles[role];
     const adapter = getAdapter(cli, env);
@@ -69,9 +69,7 @@ export async function diagnostics(config: GlobalConfig, env = process.env, read 
   if (advisor.advisorHint) lines.push(`Advisor: ${advisor.advisorHint}`);
   lines.push('Sign-in and catalog visibility do not verify model access. No inference request was made.');
   lines.push('For independent review, consider models from different providers for Advisor, Builder, and Reviewer. All three roles can share one CLI.');
-  for (const bin of ['herdr', 'herdr-app']) {
-    lines.push(`${bin}: ${resolveExecutable(bin, env) ? 'available' : 'optional, absent'}`);
-  }
+  lines.push(...viewDiagnostics(env));
   lines.push('Isolation is declared by the adapter. Tool, soft, and prompt policies are not OS sandboxes.');
   return lines;
 }

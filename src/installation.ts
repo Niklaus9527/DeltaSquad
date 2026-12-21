@@ -3,10 +3,11 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { roleIds, withStateLock } from './config.js';
-import { resolveCommand } from './hc.js';
+import { withStateLock } from './shared/files.js';
+import { roleIds } from './core/ports/agent.js';
+import { resolveCommand } from './shared/process.js';
 import { sha256 } from './shared/hash.js';
-import { isInstallableNpmName } from './shared/validation.js';
+import { compareVersions, isInstallableNpmName } from './shared/validation.js';
 
 export interface ExecutionBuild {
   installation: string;
@@ -97,6 +98,8 @@ function digestTree(root: string): string {
 // A copy must not fall back to dependencies outside the package when an update removes the original.
 function checkContents(root: string, version: string) {
   const required = [cli, sessionProtocol, ...roleIds.map(role => `assets/roles/${role}.md`)];
+  // Earlier builds kept dispatch instructions in the Advisor contract.
+  if (compareVersions(version, '0.14.0') >= 0) required.push('assets/guides/dispatch.md');
   if (packageVersion(root) !== version || !required.every(file => lstatSync(path.join(root, file), { throwIfNoEntry: false })?.isFile())) {
     throw new Error('Incomplete DeltaSquad package');
   }

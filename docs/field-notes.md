@@ -20,7 +20,9 @@ you learn something new. Track elapsed time separately.
 - Running DSQ version, target version, starting revision alias, platform
 - Scope and reason, uncertainties at the start, risks, limits on time or cost
 - Workflow used (solo, native subagents or DSQ), first run or repeat
-- Model and declared provider for each role, CLI used, access issues
+- Model and declared provider for each role, CLI and version, real or scripted
+- First trust, draft access, requests, local confirmations and repeated prompts
+- Planned failing checks separately from unexpected defects
 - Acceptance examples, one held-out scenario, conditions for pausing work
 
 ### Decisions and interruptions

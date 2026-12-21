@@ -1,18 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { atomicWriteText, isWorkerRole } from '../config.js';
-import { needsFolderTrust } from '../hc.js';
+import { atomicWriteText } from '../shared/files.js';
+import { isWorkerRole } from '../core/ports/agent.js';
+import { observeRoles } from '../session/observations.js';
 import { pending } from '../scope.js';
-import { pinSessionTools, queueRepair } from '../serial.js';
+import { getAdapter } from '../adapters/agent/index.js';
+import { pinSessionTools, queueRepair, type serialView } from '../serial.js';
 import { dispatchAssignment, recoverAssignment, stopManagedRoles, withCurrentSession,
-  type AttachOptions, type RuntimeHc, type Session } from '../session.js';
+  type AttachOptions, type AgentHost, type Session } from '../session.js';
 import { readRuntime, writerIdentity } from '../session/binding.js';
-import { inspectProvider, workerInputActive } from '../session/runtime.js';
+import { loadSession, managedWorkers } from '../session/store.js';
+import { workerInputActive } from '../session/runtime.js';
 import { advisorDrafts } from '../shared/assignment-paths.js';
 import { isSlotNumber, isUuid } from '../shared/validation.js';
-import { approvedPlan, pendingApproval, setApprovalWait } from './approvals.js';
+import { approvedPlan, pendingApproval } from './approvals.js';
 import { localPath } from './candidate.js';
-import { localStatus, requestGate, waitOnDecision } from './commands.js';
+import { decisionTimeout, requestGate, resumeGate, waitOnDecision } from './commands.js';
+import { localStatus } from './status.js';
 import { captureCandidate, recordChecks } from './evidence.js';
 import { waitForVerification } from './verification.js';
 
@@ -35,12 +39,20 @@ function draft(s: Session, file: unknown, text: unknown) {
 
 // Only the view supplies session identity, executables, environment and Core.
 // This interface cannot approve, type into a terminal or evaluate a command.
-export function advisorActions(s: Session, options: AttachOptions, hc: RuntimeHc, signal: AbortSignal, owns: () => boolean) {
+export function advisorActions(s: Session, options: AttachOptions, hc: AgentHost, signal: AbortSignal, owns: () => boolean,
+  files?: ReturnType<typeof serialView>['files']) {
   function guard() {
     if (signal.aborted || !owns() || readRuntime(s)?.stopping) throw new Error('Advisor view changed or stopping');
   }
   function locked<T>(fn: (current: Session) => T) {
     return withCurrentSession(s, current => { guard(); return fn(current); });
+  }
+  const native = getAdapter(s.roles.advisor.cli, options.env).advisorRequests === 'files';
+  function fileChannel() {
+    const advisor = readRuntime(s)?.providers['advisor/1'];
+    if (!native || !files || !advisor?.advisorRequests || advisor.phase !== 'running'
+      || advisor.sessionFiles !== 'rules' || advisor.cli !== s.roles.advisor.cli) throw new Error('Expected a native file Advisor');
+    return files;
   }
   return async (input: Action): Promise<unknown> => {
     guard();
@@ -49,35 +61,42 @@ export function advisorActions(s: Session, options: AttachOptions, hc: RuntimeHc
         fields(input, 'file', 'text');
         return locked(current => draft(current, input.file, input.text));
       case 'gate': {
-        fields(input, 'gate', 'request', 'publicKey');
-        const { gate, request, publicKey } = input;
-        const until = Date.now() + 300_000;
+        fields(input, 'gate', 'request', native ? 'start' : 'publicKey');
+        const { gate, request, start, publicKey } = input;
+        if (start !== undefined && (start !== true || request !== undefined
+          || (gate !== 2 && gate !== 'lightweight'))) throw new Error('Expected a fresh serial plan gate');
+        const serial = start ? fileChannel() : undefined;
+        const until = Date.now() + decisionTimeout(!!serial || !!publicKey);
         const ref = await locked(current => {
           if (request !== undefined) {
             if (!isUuid(request) || gate !== undefined || publicKey !== undefined) throw new Error('Resume only by request ID');
-            return setApprovalWait(current, request, until);
+            return resumeGate(current, request, until);
           }
           if (gate !== 1 && gate !== 2 && gate !== 3 && gate !== 'lightweight') throw new Error('Invalid gate');
           if (publicKey !== undefined && (typeof publicKey !== 'string' || !/^[\w-]{59}$/.test(publicKey))) throw new Error('Invalid start key');
-          return requestGate(current, gate, until, publicKey, true);
+          return requestGate(current, gate, until, serial?.start ?? publicKey, true);
         });
         if (!ref) throw new Error('Unknown or superseded request');
-        return waitOnDecision(s, ref, until, options.dsqCommand, signal);
+        const decision = await waitOnDecision(s, ref, until, options.dsqCommand, signal);
+        if (!serial || !decision.approved) return decision;
+        return { ...decision, execution: await serial.wait(decision.id) };
       }
+      case 'repair':
+        fields(input, 'repairId', 'note');
+        return fileChannel().repair(input.repairId, input.note);
       case 'signed-repair':
+        if (native) throw new Error('Use the repair action with the current repairId');
         fields(input, 'id', 'note', 'until', 'nextKey', 'signature');
         return locked(current => queueRepair(current, input));
       case 'status': {
         fields(input);
         const runtime = readRuntime(s)!;
-        const workers = [];
-        for (const [key, provider] of Object.entries(runtime.providers)) {
-          if (key === 'advisor/1' || provider.phase !== 'running') continue;
-          const observed = await inspectProvider(s, hc, runtime, key, provider);
-          workers.push(observed.kind === 'match' ? { key, live: observed.live,
-            status: observed.terminal.status, folderTrust: observed.live && needsFolderTrust(observed.terminal) } : { key, issue: observed.kind });
-        }
-        return { ...localStatus(s), workers };
+        const observed = await observeRoles(s, hc, runtime, true);
+        guard();
+        const workers = observed.roles.map(({ key, issue, live, status, folderTrust }) =>
+          issue ? { key, issue } : { key, live, status, folderTrust });
+        const current = loadSession(s.workspace, s.sessionId, options.env);
+        return { ...localStatus(current, undefined, observed), workers, workerSelections: managedWorkers(current) };
       }
       case 'dispatch': {
         fields(input, 'role', 'slot', 'approval', 'wait');

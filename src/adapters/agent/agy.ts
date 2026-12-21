@@ -1,8 +1,10 @@
 import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { binaryCheck, execSafe } from '../hc.js';
-import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog, type RoleId, type RolePolicy } from '../config.js';
+import { binaryCheck, execSafe } from '../../shared/process.js';
+import { baseDeltaSquadEnv, modelOptions } from '../../config.js';
+import { type AgentDriver, type ModelCatalog, type RoleId, type RolePolicy } from '../../core/ports/agent.js';
 import { parseCatalog } from './shared/catalog.js';
+import { launchSettings } from '../../shared/assignment-paths.js';
 import { canTargetFile, roleFiles } from './shared/permissions.js';
 const recommended = ['Gemini 4 Neon (High)', 'Gemini 4 Neon (Low)'];
 
@@ -12,42 +14,57 @@ function exactTarget(dir: string) {
   return dir.startsWith('/') && canTargetFile(dir);
 }
 
-function permitsSessionRule(home: string, role: RoleId) {
-  // This CLI can prefer Allow over an identical Ask target. Keep interactive
-  // review if we cannot establish that the user's CLI policy has no Ask rules.
+// --settings replaces lists. Never let a generated Allow outrank an explicit Ask.
+function permissions(env: NodeJS.ProcessEnv, role: RoleId) {
+  if (!env.HOME || !path.isAbsolute(env.HOME)) return;
   try {
-    const file = path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
+    const file = path.join(env.HOME, '.gemini', 'antigravity-cli', 'settings.json');
     const entry = lstatSync(file, { throwIfNoEntry: false });
-    if (!entry) return true;
-    if (!entry.isFile()) return false;
+    if (!entry) return { allow: [], deny: [] };
+    if (!entry.isFile()) return;
     const settings = JSON.parse(readFileSync(file, 'utf8'));
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
-    if (settings.permissions !== undefined && (!settings.permissions
-      || typeof settings.permissions !== 'object' || Array.isArray(settings.permissions))) return false;
-    const ask = settings.permissions?.ask;
-    // Session settings replace the allow list. Preserve existing choices for
-    // planning and development instead of silently removing working grants.
-    const allow = settings.permissions?.allow;
-    if (role !== 'reviewer' && allow !== undefined && (!Array.isArray(allow) || allow.length)) return false;
-    return (ask === undefined || (Array.isArray(ask) && !ask.length)) && settings.toolPermission !== 'strict';
-  } catch { return false; }
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings) || settings.toolPermission === 'strict') return;
+    const policy = settings.permissions === undefined ? {} : settings.permissions;
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return;
+    const { ask = [], allow = [], deny = [] } = policy;
+    const valid = (list: unknown): list is string[] => Array.isArray(list)
+      && list.every(rule => typeof rule === 'string' && rule.trim() && !/[\x00-\x1f\x7f]/.test(rule));
+    if (!valid(ask) || ask.length || !valid(allow) || !valid(deny)) return;
+    return { allow: role === 'reviewer' ? [] : allow, deny };
+  } catch { return; }
 }
 
 async function canUseRoleFiles(dir: string, env: NodeJS.ProcessEnv, role: RoleId) {
-  if (!exactTarget(dir) || !env.HOME || !path.isAbsolute(env.HOME) || !permitsSessionRule(env.HOME, role)) return false;
-  // Probe optional switches at launch. Help can be printed on either stream.
+  const policy = permissions(env, role);
+  if (!exactTarget(dir) || !policy) return false;
   const help = await execSafe('agy', ['--help'], { env, timeout: 3000 });
   const flags = help.stdout + '\n' + help.stderr;
-  return help.ok && /^[ \t]*--settings(?:[ \t=]|$)/m.test(flags)
+  const settings = flags.match(/^[ \t]*--settings(?:[ \t=].*)?$/m)?.[0];
+  return help.ok && !!settings && (!(policy.allow.length || policy.deny.length) || /\bfile path\b/i.test(settings))
     && (role !== 'reviewer' || /^[ \t]*--mode[ \t=].*\bplan\b/m.test(flags));
 }
 
-function toolPolicy(req: RolePolicy) {
+function nativeRules(req: RolePolicy) {
   const files = roleFiles(req);
-  if (!files.length) return;
   if (!files.every(rule => exactTarget(rule.file))) throw new Error('Invalid role file path');
-  const allow = files.map(({ file, access }) => `${access}_file(${file})`);
-  return ['--settings', JSON.stringify({ permissions: { allow } })];
+  return files.map(({ file, access }) => `${access}_file(${file})`);
+}
+
+function sessionSettings(req: RolePolicy, env: NodeJS.ProcessEnv) {
+  const policy = permissions(env, req.role);
+  if (!policy) throw new Error('Role policy changed during startup');
+  if (!policy.allow.length && !policy.deny.length) return;
+  const allow = [...new Set([...policy.allow, ...nativeRules(req)])];
+  return JSON.stringify({ permissions: { allow, deny: policy.deny } });
+}
+
+function toolPolicy(req: RolePolicy) {
+  const allow = nativeRules(req);
+  if (!allow.length) return;
+  if (req.settingsFile && (!req.fileRuleInstance || req.settingsFile !== path.join(req.sessionDir, launchSettings(req.fileRuleInstance)))) {
+    throw new Error('Invalid role settings path');
+  }
+  return ['--settings', req.settingsFile ?? JSON.stringify({ permissions: { allow } })];
 }
 
 async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {
@@ -64,10 +81,10 @@ async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<Mod
   }
   return { source: 'unknown', ids: [] };
 }
-export const agy: Adapter = {
+export const agy: AgentDriver = {
   id: 'agy', displayName: 'Antigravity',
   familyHint: 'gemini', isolation: 'soft-policy',
-  builtin: true, canUseRoleFiles, toolPolicy, advisorRequests: 'files',
+  builtin: true, canUseRoleFiles, sessionSettings, toolPolicy, advisorRequests: 'files',
   install: {
     kind: 'manual', minimumNode: 20,
     hint: 'Install Antigravity CLI from https://antigravity.google/',

@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { canonicalWorkspace, withStateLock } from '../src/config.js';
+import { withStateLock } from '../src/shared/files.js';
+import { canonicalWorkspace } from '../src/config.js';
 import {
   approvalOutcome, approvalStatus, approvedPlan, bindLightweight, inspectApprovals, confirmApproval, nodeTest, parsePlan, planTemplate, planSummary,
   previewApproval, requestApproval, returnForDiscussion, setApprovalWait,

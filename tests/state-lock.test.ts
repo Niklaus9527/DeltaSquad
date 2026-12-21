@@ -9,9 +9,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { withStateLock } from '../src/config.js';
+import { withStateLock } from '../src/shared/files.js';
 
-const configModule = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/config.js')).href;
+const filesModule = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/shared/files.js')).href;
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'dsq-state-lock-'));
@@ -49,7 +49,7 @@ const contender = String.raw`
 `;
 async function contend(lock: string, root: string, processes: number, count: number): Promise<void> {
   const children = Array.from({ length: processes }, () => spawn(process.execPath,
-    ['--input-type=module', '-e', contender, configModule, lock, root, String(count)], { shell: false }));
+    ['--input-type=module', '-e', contender, filesModule, lock, root, String(count)], { shell: false }));
   const results = children.map(completed);
   try {
     const settled = await Promise.allSettled(results);
@@ -114,7 +114,7 @@ test('SIGKILL of an actual lock holder permits competing real processes to recov
       await new Promise(() => { setInterval(() => {}, 1000); });
     });
   `;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', source, configModule, f.lock, f.root], { shell: false });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source, filesModule, f.lock, f.root], { shell: false });
   const exited = new Promise(resolve => child.once('exit', resolve));
   try {
     await waitFile(path.join(f.root, 'held'), child);
@@ -147,7 +147,7 @@ test('interruption before writing owner data cannot leave an empty public lock',
       };
       syncBuiltinESMExports();
       await withStateLock(process.argv[2], async () => process.exit(74));
-    `, configModule, f.lock], { shell: false, encoding: 'utf8', timeout: 10000 });
+    `, filesModule, f.lock], { shell: false, encoding: 'utf8', timeout: 10000 });
     assert.equal(child.status, 73, child.stderr);
     assert.equal(existsSync(f.lock), false);
     await withStateLock(f.lock, async () => assert.equal(JSON.parse(readFileSync(f.lock, 'utf8')).pid, process.pid));

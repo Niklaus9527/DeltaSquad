@@ -1,20 +1,21 @@
 import path from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { roleIds, withStateLock, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, HcError, isTerminalNotFound, type Terminal } from './hc.js';
+import { roleIds, type RoleConfig, type RoleId, type WorkerRole } from './core/ports/agent.js';
+import type { Terminal } from './core/ports/host.js';
+import { createHost, HostError, isTerminalNotFound } from './adapters/host/index.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
 import { dispatchScope, generatedHandoff, prepareDispatch, readHandoff } from './dispatch.js';
 import { handoffPath } from './shared/assignment-paths.js';
-import { builderTargets } from './adapters/index.js';
+import { builderTargets } from './adapters/agent/index.js';
 import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { isLive, recordDiagnostic } from './session/store.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider, workerInputActive } from './session/runtime.js';
 import { collectTaskReceipt, reconcileRole, resolveRole, type ReceiptClock, type ReceiptRead } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
-import type { AttachOptions, DispatchResult, Runtime, RuntimeHc, Session, WorkerOptions } from './session/types.js';
+import type { AttachOptions, DispatchResult, Runtime, AgentHost, Session, WorkerOptions } from './session/types.js';
 
 export type * from './session/types.js';
 export * from './session/store.js';
@@ -49,7 +50,7 @@ function verifyTarget(session: Session, role: WorkerRole, key: string, runtime: 
 }
 
 async function resolveWorker(session: Session, role: WorkerRole, key: string, options: WorkerOptions,
-  plan: Plan, runtime: Runtime, hc: RuntimeHc) {
+  plan: Plan, runtime: Runtime, hc: AgentHost) {
   const { cli, model } = plan.roles[role];
   const launch = { ...options, cli, model, cwd: plan.workspace, preserveLive: true };
   const override = options.cwd !== undefined || options.cli !== undefined || options.model !== undefined;
@@ -87,7 +88,7 @@ function existingTask(runtime: Runtime, handoff: ReturnType<typeof readHandoff>)
 }
 
 export async function dispatchAssignment(session: Session, role: RoleId, slot: number, options: DispatchOptions,
-  hc: RuntimeHc = new HcClient(options.env)): Promise<DispatchResult> {
+  hc: AgentHost = createHost(options.env)): Promise<DispatchResult> {
   const clock: ReceiptClock = { source: 'dispatch', started: performance.now() };
   const enteredAt = new Date().toISOString();
   if (role === 'advisor') throw new Error('Advisor cannot receive worker dispatch');
@@ -249,7 +250,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
 }
 
 // A later --status call has its own monotonic clock, never a duration since another process sent.
-export async function recoverAssignment(session: Session, id: string, hc: RuntimeHc = new HcClient(), timeoutMs = 0,
+export async function recoverAssignment(session: Session, id: string, hc: AgentHost = createHost(), timeoutMs = 0,
   mode: 'recover' | 'failed-send' = 'recover',
   clock: ReceiptClock = { source: 'recovery', started: performance.now() }, signal?: AbortSignal): Promise<DispatchResult> {
   const deadline = performance.now() + timeoutMs;
@@ -270,7 +271,7 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
       if (mode === 'failed-send' && task.cliBlocked) return task;
       if (result.stopWaiting || final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
     } catch (error) {
-      if (final || !(error instanceof HcError) || isTerminalNotFound(error)) throw error;
+      if (final || !(error instanceof HostError) || isTerminalNotFound(error)) throw error;
       read = 'poll';
     }
     // No lock spans a wait. An early wakeup may be an unrelated notification
@@ -293,7 +294,7 @@ export async function recoverAssignment(session: Session, id: string, hc: Runtim
   }
 }
 
-async function readAssignment(session: Session, id: string, hc: RuntimeHc, read: ReceiptRead, clock: ReceiptClock) {
+async function readAssignment(session: Session, id: string, hc: AgentHost, read: ReceiptRead, clock: ReceiptClock) {
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');

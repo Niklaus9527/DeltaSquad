@@ -1,6 +1,6 @@
 {
   "name": "deltasquad",
-  "version": "0.13.3",
+  "version": "0.14.0",
   "description": "Multi-agent orchestration for software development. Clarify what you need with your Advisor and approve the plan. Your squad turns that plan into working code for your final sign-off.",
   "license": "MIT",
   "type": "module",

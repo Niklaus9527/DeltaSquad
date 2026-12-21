@@ -61,7 +61,9 @@ async function resolveTools() {
     cpSync(path.join(repository, 'node_modules', dependency), path.join(parserRoot, 'node_modules', dependency), { recursive: true });
   }
   const { prependManagedBinPath } = await import(pathToFileURL(path.join(parserRoot, 'src', 'setup.js')).href);
-  productionHc = await import(pathToFileURL(path.join(parserRoot, 'src', 'hc.js')).href);
+  const module = file => import(pathToFileURL(path.join(parserRoot, 'src', file)).href);
+  productionHc = { ...await module('shared/process.js'), ...await module('adapters/host/herdr/client.js'),
+    ...await module('adapters/host/herdr/views.js') };
   approvals = await import(pathToFileURL(path.join(parserRoot, 'src', 'control', 'approvals.js')).href);
   const configured = { ...inherited };
   prependManagedBinPath(configured);
@@ -76,7 +78,9 @@ async function resolveTools() {
   env[pathKey] = [...new Set([...Object.values(toolPaths).map(value => path.dirname(value)),
     ...(env[pathKey] || '').split(path.delimiter).filter(Boolean)])].join(path.delimiter);
   prependManagedBinPath(env);
-  save('resolved-tools.json', { executables: toolPaths, hcSourceSha256: hash(readFileSync(path.join(repository, 'src/hc.ts'))) });
+  const sources = ['shared/process', ...['client', 'protocol', 'views'].map(name => 'adapters/host/herdr/' + name)];
+  const sourceHashes = Object.fromEntries(sources.map(name => [name, hash(readFileSync(path.join(repository, 'src', name + '.ts')))]));
+  save('resolved-tools.json', { executables: toolPaths, sourceHashes });
 }
 function execute(binary, args, extra = {}, timeout = 195000) {
   const command = commands[binary] || { bin: binary, args: [] };

@@ -1,5 +1,6 @@
-import type { RoleId, RoleConfig, IsolationLevel, BuiltCommand } from '../config.js';
-import type { HcClient, CoreIdentity, Terminal, Frontend, ViewRecord, ViewerTarget, WorkerInput } from '../hc.js';
+import type { RoleId, RoleConfig, IsolationLevel, BuiltCommand } from '../core/ports/agent.js';
+import type { Frontend, ViewRecord, ViewerTarget } from '../core/ports/host.js';
+export type { AgentHost } from '../core/ports/host.js';
 
 export type RoleOverrides = Partial<Record<RoleId, Partial<RoleConfig>>>;
 export type SessionRoles = Record<RoleId, RoleConfig & { isolation: IsolationLevel }>;
@@ -24,16 +25,6 @@ export interface WorkerOptions {
   noWait?: boolean;
   // Supplied only by the writable view for an approved built-in launch.
   pinLaunch?: (executable: string) => string;
-}
-type HcApi = Pick<HcClient, 'listTerminals' | 'runWorker' | 'killAndRemove'>;
-export interface RuntimeHc extends HcApi {
-  readonly env?: NodeJS.ProcessEnv;
-  coreIdentity(): Promise<CoreIdentity>;
-  getTerminal(address: string): Promise<Terminal>;
-  runRole(input: WorkerInput, parent?: string): Promise<Terminal>;
-  sendAssignment(address: string, message: string): Promise<{ ok: boolean; stdout: string; stderr: string }>;
-  waitForOutput?(address: string, timeoutMs: number): Promise<void>;
-  readOutput(address: string): Promise<string>;
 }
 export interface TerminalIdentity {
   id?: string | number;

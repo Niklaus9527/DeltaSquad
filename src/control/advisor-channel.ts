@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { atomicWriteJson } from '../config.js';
-import { redactDiagnosticsText } from '../hc.js';
+import { atomicWriteJson } from '../shared/files.js';
+import { redactDiagnosticsText } from '../adapters/host/index.js';
 import { advisorInput, readRuntime, writerIdentity } from '../session/binding.js';
 import type { Session } from '../session/types.js';
 import { advisorFiles } from '../shared/assignment-paths.js';

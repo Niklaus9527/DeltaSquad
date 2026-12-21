@@ -8,7 +8,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { ContinuityMenu, DecisionMenu, MenuInput } from '../src/control/interaction.js';
 import { approvedPlan, confirmApproval, planTemplate, previewApproval, type Context, type Gate, type Plan } from '../src/control/approvals.js';
-import { nextAction, renderContinuityPanel } from '../src/control/commands.js';
+import { nextAction } from '../src/control/status.js';
+import { renderContinuityPanel } from '../src/cli/status.js';
 import { captureCandidate, ensureBaseline, recordChecks, sealReport } from '../src/control/evidence.js';
 import { hasPendingVerification } from '../src/control/verification.js';
 import { loadSession } from '../src/session/store.js';
@@ -894,6 +895,26 @@ test('model preflight probes cold launches but skips verified live workers and r
   } finally { f.clean(); }
 });
 
+test('Advisor using the coordination channel can inspect details without opening the Core socket', { skip: process.platform === 'win32' }, t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { advisor } = f.start('task', '--advisor-cli', 'codex', '--advisor-model', 'plan-model');
+  assert.match(f.ok('status', 'task', '--details').stdout, /Live \(Core\)/);
+  const before = f.calls().length;
+  const cwd = advisor.argv[advisor.argv.indexOf('-C') + 1];
+  assert.notEqual(cwd, f.workspace);
+  const result = spawnSync(process.execPath, [f.cli, 'status', 'task', '--details'], {
+    cwd, env: advisor.env, encoding: 'utf8', shell: false, timeout: 20000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const details = result.stdout;
+  assert.equal(details.match(/^Next: /gm)?.length, 1);
+  assert.match(details, /Persisted \(offline\)/);
+  assert.doesNotMatch(details, /Live \(Core\)/);
+  assert.equal(f.calls().length, before);
+});
+
 test('Advisor progress stays local for its own session unless live details are requested', t => {
   const f = fixture();
   t.after(f.clean);
@@ -999,6 +1020,30 @@ test('session listings fingerprint command roles without changing saved commands
   }
   assert.equal(JSON.parse(f.ok('status', 'task', '--json').stdout).roles.builder.modelFingerprint, fingerprint);
   assert.equal(readFileSync(metadata, 'utf8'), contents);
+});
+
+test('managed worker input hints require a verified assignment history', t => {
+  const f = fixture();
+  t.after(f.clean);
+  f.ok('setup', '--preset', 'agy-codex', '--yes');
+  const { dir } = f.start('task', '--with', 'builder=1');
+  const file = path.join(dir, 'runtime.json'), runtime = JSON.parse(readFileSync(file, 'utf8'));
+  const provider = runtime.providers['builder/1'], id = randomUUID();
+  const rows = f.terminals();
+  Object.assign(rows.find(row => row.labels.ds_role === 'builder')!, { status: { state: 'blocked' } });
+  writeFileSync(f.env.DSQ_TEST_STATE!, JSON.stringify(rows));
+  runtime.views.worker = { role: 'builder', slot: 1, provider, target: { core: runtime.core }, view: { managed: true } };
+  const valid = { [id]: { id, role: 'builder', slot: 1, provider, state: 'intent' } };
+  const inspect = (assignments: unknown) => {
+    writeFileSync(file, JSON.stringify({ ...runtime, assignments }));
+    return f.ok('status', 'task').stdout;
+  };
+  if (process.platform !== 'win32') assert.match(inspect(valid), /in the worker view for input options/);
+  for (const broken of [null, { broken: null }, { ...valid, broken: null }]) {
+    const output = inspect(broken);
+    assert.match(output, /verify the session runtime/);
+    assert.doesNotMatch(output, /input options|Review in a separate/);
+  }
 });
 
 test('worker list, stop and live details expose only public terminal fields', t => {
@@ -1287,7 +1332,7 @@ for (const mode of ['terminal', 'echo-stdout', 'echo-stderr']) {
     const runtime = JSON.parse(readFileSync(f.runtime, 'utf8'));
     const { address, instance } = runtime.providers['builder/1'];
     const target = { address, instance, core: runtime.core };
-    const module = new URL('../src/hc.js', import.meta.url).href;
+    const module = new URL('../src/adapters/host/herdr/views.js', import.meta.url).href;
     f.arm(1);
     const before = f.calls().length;
     const run = spawnSync(process.execPath, ['--input-type=module', '-e', `

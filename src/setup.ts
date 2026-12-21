@@ -1,46 +1,16 @@
 import * as p from '@clack/prompts';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { getAdapter, listAdapters, validateRoleConfig, type ModelOption } from './adapters/index.js';
-import { configDir, loadPresets, resolveAssetsDir, roleIds, ROLE_DEFS, squadRoles, stateRoot, writeGlobalConfig, type AuthStatus, type GlobalConfig, type RoleId } from './config.js';
+import { getAdapter, listAdapters, validateRoleConfig, type ModelOption } from './adapters/agent/index.js';
+import { roleIds, type RoleId } from './core/ports/agent.js';
+import { configDir, loadPresets, resolveAssetsDir, ROLE_DEFS, squadRoles, stateRoot, writeGlobalConfig, type GlobalConfig } from './config.js';
 import { catalogReader, diagnostics } from './doctor.js';
 import { compareVersions, isInstallableNpmName } from './shared/validation.js';
-import { execSafe, resolveExecutable } from './hc.js';
+import { execSafe, resolveExecutable, versionOf } from './shared/process.js';
 
-export type InterfaceMode = 'plain' | 'tui' | 'gui';
-interface Artifact {
-  kind: 'binary' | 'zip' | 'tar';
-  source: string;
-  integrity: string;
-  member?: string;
-  executable?: string;
-  alias?: boolean;
-}
-interface Recipe {
-  binary: string;
-  version: string;
-  minimumVersion: string;
-  documentation: string;
-  login: string;
-  platforms: Record<string, Artifact>;
-}
-export interface Dependency {
-  id: string;
-  available: boolean;
-  installable: boolean;
-  installKind: 'core' | 'npm' | 'manual';
-  authentication: AuthStatus;
-  hint: string;
-  login: string;
-  documentation?: string;
-  path?: string;
-  detectedVersion?: string;
-  package?: string;
-  minimumNode?: number;
-  recipe?: Recipe;
-  artifact?: Artifact;
-}
+import { hostDependencies, hostInterfaces, desktopHint, type InterfaceMode, type Dependency } from './adapters/host/index.js';
+export type { InterfaceMode, Dependency } from './adapters/host/index.js';
 
 export function prependManagedBinPath(env = process.env): void {
   const root = stateRoot(env);
@@ -50,41 +20,8 @@ export function prependManagedBinPath(env = process.env): void {
 }
 export const applyToolPaths = prependManagedBinPath;
 
-function coreRecipes(): Record<string, Recipe> {
-  return JSON.parse(readFileSync(path.join(resolveAssetsDir(), 'install/core.json'), 'utf8'));
-}
-async function versionOf(executable: string | undefined, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  if (!executable) return undefined;
-  const result = await execSafe(executable, ['--version'], { env });
-  return result.ok ? /\b(\d+\.\d+\.\d+)\b/.exec(result.stdout + result.stderr)?.[1] : undefined;
-}
 export async function dependencyPlan(config: GlobalConfig, ui: InterfaceMode, env = process.env, platform = process.platform, arch = process.arch): Promise<Dependency[]> {
-  if (!['plain', 'tui', 'gui'].includes(ui)) throw new Error(`Unsupported interface: ${ui}`);
-  const recipes = coreRecipes();
-  const plan: Dependency[] = [];
-  for (const id of ui === 'tui' ? ['hc', 'herdr'] : ['hc']) {
-    const recipe = recipes[id];
-    const artifact = recipe.platforms[`${platform}-${arch}`];
-    const executable = resolveExecutable(recipe.binary, env);
-    const detectedVersion = await versionOf(executable, env);
-    plan.push({
-      id, recipe, artifact, installKind: 'core', installable: Boolean(artifact),
-      available: Boolean(detectedVersion && compareVersions(detectedVersion, recipe.minimumVersion) >= 0),
-      path: executable, detectedVersion, authentication: 'unknown',
-      documentation: recipe.documentation, login: recipe.login,
-      hint: artifact ? `Install ${recipe.version} from ${artifact.source}` : `No managed installer for ${platform}-${arch}; see ${recipe.documentation}`,
-    });
-  }
-  if (ui === 'gui') {
-    const desktop = '/Applications/Herdr.app/Contents/MacOS/Herdr';
-    const found = resolveExecutable('herdr-app', env) || (platform === 'darwin' && existsSync(desktop) ? desktop : undefined);
-    plan.push({
-      id: 'herdr-app', installKind: 'manual', installable: false, available: Boolean(found), path: found,
-      authentication: 'unknown', documentation: 'https://herdr.dev/download/',
-      login: 'Open Herdr desktop app to grant host permissions',
-      hint: `Install the official Herdr desktop app for ${platform}-${arch}: https://herdr.dev/download/`,
-    });
-  }
+  const plan = await hostDependencies(ui, env, platform, arch);
   const ids = [...new Set(roleIds.map(role => config.roles[role].cli))];
   for (const id of ids) {
     const adapter = getAdapter(id, env);
@@ -103,7 +40,7 @@ export async function dependencyPlan(config: GlobalConfig, ui: InterfaceMode, en
   return plan;
 }
 
-function validateArtifact(artifact: Artifact): { algorithm: string; digest: Buffer } {
+function validateArtifact(artifact: NonNullable<Dependency['artifact']>): { algorithm: string; digest: Buffer } {
   if (!artifact || !['binary', 'zip', 'tar'].includes(artifact.kind) || new URL(artifact.source).protocol !== 'https:') throw new Error('Unverified installation source; HTTPS is required');
   const match = /^(sha256|sha512)-([a-zA-Z0-9+/]+={0,2})$/.exec(artifact.integrity);
   if (!match || Buffer.from(match[2], 'base64').length !== (match[1] === 'sha256' ? 32 : 64)) throw new Error('Unverified installer integrity');
@@ -237,12 +174,10 @@ export async function setup(options: { preset?: string; yes?: boolean; ui?: Inte
   if (!options.yes) {
     p.intro('Δ DeltaSquad Setup');
     if (!options.ui) {
-      const interfaces: { value: InterfaceMode; label: string; hint?: string }[] = [{ value: 'plain', label: 'Terminal' }];
-      if (coreRecipes().herdr.platforms[`${process.platform}-${process.arch}`]) interfaces.unshift({ value: 'tui', label: 'Herdr TUI' });
-      if (['darwin', 'linux', 'win32'].includes(process.platform)) interfaces.push({ value: 'gui', label: 'Herdr GUI', hint: 'Install the official desktop app: https://herdr.dev/download/' });
+      const interfaces = hostInterfaces();
       ui = answer(await p.select<InterfaceMode>({ message: 'Interface', initialValue: interfaces[0].value, options: interfaces }));
     }
-    if (ui === 'gui') p.note('Install the official Herdr desktop app and grant host permissions: https://herdr.dev/download/', 'Herdr GUI');
+    if (ui === 'gui') p.note(desktopHint.text, desktopHint.title);
     const mode = answer(await p.select({
       message: 'Choose setup mode',
       options: [

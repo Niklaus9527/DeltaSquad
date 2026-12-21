@@ -4,7 +4,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readlinkSync, readSync } fro
 import path from 'node:path';
 import { canonicalWorkspace } from '../config.js';
 import { worktreeRoot } from '../scope.js';
-import { resolveCommand } from '../hc.js';
+import { resolveCommand } from '../shared/process.js';
 import { sha256 } from '../shared/hash.js';
 
 export { sha256 };

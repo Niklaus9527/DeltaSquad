@@ -1,11 +1,12 @@
 import { isUtf8 } from 'node:buffer';
 import { closeSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteText, type WorkerRole } from './config.js';
+import { atomicWriteText } from './shared/files.js';
+import type { WorkerRole } from './core/ports/agent.js';
 import { workerInputPath, dispatchPath, documentPath, evidencePath, handoffPath, isReviewReport } from './shared/assignment-paths.js';
 import { approvedPlan, bindLightweight, type Context } from './control/approvals.js';
 import { localPath } from './control/candidate.js';
-import { reviewBasis, type captureCandidate } from './control/evidence.js';
+import { repairContext, reviewBasis, type captureCandidate } from './control/evidence.js';
 import { scopedFiles } from './scope.js';
 import { sha256 } from './shared/hash.js';
 import { isUuid } from './shared/validation.js';
@@ -161,7 +162,11 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
     if (workerInstance) {
       let input = scoped && !includeFiles ? scoped + '\n\n' : '';
       input += snapshots.map(([name, body]) => `# ${name}\n\n${body}\n\n`).join('');
-      if (evidence) input += reviewLogs(dir, evidence);
+      if (evidence && candidate) {
+        const context = repairContext(session, candidate, Object.values(assignments ?? {}));
+        if (context) input += '# Repair comparison (previous evidence only)\n\n' + JSON.stringify(context) + '\n\n';
+        input += reviewLogs(dir, evidence);
+      }
       const target = localPath(dir, workerInputPath(workerInstance));
       atomicWriteText(target, input);
       bindings.inputDigest = sha256(input);

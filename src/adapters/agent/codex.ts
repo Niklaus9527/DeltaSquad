@@ -1,10 +1,11 @@
-import { binaryCheck, execSafe } from '../hc.js';
+import { binaryCheck, execSafe } from '../../shared/process.js';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { baseDeltaSquadEnv, modelOptions, type Adapter, type ModelCatalog } from '../config.js';
+import { baseDeltaSquadEnv, modelOptions } from '../../config.js';
+import { type AgentDriver, type ModelCatalog } from '../../core/ports/agent.js';
 import { parseCatalog } from './shared/catalog.js';
-import { advisorFiles, builderScratch } from '../shared/assignment-paths.js';
+import { advisorFiles, builderScratch } from '../../shared/assignment-paths.js';
 
 async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {
   const result = await execSafe('codex', ['debug', 'models'], { env, timeout });
@@ -26,7 +27,7 @@ export function tomlQuote(value: string): string {
     return escapes[char] ?? `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`;
   }) + '"';
 }
-export const codex: Adapter = {
+export const codex: AgentDriver = {
   id: 'codex', displayName: 'Codex',
   familyHint: 'openai', isolation: 'os-sandbox',
   builtin: true, reviewerCwd: 'report_dir', builderCwd: 'scratch', advisorRequests: 'directory',

@@ -41,7 +41,7 @@ state, configuration and Core socket separate from the coordinating process.
 
 Keep modules focused on a responsibility. Share behavior through small
 interfaces when real use cases need it. Keep vendor-specific probes and
-argument construction under `src/adapters/`. A single CLI may offer
+argument construction under `src/adapters/agent/`. A single CLI may offer
 several providers, so test the effective role and model independently.
 
 Keep the English and Chinese READMEs aligned on the main workflow, command

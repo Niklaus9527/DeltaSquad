@@ -6,11 +6,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { atomicWriteJson, writeGlobalConfig } from '../src/config.js';
+import { atomicWriteJson } from '../src/shared/files.js';
+import { writeGlobalConfig } from '../src/config.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { sha256 } from '../src/shared/hash.js';
 import { isUuid } from '../src/shared/validation.js';
-import { HcClient, resolveCommand } from '../src/hc.js';
+import { resolveCommand } from '../src/shared/process.js';
+import { HcClient } from '../src/adapters/host/herdr/client.js';
 import { serialView } from '../src/serial.js';
 import { repairKey } from '../src/control/repair-key.js';
 import { newRuntime, persistRuntime } from '../src/session/runtime.js';
@@ -19,7 +21,7 @@ import { initSession } from '../src/session/store.js';
 import { approvedPlan, confirmApproval, nodeTest, parsePlan, planTemplate, requestApproval, type Plan } from '../src/control/approvals.js';
 import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewBasis } from '../src/control/evidence.js';
 import { testCounts } from '../src/control/executor.js';
-import { captureAndVerify, hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
+import { captureAndVerify, checkEnvironment, hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
 import { approvalListener, localStatus, waitOnDecision } from '../src/control/commands.js';
 import { localBatchConsent, localTools } from '../src/control/local-checks.js';
 
@@ -113,7 +115,8 @@ test('combined verification rejects scope or Git drift, outstanding work and pen
   writeFileSync(head, 'ref: refs/heads/dsq-verification-other\n');
   await assert.rejects(captureAndVerify(f.s), /Git HEAD/);
   writeFileSync(head, original);
-  f.write('runtime.json', JSON.stringify({ ...f.runtime, assignments: { review: { state: 'intent', role: 'reviewer' } } }));
+  const task = { id: randomUUID(), state: 'intent', role: 'reviewer', slot: 1 };
+  f.write('runtime.json', JSON.stringify({ ...f.runtime, assignments: { [task.id]: task } }));
   await assert.rejects(captureAndVerify(f.s), /outstanding assignment/);
   persistRuntime(f.s, f.runtime);
   requestApproval(f.s, 'lightweight');
@@ -215,6 +218,8 @@ test('verify reports an undelivered request immediately when no writable view ca
   assert.ok(result.stdout.trim(), result.stderr || 'Expected an undelivered verification response');
   const response = JSON.parse(result.stdout);
   assert.equal(response.status, 'undelivered');
+  assert.equal(response.availability, 'unknown');
+  assert.match(response.next, /Do not assume execution is available/);
   assert.match(response.details, /writable Advisor view/);
   assert.equal(hasPendingVerification(f.s), false);
   assert.match(localStatus(f.s).next, /writable Advisor view/);
@@ -653,6 +658,7 @@ if (process.platform !== 'win32') {
     confirmApproval(s, request.id);
     preview.accept();
     writeFileSync(script, 'changed before dispatch');
+    await assert.rejects(checkEnvironment(s, plan, consent), /outside approved files/);
     const approval = approvedPlan(s);
     ensureBaseline(s, approval);
     const candidate = captureCandidate(s, approval);
@@ -660,6 +666,7 @@ if (process.platform !== 'win32') {
     writeFileSync(script, 'original');
     const git = resolveCommand('git', ['add', '--', 'small.test.cjs']);
     assert.equal(spawnSync(git.bin, git.args, { cwd: s.workspace, shell: false }).status, 0);
+    await assert.rejects(checkEnvironment(s, plan, consent), /Git state/);
     assert.throws(() => consent.claim(request.id, 'staged', localTools(plan, s.dir)), /Git state/);
   });
 
@@ -724,6 +731,15 @@ if (process.platform !== 'win32') {
     assert.equal(consent.claim(gate.id, 'pending', localTools(plan, f.s.dir)), false);
     confirmApproval(f.s, gate.id);
     preview.accept();
+    for (const [view, renewal] of [[consent, false], [localBatchConsent(), true]] as const) {
+      await requestVerification(f.s);
+      await serviceChecks(f.s, async () => assert.fail('Preflight must never prompt'),
+        f.observer.signal, () => true, undefined, view);
+      const { details } = f.read('control/preflight.json');
+      assert.equal(details.confirmation, 'gate');
+      assert.equal(details.renewalRequired, renewal);
+      assert.equal(details.requiresBatchConfirmation, renewal);
+    }
     const approval = approvedPlan(f.s);
     const verify = async () => {
       const candidate = captureCandidate(f.s, approval);
@@ -733,6 +749,9 @@ if (process.platform !== 'win32') {
       assert.equal(f.read('control/verification.json').status, 'passed');
       assert.equal(consent.claim(gate.id, candidate.revision, localTools(plan, f.s.dir)), false);
     };
+    const spent = localBatchConsent();
+    spent.preview(f.s, plan, gate.id)!.accept(['1', '2', '3', '4']);
+    await assert.rejects(checkEnvironment(f.s, plan, spent), /No automatic run remains/);
     await verify();
     writeFileSync(f.source, 'console.log("repair")');
     await verify();
@@ -770,12 +789,51 @@ if (process.platform !== 'win32') {
     assert.equal(f.status().checks[0].status, 'passed');
   });
 
+  test('preflight distinguishes a draft from a separate approval without a local grant', async t => {
+    const f = fixture(t, '', [local('build')]);
+    const probe = async () => {
+      await requestVerification(f.s);
+      await f.run();
+      return f.read('control/preflight.json').details;
+    };
+    const approved = await probe();
+    assert.equal(approved.confirmation, 'per-candidate');
+    assert.equal(approved.requiresBatchConfirmation, true);
+    f.write('02-design.md', 'Updated verification plan');
+    const draft = await probe();
+    assert.equal(draft.confirmation, 'gate');
+    assert.equal(draft.requiresBatchConfirmation, false);
+    assert.equal(f.read('evidence/index.json').results.length, 0);
+  });
+
+  test('preflight reports the managed draft route only while an Advisor writer is active', async t => {
+    const f = fixture(t, '', [local('build')]);
+    f.runtime.providers['advisor/1'] = { address: 'test', instance: randomUUID(), phase: 'running',
+      cli: 'custom', model: 'unused', cwd: f.s.workspace, advisorRequests: true };
+    persistRuntime(f.s, f.runtime);
+    const details = await checkEnvironment(f.s, f.plan);
+    assert.equal(details.advisorDraftAccess, 'managed');
+    assert.equal(details.modelAccess, 'unknown');
+    f.runtime.stopping = true;
+    persistRuntime(f.s, f.runtime);
+    assert.equal((await checkEnvironment(f.s, f.plan)).advisorDraftAccess, 'unknown');
+    f.runtime.stopping = false;
+    f.runtime.writer!.revoked = true;
+    persistRuntime(f.s, f.runtime);
+    assert.equal((await checkEnvironment(f.s, f.plan)).advisorDraftAccess, 'unknown');
+  });
+
   test('local preflight separates batch trust from required external reports without exposing PATH', async t => {
     const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit', source: 'self' }, { id: 'extra', command: 'sample', optional: true }]);
+    f.write('02-design.md', 'New draft for the next gate');
     await requestVerification(f.s);
     await f.run();
     const { details } = f.read('control/preflight.json');
     assert.equal(details.requiresBatchConfirmation, false);
+    assert.equal(details.execution, 'explicit');
+    assert.equal(details.confirmation, 'gate');
+    assert.equal(details.advisorDraftAccess, 'unknown');
+    assert.equal(details.modelAccess, 'unknown');
     assert.deepEqual(details.requiredReports, ['external']);
     assert.equal(details.env, undefined);
     assert.equal(f.read('evidence/index.json').results.length, 0);

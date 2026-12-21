@@ -1,12 +1,17 @@
 import path from 'node:path';
-import { existsSync } from 'node:fs';
+import { localPath } from '../control/candidate.js';
+import { launchSettings } from '../shared/assignment-paths.js';
+import { existsSync, rmSync } from 'node:fs';
 import { runtimePath, readRuntime, withSessionState, processExists } from './binding.js';
 export { runtimePath, readRuntime, processExists, writerActive } from './binding.js';
-import { atomicWriteJson, canonicalWorkspace, roleIds, type RoleId } from '../config.js';
-import { HcClient, HcResponseError, HcTargetError, formatCoreIdentity, isTerminalNotFound, type CoreIdentity, type Terminal } from '../hc.js';
+import { atomicWriteJson } from '../shared/files.js';
+import { roleIds, type RoleId } from '../core/ports/agent.js';
+import { canonicalWorkspace } from '../config.js';
+import { formatCoreIdentity, type CoreIdentity, type Terminal } from '../core/ports/host.js';
+import { createHost, HostResponseError, HostTargetError, isTerminalNotFound } from '../adapters/host/index.js';
 import { sha256 } from '../shared/hash.js';
 import { isSlotNumber } from '../shared/validation.js';
-import type { Runtime, RuntimeHc, Session, ProviderRecord, TerminalIdentity } from './types.js';
+import type { Runtime, AgentHost, Session, ProviderRecord, TerminalIdentity } from './types.js';
 import { appendEvent, isLive } from './store.js';
 
 export function newRuntime(session: Session, core: CoreIdentity): Runtime {
@@ -26,7 +31,7 @@ export function workerInputActive(runtime: Runtime, instance: string) {
   const owner = runtime.workerInputs?.[instance];
   return !!owner && processExists(owner.pid);
 }
-export function discardProvider(runtime: Runtime, key: string): void {
+export function discardProvider(session: Session, runtime: Runtime, key: string): void {
   const record = runtime.providers[key];
   if (!record || hasUnresolved(runtime, record)) return;
   for (const stored of Object.values(runtime.views)) {
@@ -35,14 +40,15 @@ export function discardProvider(runtime: Runtime, key: string): void {
       if (runtime.writer?.id && runtime.views[runtime.writer.id] === stored) runtime.writer.revoked = true;
     }
   }
+  if (record.sessionFiles === 'rules') rmSync(localPath(session.dir, launchSettings(record.instance)), { force: true });
   delete runtime.providers[key];
 }
-export async function updateRuntime<T>(session: Session, hc: RuntimeHc, action: (runtime: Runtime) => Promise<T>): Promise<T> {
+export async function updateRuntime<T>(session: Session, hc: AgentHost, action: (runtime: Runtime) => Promise<T>): Promise<T> {
   return (await prepareTransition(session, hc))(action);
 }
 
 // The caller can probe Core before acquiring a worktree reservation lock.
-export async function prepareTransition(session: Session, hc: RuntimeHc) {
+export async function prepareTransition(session: Session, hc: AgentHost) {
   const liveCore = await hc.coreIdentity();
   // Probe restart candidates without the state lock. Only discard the exact
   // generation observed, never an unresolved assignment or a pending launch.
@@ -80,7 +86,7 @@ export async function prepareTransition(session: Session, hc: RuntimeHc) {
       runtime.core = formatCoreIdentity(liveCore);
       for (const [key, instance] of stale) {
         const record = runtime.providers[key];
-        if (record?.phase === 'running' && record.instance === instance) discardProvider(runtime, key);
+        if (record?.phase === 'running' && record.instance === instance) discardProvider(session, runtime, key);
       }
       appendEvent(session, 'core_restarted', { coreId: liveCore.id, previousPid, corePid: liveCore.pid });
       persistRuntime(session, runtime);
@@ -165,7 +171,7 @@ export function matchesProvider(session: Session, runtime: Runtime, key: string,
 
 // An address is reusable. A failed label match alone tells us nothing about
 // the original instance. Transport errors must escape both probes for retry.
-export async function inspectProvider(session: Session, hc: RuntimeHc, runtime: Runtime, key: string, record: ProviderRecord) {
+export async function inspectProvider(session: Session, hc: AgentHost, runtime: Runtime, key: string, record: ProviderRecord) {
   const [role, slot] = key.split('/');
   const identity = { ds_ws: session.ws6, ds_session: session.sessionId, ds_role: role, ds_slot: slot };
   const entries = Object.entries(identity);
@@ -181,33 +187,33 @@ export async function inspectProvider(session: Session, hc: RuntimeHc, runtime: 
     return !record.proof && !record.legacy && !!labels.ds_instance?.trim()
       && entries.some(([name, value]) => labels[name]?.trim() && labels[name] !== value);
   }
-  const mismatch = (error?: HcTargetError | HcResponseError) => ({ kind: 'identity_mismatch', error } as const);
+  const mismatch = (error?: HostTargetError | HostResponseError) => ({ kind: 'identity_mismatch', error } as const);
   const confirmLoss = async (loss: { kind: 'gone'; error: unknown } | { kind: 'reused_address' }) => {
     const filters = record.legacy ? identity : { ds_instance: record.instance };
     try {
       const rows = await hc.listTerminals(filters, true, { confirmAbsence: true, canExclude: foreign });
       return rows.length === 0 ? loss : mismatch();
     } catch (error) {
-      if (error instanceof HcTargetError || error instanceof HcResponseError) return mismatch(error);
+      if (error instanceof HostTargetError || error instanceof HostResponseError) return mismatch(error);
       throw error;
     }
   };
   let terminal: Terminal;
   try { terminal = await hc.getTerminal(record.address); }
   catch (error) {
-    if (error instanceof HcTargetError) return mismatch(error);
+    if (error instanceof HostTargetError) return mismatch(error);
     if (!isTerminalNotFound(error)) throw error;
     return confirmLoss({ kind: 'gone', error });
   }
   // A response for a different address proves nothing about this target,
   // even if its labels and creation metadata identify a foreign process.
-  if (terminal.address !== record.address) return mismatch(new HcTargetError());
+  if (terminal.address !== record.address) return mismatch(new HostTargetError());
   if (matchesProvider(session, runtime, key, record, terminal)) {
     return { kind: 'match', terminal, live: isLive(terminal) } as const;
   }
   return foreign(terminal) ? confirmLoss({ kind: 'reused_address' }) : mismatch();
 }
-export async function verifyProvider(session: Session, hc: RuntimeHc, runtime: Runtime, key: string, record: ProviderRecord, allowFinished = false): Promise<Terminal> {
+export async function verifyProvider(session: Session, hc: AgentHost, runtime: Runtime, key: string, record: ProviderRecord, allowFinished = false): Promise<Terminal> {
   const result = await inspectProvider(session, hc, runtime, key, record);
   if (result.kind === 'gone') throw result.error;
   if (result.kind !== 'match' || (!allowFinished && !result.live)) {
@@ -215,7 +221,7 @@ export async function verifyProvider(session: Session, hc: RuntimeHc, runtime: R
   }
   return result.terminal;
 }
-export async function listRuntime(session: Session, hc: RuntimeHc = new HcClient()): Promise<Runtime | undefined> {
+export async function listRuntime(session: Session, hc: AgentHost = createHost()): Promise<Runtime | undefined> {
   if (!existsSync(runtimePath(session))) return undefined;
   return updateRuntime(session, hc, async runtime => runtime);
 }

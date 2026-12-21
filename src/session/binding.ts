@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { canonicalWorkspace, withStateLock } from '../config.js';
+import { withStateLock } from '../shared/files.js';
+import { canonicalWorkspace } from '../config.js';
 import { isExecutionBuild } from '../installation.js';
 import { sha256 } from '../shared/hash.js';
 import { isUuid } from '../shared/validation.js';
@@ -42,7 +43,10 @@ export function readRuntime(s: Pick<Session, 'dir' | 'workspace'>): Runtime | un
   const stat = lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return;
   if (!stat.isFile()) throw new Error('Invalid session runtime file');
-  const runtime: Runtime = JSON.parse(readFileSync(file, 'utf8'));
+  return validateRuntime(s, JSON.parse(readFileSync(file, 'utf8')));
+}
+
+export function validateRuntime(s: Pick<Session, 'workspace'>, runtime: Runtime): Runtime {
   if (runtime?.version !== 1 || runtime.project !== sha256(canonicalWorkspace(s.workspace))) throw new Error('Runtime workspace mismatch');
   const build = runtime.execution;
   if (build !== undefined && (!isExecutionBuild(build) || !isUuid(build.generation)

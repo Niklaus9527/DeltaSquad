@@ -4,7 +4,10 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { HcClient, canMoveFrontend, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, startViewerReporting, isTerminalNotFound } from '../src/hc.js';
+import { resolveExecutable, resolveCommand, execSafe, binaryCheck } from '../src/shared/process.js';
+import { HcClient } from '../src/adapters/host/herdr/client.js';
+import { isTerminalNotFound } from '../src/adapters/host/herdr/protocol.js';
+import { canMoveFrontend, createView, detectFrontend, getView, renameView, closeView, runViewer, startViewerReporting } from '../src/adapters/host/herdr/views.js';
 import { initSession, claimSessionWriter, releaseSessionWriter, isSessionWriter } from '../src/session.js';
 import { writeGlobalConfig } from '../src/config.js';
 import { differentGrid, observeGrid, workerFrame } from '../src/session/worker-screen.js';
@@ -214,8 +217,11 @@ test('runtime core methods use literal argv and explicit role parent ownership',
   assert.equal((await hc.sendAssignment('t-view', message)).ok, true);
   assert.match(await hc.readOutput('t-view'), /exact-output/);
   const calls: string[][] = f.read().calls;
-  assert.ok(calls.find(args => args[1] === 'run' && args.includes('--no-parent')));
-  assert.ok(calls.find(args => args[1] === 'run' && args.includes('--parent') && args.includes('t-advisor')));
+  assert.ok(calls.some(args => args[1] === 'run' && args.includes('--no-parent') && !args.includes('--no-notify')));
+  const worker = calls.find(args => args[1] === 'run' && args.includes('--parent'));
+  assert.ok(worker);
+  assert.equal(worker[worker.indexOf('--parent') + 1], 't-advisor');
+  assert.ok(worker.slice(0, worker.indexOf('--')).includes('--no-notify'));
   assert.deepEqual(calls.find(args => args[1] === 'send'), ['hc', 'send', '--json', 't-view', message]);
 });
 
@@ -250,7 +256,7 @@ test('binary checking uses its explicit PATH', async () => {
 test('terminal absence requires a structured not_found result with the exact exit code', () => {
   const result = { ok: false, code: 3, stdout: '', stderr: JSON.stringify({ error: { kind: 'not_found' } }) };
   assert.equal(isTerminalNotFound(Object.assign(new Error('missing'), { result })), true);
-  assert.equal(isTerminalNotFound({ result }), true, 'RuntimeHc boundaries are structural');
+  assert.equal(isTerminalNotFound({ result }), true, 'AgentHost boundaries are structural');
   for (const error of [undefined, null, 'not_found', new Error('not_found'), {}, { result: null },
     { result: { ...result, code: 1 } }, { result: { ...result, stderr: 'not_found' } },
     { result: { ...result, stdout: JSON.stringify({ error: { kind: 'permission_denied' } }) } },

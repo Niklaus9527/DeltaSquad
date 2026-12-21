@@ -1,12 +1,10 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import {
-  baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions, ROLE_DEFS, roleIds,
-  type Adapter, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId,
-} from '../config.js';
-import { isAdapterId, isInstallableNpmName } from '../shared/validation.js';
-import { advisorFiles, builderScratch } from '../shared/assignment-paths.js';
-import { execSafe, binaryCheck } from '../hc.js';
+import { baseDeltaSquadEnv, canonicalWorkspace, configDir, modelOptions, ROLE_DEFS } from '../../config.js';
+import { roleIds, type AgentDriver, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId } from '../../core/ports/agent.js';
+import { isAdapterId, isInstallableNpmName } from '../../shared/validation.js';
+import { advisorFiles, builderScratch } from '../../shared/assignment-paths.js';
+import { execSafe, binaryCheck } from '../../shared/process.js';
 import { agy } from './agy.js';
 import { codex } from './codex.js';
 import { claude } from './claude.js';
@@ -14,12 +12,12 @@ import { copilot } from './copilot.js';
 import { custom } from './custom.js';
 import { builderTargets } from './shared/permissions.js';
 
-export type { ModelOption, BuildRequest, BuiltCommand, Adapter, AuthStatus, AdapterInstallSpec, DeclarativeAdapterManifest } from '../config.js';
-export { baseDeltaSquadEnv, modelOptions } from '../config.js';
+export type { ModelOption, BuildRequest, BuiltCommand, AgentDriver, AuthStatus, AdapterInstallSpec, DeclarativeAdapterManifest } from '../../core/ports/agent.js';
+export { baseDeltaSquadEnv, modelOptions } from '../../config.js';
 export { binaryCheck, builderTargets };
-export const adapters: Record<string, Adapter> = { agy, codex, claude, copilot, custom };
+export const adapters: Record<string, AgentDriver> = { agy, codex, claude, copilot, custom };
 
-export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string, reportDir: string, instance?: string): string {
+export function launchDirectory(adapter: AgentDriver, role: RoleId, worktree: string, reportDir: string, instance?: string): string {
   if (instance && role === 'advisor' && adapter.advisorRequests === 'directory') {
     return path.dirname(path.join(path.dirname(reportDir), advisorFiles(instance).request));
   }
@@ -30,7 +28,7 @@ export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string
 }
 
 /** The registry independently validates the worktree or private role directory. */
-export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltCommand {
+export function buildAdapterCommand(adapter: AgentDriver, req: BuildRequest): BuiltCommand {
   const role = ROLE_DEFS[req.role];
   if (req.mode !== role.mode || (req.writeScope !== 'readonly' && req.writeScope !== role.writeScope)
     || (req.builderInstance !== undefined && (req.role !== 'builder' || req.writeScope !== 'workspace'
@@ -43,16 +41,16 @@ export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltC
     || (req.reportDraft !== undefined && (req.writeScope !== 'report_dir' || !adapter.canUseRoleFiles))
     || (req.fileRuleInstance !== undefined && (!adapter.canUseRoleFiles || req.writeScope === 'readonly'
       || (req.role === 'reviewer' && !req.reportDraft)))) {
-    throw new Error('Adapter permissions do not match the role');
+    throw new Error('AgentDriver permissions do not match the role');
   }
   if (req.writeScope === 'report_dir' && canonicalWorkspace(req.reportDir) !== path.join(canonicalWorkspace(req.sessionDir), 'reports')) {
-    throw new Error('Adapter report directory must remain inside the session');
+    throw new Error('AgentDriver report directory must remain inside the session');
   }
   const cwd = req.writeScope === 'readonly' ? canonicalWorkspace(req.cwd)
     : launchDirectory(adapter, req.role, req.cwd, req.reportDir, req.builderInstance ?? req.advisorInstance);
   const command = adapter.build(req);
   if (!path.isAbsolute(command.cwd) || canonicalWorkspace(command.cwd) !== cwd) {
-    throw new Error('Adapter launch directory differs from the resolved role directory');
+    throw new Error('AgentDriver launch directory differs from the resolved role directory');
   }
   return { ...command, cwd };
 }
@@ -134,7 +132,7 @@ function validateManifest(value: unknown): DeclarativeAdapterManifest {
   return item as unknown as DeclarativeAdapterManifest;
 }
 
-function compileAdapter(manifest: DeclarativeAdapterManifest, env: NodeJS.ProcessEnv): Adapter {
+function compileAdapter(manifest: DeclarativeAdapterManifest, env: NodeJS.ProcessEnv): AgentDriver {
   const pattern = manifest.auth?.requiredPattern === undefined ? undefined : new RegExp(manifest.auth.requiredPattern, 'i');
   return {
     id: manifest.id, displayName: manifest.displayName, familyHint: manifest.familyHint,
@@ -164,8 +162,8 @@ function compileAdapter(manifest: DeclarativeAdapterManifest, env: NodeJS.Proces
   };
 }
 
-export function loadUserAdapters(env = process.env): { adapters: Record<string, Adapter>; errors: string[] } {
-  const loaded: Record<string, Adapter> = {};
+export function loadUserAdapters(env = process.env): { adapters: Record<string, AgentDriver>; errors: string[] } {
+  const loaded: Record<string, AgentDriver> = {};
   const errors: string[] = [];
   const directory = path.join(configDir(env), 'adapters');
   let files: string[];
@@ -184,13 +182,13 @@ export function loadUserAdapters(env = process.env): { adapters: Record<string, 
   }
   return { adapters: loaded, errors };
 }
-export function listAdapters(env = process.env): Adapter[] {
+export function listAdapters(env = process.env): AgentDriver[] {
   return [...Object.values(adapters), ...Object.values(loadUserAdapters(env).adapters)];
 }
 export function adapterErrors(env = process.env): string[] {
   return loadUserAdapters(env).errors;
 }
-export function getAdapter(id: string, env = process.env): Adapter {
+export function getAdapter(id: string, env = process.env): AgentDriver {
   if (Object.hasOwn(adapters, id)) return adapters[id];
   const loaded = loadUserAdapters(env);
   if (Object.hasOwn(loaded.adapters, id)) return loaded.adapters[id];

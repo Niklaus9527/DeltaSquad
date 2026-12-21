@@ -1,15 +1,18 @@
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ROLE_DEFS, stateRoot, validateConfig, withStateLock, ws6, type RoleId } from '../config.js';
-import { HcClient, canMoveFrontend, detectFrontend, createView, getView, renameView, closeView, type Frontend, type ViewRecord, type ViewerTarget } from '../hc.js';
+import { withStateLock } from '../shared/files.js';
+import type { RoleId } from '../core/ports/agent.js';
+import { ROLE_DEFS, stateRoot, validateConfig, ws6 } from '../config.js';
+import type { Frontend, ViewRecord, ViewerTarget } from '../core/ports/host.js';
+import { createHost, hostViews } from '../adapters/host/index.js';
 import { sha256 } from '../shared/hash.js';
 import { isUuid, isWorkspaceHash } from '../shared/validation.js';
 import { appendEvent, loadSession, validateSessionId } from './store.js';
 import { releaseIfIdle } from './continuity.js';
 import { advisorInput, assertBinding, readRuntime, sameExecution, withinSession } from './binding.js';
 import { listRuntime, providerKey, processExists, runtimePath, updateRuntime, verifyProvider, writerActive } from './runtime.js';
-import type { Session, Runtime, StoredView, RuntimeHc, AttachOptions, ProviderRecord } from './types.js';
+import type { Session, Runtime, StoredView, AgentHost, AttachOptions, ProviderRecord } from './types.js';
 
 function claimWriter(runtime: Runtime, id: string, pending = false): boolean {
   const current = runtime.writer;
@@ -23,7 +26,7 @@ function claimWriter(runtime: Runtime, id: string, pending = false): boolean {
   runtime.writer = { id, pid: process.pid, generation: performance.timeOrigin, createdAt: Date.now(), pending };
   return true;
 }
-export async function claimSessionWriter(session: Session, hc: RuntimeHc = new HcClient(), id: string = randomUUID(), takeover = false): Promise<{ id: string; observe: boolean }> {
+export async function claimSessionWriter(session: Session, hc: AgentHost = createHost(), id: string = randomUUID(), takeover = false): Promise<{ id: string; observe: boolean }> {
   if (takeover) {
     await updateRuntime(session, hc, async runtime => {
       if (runtime.writer && (runtime.writer.id !== id || runtime.writer.pid !== process.pid
@@ -52,7 +55,7 @@ export function isSessionWriter(sessionDir: string, id: string, expected?: Runti
   return runtime.writer?.id === id && runtime.writer.pid === process.pid
     && runtime.writer.generation === performance.timeOrigin && !runtime.writer.revoked;
 }
-export async function releaseSessionWriter(session: Session, id: string, hc: RuntimeHc = new HcClient()): Promise<void> {
+export async function releaseSessionWriter(session: Session, id: string, hc: AgentHost = createHost()): Promise<void> {
   const tab = await updateRuntime(session, hc, async runtime => {
     if (runtime.writer?.id === id && runtime.writer.pid === process.pid && runtime.writer.generation === performance.timeOrigin) {
       delete runtime.writer;
@@ -67,7 +70,7 @@ export async function releaseSessionWriter(session: Session, id: string, hc: Run
   });
   // Releasing input must never wait on GUI cleanup. Only relabel our
   // unchanged tab while this viewer is still the foreground process.
-  if (tab) await renameView(tab.view, `Detached · ${tab.view.terminal}`, hc.env, tab.label).catch(() => {});
+  if (tab) await hostViews.renameView(tab.view, `Detached · ${tab.view.terminal}`, hc.env, tab.label).catch(() => {});
 }
 export function frontendIdentity(frontend: Frontend): string {
   return sha256(JSON.stringify([frontend.kind, frontend.endpoint, frontend.session || '']));
@@ -139,7 +142,7 @@ export async function advisorConnection(runtime: Runtime, env = process.env) {
     const { context, terminal } = stored.view;
     const label = context.kind.toUpperCase() + ' ' + terminal;
     try {
-      if (await getView(stored.view, env)) {
+      if (await hostViews.getView(stored.view, env)) {
         const owns = runtime.writer?.id === id && stored.view.processId === runtime.writer.pid;
         if (owns) confirmed = true;
         views.push(label + (owns ? '' : ' (observer)'));
@@ -155,7 +158,7 @@ export async function advisorConnection(runtime: Runtime, env = process.env) {
 
 // The caller serializes UI operations with the frontend lock. Each probe uses
 // a snapshot. Only its matching provider and binding may receive the result.
-export async function refreshFrontendNames(session: Session, hc: RuntimeHc, frontend: Frontend, env = process.env, keepRunning: () => boolean = () => true): Promise<void> {
+export async function refreshFrontendNames(session: Session, hc: AgentHost, frontend: Frontend, env = process.env, keepRunning: () => boolean = () => true): Promise<void> {
   const identity = frontendIdentity(frontend);
   const own = readRuntime(session)?.execution;
   assertBinding(session.dir, own);
@@ -171,7 +174,7 @@ export async function refreshFrontendNames(session: Session, hc: RuntimeHc, fron
       for (const [id, stored] of Object.entries(runtime.views)) {
         if (!stored.view || stored.closed || frontendIdentity(stored.frontend) !== identity) continue;
         if (!currentView(runtime, id, stored)) continue;
-        try { results.set(id, { open: await getView(stored.view, env) }); }
+        try { results.set(id, { open: await hostViews.getView(stored.view, env) }); }
         catch (error) { results.set(id, { error: String(error) }); }
       }
       if (!results.size) continue;
@@ -195,7 +198,7 @@ export async function refreshFrontendNames(session: Session, hc: RuntimeHc, fron
     let warning: string | undefined;
     try {
       const terminal = await verifyProvider(other, hc, runtime, providerKey(view.role, view.slot), view.provider);
-      await renameView(view.view!, label, env);
+      await hostViews.renameView(view.view!, label, env);
       if (frontend.kind === 'gui' && !terminal.status) warning = guiWarning;
     } catch (error) { failure = String(error); }
     await updateViews(other, runtime, async state => {
@@ -210,7 +213,7 @@ export async function refreshFrontendNames(session: Session, hc: RuntimeHc, fron
 /** @deprecated Frontend names are reconciled by lifecycle events. */
 export async function watchSessionViews(_sessionDir: string, _id: string, _env = process.env): Promise<() => Promise<void>> { return async () => {}; }
 
-async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, key: string,
+async function syncRoleView(session: Session, hc: AgentHost, runtime: Runtime, key: string,
   frontend: Frontend, options: AttachOptions) {
   const identity = frontendIdentity(frontend);
   const provider = runtime.providers[key];
@@ -223,10 +226,10 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
     (options.write || (same?.target.observe && same.view?.managed && !writerActive(runtime.writer)));
   await verifyProvider(session, hc, runtime, key, provider);
   if (previous?.[1].view && !same?.closed) {
-    const open = await getView(previous[1].view, options.env);
+    const open = await hostViews.getView(previous[1].view, options.env);
     if (same && !forceWriter && open) return 'reused';
     // Keep the old binding until its owned pane has actually been released.
-    if (open) await closeView(previous[1].view, options.env);
+    if (open) await hostViews.closeView(previous[1].view, options.env);
   }
   const id = randomUUID();
   const marker = `dsq-${id}`;
@@ -257,7 +260,7 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
   let warning: string | undefined;
   try {
     try {
-      view = await createView(frontend, { label, argv: options.viewerArgv(session.dir, id), marker, useCaller }, options.env);
+      view = await hostViews.createView(frontend, { label, argv: options.viewerArgv(session.dir, id), marker, useCaller }, options.env);
       const terminal = await verifyProvider(session, hc, runtime, key, provider);
       if (frontend.kind === 'gui' && !terminal.status) warning = guiWarning;
     } catch (error) { failure = String(error); }
@@ -279,7 +282,7 @@ async function syncRoleView(session: Session, hc: RuntimeHc, runtime: Runtime, k
       return true;
     });
   } finally {
-    if (!published && view) await closeView(view, options.env);
+    if (!published && view) await hostViews.closeView(view, options.env);
   }
   if (failure) appendEvent(session, role === 'advisor' ? 'view_failed' : 'view_warning', { role, slot, frontend: frontend.kind, message: failure });
   else if (published && warning) appendEvent(session, 'view_warning', { role, slot, frontend: frontend.kind, message: warning });
@@ -289,7 +292,7 @@ function frontendLock(session: Session, identity: string) {
   return path.join(path.dirname(path.dirname(session.dir)), `.frontend-${identity.slice(0, 12)}.lock`);
 }
 export async function syncSessionViews(session: Session, options: AttachOptions,
-  hc: RuntimeHc = new HcClient(options.env), onlyFrontend?: string): Promise<void> {
+  hc: AgentHost = createHost(options.env), onlyFrontend?: string): Promise<void> {
   const runtime = await listRuntime(session, hc);
   if (!runtime) return;
   for (const frontend of runtime.frontends) {
@@ -320,7 +323,7 @@ export async function syncSessionViews(session: Session, options: AttachOptions,
     });
   }
 }
-async function verifyAdvisor(session: Session, hc: RuntimeHc, frontend?: Frontend, options?: AttachOptions) {
+async function verifyAdvisor(session: Session, hc: AgentHost, frontend?: Frontend, options?: AttachOptions) {
   if (!existsSync(runtimePath(session))) throw new Error('This session has no managed Advisor; run dsq start after ending the old Advisor');
   const snapshot = await listRuntime(session, hc);
   const advisor = snapshot?.providers['advisor/1'];
@@ -330,7 +333,7 @@ async function verifyAdvisor(session: Session, hc: RuntimeHc, frontend?: Fronten
   const previous = snapshot.frontends.find(item => frontendIdentity(item) === id);
   const moved = !!previous && previous.container !== frontend?.container;
   if (moved && frontend) {
-    if (writerActive(snapshot.writer) || !await canMoveFrontend(frontend, previous.container, options?.env)) {
+    if (writerActive(snapshot.writer) || !await hostViews.canMoveFrontend(frontend, previous.container, options?.env)) {
       throw new Error('This session is already bound to another workspace in this frontend');
     }
     for (const [key, provider] of Object.entries(snapshot.providers)) {
@@ -359,11 +362,11 @@ async function verifyAdvisor(session: Session, hc: RuntimeHc, frontend?: Fronten
     return { address: advisor.address, moved };
   });
 }
-export async function verifiedAdvisorAddress(session: Session, hc: RuntimeHc): Promise<string> {
+export async function verifiedAdvisorAddress(session: Session, hc: AgentHost): Promise<string> {
   return (await verifyAdvisor(session, hc)).address;
 }
-export async function attachSession(session: Session, options: AttachOptions, hc: RuntimeHc = new HcClient(options.env)): Promise<{ frontend: Frontend; target?: ViewerTarget } | undefined> {
-  const frontend = await detectFrontend(options.env);
+export async function attachSession(session: Session, options: AttachOptions, hc: AgentHost = createHost(options.env)): Promise<{ frontend: Frontend; target?: ViewerTarget } | undefined> {
+  const frontend = await hostViews.detectFrontend(options.env);
   if (!frontend) {
     await verifyAdvisor(session, hc);
     return;
@@ -402,7 +405,7 @@ export async function readViewerTarget(sessionDir: string, id: string, env = pro
   const expected = path.join(stateRoot(env), ws6(session.workspace), validateSessionId(session.sessionId));
   if (realpathSync(expected) !== realpathSync(sessionDir)) throw new Error('View session is outside its canonical state directory');
   const loaded = loadSession(session.workspace, session.sessionId, env);
-  return updateRuntime(loaded, new HcClient(env), async current => {
+  return updateRuntime(loaded, createHost(env), async current => {
     const binding = current.views[id];
     if (!binding || binding.closed || !currentView(current, id, binding)
       || binding.provider.address !== binding.target.address || binding.provider.instance !== binding.target.instance) {
@@ -414,5 +417,5 @@ export async function readViewerTarget(sessionDir: string, id: string, env = pro
 }
 export async function releaseViewerTarget(sessionDir: string, id: string, env = process.env): Promise<void> {
   const session = JSON.parse(readFileSync(path.join(sessionDir, 'session.json'), 'utf8')) as Session;
-  await releaseSessionWriter({ ...session, dir: sessionDir }, id, new HcClient(env));
+  await releaseSessionWriter({ ...session, dir: sessionDir }, id, createHost(env));
 }

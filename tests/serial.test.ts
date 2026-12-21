@@ -6,19 +6,22 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { writeGlobalConfig } from '../src/config.js';
-import { HcClient, execSafe, resolveExecutable } from '../src/hc.js';
+import { HcClient } from '../src/adapters/host/herdr/client.js';
+import { execSafe, resolveExecutable } from '../src/shared/process.js';
+import { newRuntime, roleLabels } from '../src/session/runtime.js';
+import { writerIdentity } from '../src/session/binding.js';
 import { approvedPlan, confirmApproval, parsePlan, pendingApproval, planSummary, planTemplate, requestApproval, setApprovalWait } from '../src/control/approvals.js';
 import { deliveryStatus, readAssignments } from '../src/control/evidence.js';
 import { serviceChecks } from '../src/control/verification.js';
 import { initSession, claimSessionWriter, reconcileRole, stopManagedRoles, isSessionWriter, releaseSessionWriter } from '../src/session.js';
 import { repairKey } from '../src/control/repair-key.js';
 import { advisorActions } from '../src/control/advisor.js';
-import { requestGate, waitOnDecision } from '../src/control/commands.js';
+import { approvalListener, localStatus, manualDecision, requestGate, resumeGate, waitOnDecision } from '../src/control/commands.js';
 import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
 import { localBatchConsent } from '../src/control/local-checks.js';
 import { serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, advisor = 'codex') {
   const original = process.env;
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsq-series-')));
   const project = join(root, 'work'), bin = join(root, 'tools');
@@ -42,7 +45,7 @@ function fixture(t: TestContext) {
     } finally { process.env = original; rmSync(root, { recursive: true, force: true }); }
   });
   const role = { cli: 'codex', model: 'fixture' };
-  writeGlobalConfig({ version: 1, roles: { advisor: role, builder: role, reviewer: role } });
+  writeGlobalConfig({ version: 1, roles: { advisor: { ...role, cli: advisor }, builder: role, reviewer: role } });
   const s = initSession(project, 'serial');
   env.DELTASQUAD_ROLE = 'advisor';
   env.DELTASQUAD_SESSION_DIR = s.dir;
@@ -73,16 +76,25 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
   }
   console.log('DSQ_RESULT ' + JSON.stringify({role, slot, assignment_id, status: 'completed'}));
 });`, { mode: 0o700 });
-  const launch = async (git = true) => {
+  if (advisor !== role.cli) writeFileSync(join(bin, advisor), `#!${process.execPath}
+if (process.argv.includes('--help')) console.log('  --settings JSON or file path');
+else setInterval(() => {}, 1000);`, { mode: 0o700 });
+  const open = async (git = true) => {
     if (git) assert.equal((await execSafe('git', ['init', '--quiet'], { cwd: project, env })).ok, true);
     started = true;
     const options = { env, viewerArgv: () => [], dsqCommand: 'dsq' };
     await reconcileRole(s, 'advisor', 1, options, hc);
     const lease = await claimSessionWriter(s, hc);
     const owns = () => isSessionWriter(s.dir, lease.id);
-    const view = serialView(s, options, hc, controller.signal, owns);
+    const makeView = () => serialView(s, options, hc, controller.signal, owns);
+    const view = makeView();
     const consent = localBatchConsent();
-    const channel = advisorChannel(s, owns, advisorActions(s, options, hc, controller.signal, owns));
+    const actions = (owner = view) => advisorActions(s, options, hc, controller.signal, owns, owner.files);
+    const channel = advisorChannel(s, owns, actions());
+    return { view, consent, channel, owns, lease, actions, makeView, signal: controller.signal };
+  };
+  const launch = async (git = true) => {
+    const { view, consent, channel, owns, lease } = await open(git);
     const request = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, key.publicKey);
     const grant = request.automaticLocal ? consent.preview(s, plan, request.id) : undefined;
     const start = await view.prepare(request.id);
@@ -105,7 +117,7 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
     };
     return { view, start, key, owns, signal: controller.signal, request, checks, drive, lease, hc };
   };
-  return { s, key, write, plan, env, project, executable, launch };
+  return { s, key, write, plan, env, project, executable, launch, open };
 }
 
 test('serial is opt-in, visible, and requires managed checks with review', t => {
@@ -136,6 +148,37 @@ test('joining a Gate wait respects the original deadline and leaves the start ke
   const joined = await waitOnDecision(s, request, Date.now() + 300000, 'dsq', AbortSignal.timeout(5000));
   assert.equal(joined.status, 'timeout');
   assert.equal(pendingApproval(s)?.start, key.publicKey);
+});
+
+test('expired and dismissed starts require a fresh decision without repeating Gate 1', async t => {
+  const { s, key, write } = fixture(t);
+  write('runtime.json', JSON.stringify(newRuntime(s, { id: 'core', pid: process.pid })));
+  const first = requestApproval(s, 1, undefined, Date.now() - 1);
+  const until = Date.now() + 30000;
+  assert.equal(resumeGate(s, first.id, until)?.id, first.id);
+  confirmApproval(s, first.id);
+  const expired = requestGate(s, 2, Date.now() - 1, key.publicKey);
+  const result = await waitOnDecision(s, expired, until, 'dsq');
+  assert.equal(result.status, 'timeout');
+  assert.equal(result.fallback, undefined);
+  assert.match(result.next!, /fresh start/);
+  assert.equal(manualDecision(s, localStatus(s), 'dsq'), undefined);
+  assert.throws(() => resumeGate(s, expired.id, until), /expired/);
+  assert.throws(() => requestGate(s, 2, until), /expired/);
+
+  const fresh = requestGate(s, 2, until, repairKey(s).publicKey);
+  assert.notEqual(fresh.id, expired.id);
+  assert.equal(resumeGate(s, fresh.id, until + 30000)?.id, fresh.id);
+  assert.equal(pendingApproval(s)?.until, until);
+  setApprovalWait(s, fresh.id);
+  assert.equal(pendingApproval(s)?.start, undefined);
+  assert.throws(() => resumeGate(s, fresh.id, until), /expired/);
+  assert.equal((await waitOnDecision(s, fresh, until, 'dsq')).fallback, undefined);
+  confirmApproval(s, fresh.id);
+  assert.match(localStatus(s).next, /approved but not started/);
+  assert.equal(localStatus(s).approvals.decisions?.gate1, first.id);
+  assert.deepEqual(readAssignments(s), []);
+  assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
 });
 
 test('a resumed serial decision can request one fresh start only before any execution', t => {
@@ -192,6 +235,105 @@ function available(t: TestContext) {
   assert.notEqual(process.env.DELTASQUAD_REQUIRE_REAL_HC, '1');
   t.skip('hc binary absent');
 }
+
+for (const cli of ['agy', 'claude', 'copilot']) {
+  test(`real Core: ${cli} file Advisor starts, diagnoses and repairs in the approving view`, live, async t => {
+    if (!available(t)) return;
+    const { s, plan, write, open, env } = fixture(t, cli);
+    delete env.DELTASQUAD_ROLE;
+    delete env.DELTASQUAD_SESSION_DIR;
+    plan.localApproval = 'gate';
+    write('plan.json', JSON.stringify(plan));
+    const finding = cli === 'agy';
+    if (finding) write('finding', 'major');
+    const { view, channel, actions, makeView, consent, owns, signal } = await open();
+    // Only the terminal is simulated. Exercise the same listener and consent as the interactive view.
+    for (const io of [process.stdin, process.stdout]) {
+      const prior = Object.getOwnPropertyDescriptor(io, 'isTTY');
+      Object.defineProperty(io, 'isTTY', { value: true, configurable: true });
+      t.after(() => { if (prior) Object.defineProperty(io, 'isTTY', prior); else Reflect.deleteProperty(io, 'isTTY'); });
+    }
+    const gate = approvalListener(s, owns, view.prepare, consent);
+    const prompts: string[] = [];
+    async function send(input: Record<string, unknown>, choice: 'accept' | 'revise' = 'accept') {
+      let settled = false;
+      const reply = sendAdvisorAction(s, input);
+      void reply.then(() => { settled = true; }, () => { settled = true; });
+      const end = Date.now() + 30000;
+      while (!settled && Date.now() < end) {
+        channel.poll();
+        await gate(async panel => { prompts.push(panel.summary); return choice; });
+        // Native repairs start in this view without a second polling queue.
+        await serviceChecks(s, async () => assert.fail('Unexpected prompt'), signal, owns, serialTools, consent);
+        await delay(50);
+      }
+      assert.ok(settled, JSON.stringify(readAssignments(s)));
+      const result = await reply;
+      assert.doesNotMatch(JSON.stringify(result), /repairToken|repairDigest/);
+      return result as { id: string; approved: boolean; execution?: { status: string; repairId: string }; status: string };
+    }
+    const start = { action: 'gate', gate: cli === 'copilot' ? 2 : 'lightweight', start: true };
+    for (const extra of [{ gate: 1 }, { gate: 3 }, { request: randomUUID() }, { start: false }]) {
+      await assert.rejects(actions()({ ...start, ...extra }), /fresh serial/);
+    }
+    await assert.rejects(actions()({ action: 'gate', gate: 'lightweight', publicKey: 'x'.repeat(59) }), /Unexpected/);
+    await assert.rejects(actions()({ action: 'signed-repair' }), /repairId/);
+    assert.equal(pendingApproval(s), undefined);
+    if (start.gate === 2) {
+      const requirements = await send({ action: 'gate', gate: 1 });
+      assert.equal(requirements.approved, true);
+      assert.deepEqual(readAssignments(s), []);
+      prompts.length = 0;
+    }
+    if (cli === 'claude') {
+      const refused = await send(start, 'revise');
+      assert.equal(refused.approved, false);
+      assert.equal(refused.execution, undefined);
+      assert.deepEqual(readAssignments(s), []);
+      prompts.length = 0;
+    }
+    const first = await send(start);
+    assert.equal(first.approved, true, JSON.stringify(first));
+    assert.equal(first.execution?.status, 'diagnose', JSON.stringify(first));
+    assert.equal(first.execution?.repairId, first.id);
+    const repair = { action: 'repair', repairId: first.id, note: finding ? 'Address issue QA-1' : 'Remove deliberate failure' };
+    await assert.rejects(actions(makeView())(repair), /No current serial repair/);
+    await assert.rejects(send({ ...repair, repairId: randomUUID() }), /No current serial repair/);
+    await assert.rejects(send({ ...repair, argv: ['other'] }), /Unexpected/);
+    if (finding) {
+      const path = join(s.workspace, plan.files[0]);
+      const before = readFileSync(path);
+      writeFileSync(path, '// unrelated candidate');
+      await assert.rejects(send(repair), /repair|stale|candidate/i);
+      writeFileSync(path, before);
+    }
+    const last = await send(repair);
+    assert.equal(last.status, 'ready', JSON.stringify(last));
+    await assert.rejects(send(repair), /No current serial repair/);
+    assert.deepEqual(readAssignments(s).map(a => a.role), ['builder', ...(finding ? ['reviewer'] : []), 'builder', 'reviewer']);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /Accept to start/);
+    assert.equal(deliveryStatus(s, approvedPlan(s)).ready, true);
+    assert.equal(approvedPlan(s).accepted, undefined);
+  });
+}
+
+test('real Core: replacing the file Advisor view before approval requires a fresh start', live, async t => {
+  if (!available(t)) return;
+  const { open, s } = fixture(t, 'agy');
+  const { view, makeView } = await open();
+  const pending = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, view.files.start);
+  await assert.rejects(makeView().prepare(pending.id), /view changed/);
+  assert.deepEqual(readAssignments(s), []);
+});
+
+test('real Core: a coordinate client cannot switch to native file custody', live, async t => {
+  if (!available(t)) return;
+  const { open, s } = fixture(t);
+  const { actions } = await open();
+  await assert.rejects(actions()({ action: 'gate', gate: 'lightweight', start: true }), /Unexpected/);
+  assert.equal(pendingApproval(s), undefined);
+});
 
 test('real Core serial round trip: failing check, one explicit repair, verified independent review', live, async t => {
   if (!available(t)) return;
@@ -346,4 +488,155 @@ test('real Core: worktree eligibility is rechecked after the approval panel', li
   start();
   assert.match(JSON.stringify(await waitForSerial(s, request.id, key)), /Unsafe or unsupported/);
   assert.deepEqual(readAssignments(s), []);
+});
+
+test('an older finished run cannot hide an approved but unstarted replacement plan', t => {
+  const { s, key, write } = fixture(t);
+  write('runtime.json', JSON.stringify(newRuntime(s, { id: 'core', pid: process.pid })));
+  const old = requestGate(s, 'lightweight', Date.now() + 30000, key.publicKey);
+  confirmApproval(s, old.id);
+  const slot = { id: old.id, writer: 'old', approval: old.id, status: 'finished', result: { status: 'paused' } };
+  write('control/serial.json', JSON.stringify(slot));
+  write('02-design.md', 'Updated plan with the same scope');
+  const current = requestGate(s, 'lightweight', Date.now() + 30000, repairKey(s).publicKey);
+  confirmApproval(s, current.id);
+  assert.match(localStatus(s).next, /approved but not started/);
+  const retry = () => requestGate(s, 'lightweight', Date.now() + 30000, repairKey(s).publicKey);
+  for (const bad of [{ ...slot, status: 'running' }, { ...slot, approval: current.id }, {}]) {
+    write('control/serial.json', JSON.stringify(bad));
+    assert.match(localStatus(s).next, /verify original/);
+    assert.throws(retry);
+  }
+  write('control/serial.json', JSON.stringify(slot));
+  assert.notEqual(retry().id, current.id);
+  assert.deepEqual(readAssignments(s), []);
+});
+
+test('damaged assignment history takes priority over requesting a plan', t => {
+  const { s, write } = fixture(t);
+  const runtime = newRuntime(s, { id: 'core', pid: process.pid });
+  requestApproval(s, 1);
+  const id = randomUUID(), task = { id, state: 'intent', slot: 1, role: 'builder' };
+  for (const assignments of [null, [], { broken: null }, { broken: { state: 'intent' } }, { broken: { state: 'completed' } },
+    { [id]: { ...task, state: 'other' } }, { [randomUUID()]: task }, { [id]: { ...task, slot: 0 } }, { [id]: { ...task, role: 'advisor' } }]) {
+    write('runtime.json', JSON.stringify({ ...runtime, assignments }));
+    const status = localStatus(s);
+    assert.match(status.next, /verify.*runtime/i);
+    assert.equal(manualDecision(s, status, 'dsq'), undefined);
+  }
+});
+
+test('explicit work surfaces the blocked slot regardless of assignment order', t => {
+  const { s, write, plan } = fixture(t);
+  write('plan.json', JSON.stringify({ ...plan, execution: undefined, files: ['a.ts', 'b.ts'] }));
+  for (const number of [1, 2] as const) confirmApproval(s, requestApproval(s, number).id);
+  const runtime = newRuntime(s, { id: 'core', pid: process.pid });
+  for (const [slot, state] of [[1, 'intent'], [2, 'blocked']] as const) {
+    const id = randomUUID();
+    runtime.assignments[id] = { id, state, slot, role: 'builder', scope: [slot === 1 ? 'a.ts' : 'b.ts'],
+      approvalId: approvedPlan(s).id, digest: 'fixture', owner: process.pid };
+  }
+  for (const assignments of [runtime.assignments, Object.fromEntries(Object.entries(runtime.assignments).reverse())]) {
+    write('runtime.json', JSON.stringify({ ...runtime, assignments }));
+    assert.match(localStatus(s).next, /resolve builder\/2/);
+  }
+  const provider = { address: 't1', instance: randomUUID(), cli: 'codex', model: 'fixture', cwd: s.workspace, phase: 'running' as const };
+  Object.values(runtime.assignments)[0].provider = provider;
+  runtime.providers['builder/1'] = { ...provider, instance: randomUUID() };
+  write('runtime.json', JSON.stringify(runtime));
+  assert.match(localStatus(s).next, /verify original/);
+});
+
+test('live worker observations correct serial advice without changing the original task', async t => {
+  const { s, key, write, env } = fixture(t);
+  const request = requestGate(s, 'lightweight', Date.now() + 30000, key.publicKey);
+  confirmApproval(s, request.id);
+  const id = randomUUID(), core = { id: 'core', pid: process.pid }, runtime = newRuntime(s, core);
+  const provider = runtime.providers['builder/1'] = { address: 't1', instance: randomUUID(), cli: 'codex',
+    model: 'fixture', cwd: s.workspace, phase: 'running' };
+  runtime.assignments[id] = { id, owner: process.pid, state: 'intent', role: 'builder', slot: 1,
+    provider, approvalId: request.id, scope: [], digest: 'fixture' };
+  runtime.writer = { id: randomUUID(), pid: process.pid, createdAt: Date.now(), generation: 1 };
+  write('runtime.json', JSON.stringify(runtime));
+  write('control/serial.json', JSON.stringify({ id: request.id, writer: writerIdentity(runtime), approval: request.id, status: 'running' }));
+  const hc = new HcClient(env);
+  const action = advisorActions(s, { env, dsqCommand: 'dsq', viewerArgv: () => [] }, hc, new AbortController().signal, () => true);
+  const terminal = { address: 't1', state: 'running', cwd: s.workspace, labels: roleLabels(s, runtime, 'builder/1', provider) };
+  hc.coreIdentity = async () => core;
+  const trust = { 'startup/trust': { kind: 'permission', state: 'blocked', text: 'private-prompt-body' } };
+  for (const [change, expected] of [
+    [{}, /Automatic execution/], [{ labels: {} }, /verify original/], [{ state: 'finished' }, /receipt/],
+    [{ records: trust }, /folder trust/i], [{ status: 'idle' }, /Automatic execution/],
+    [{ status: 'blocked' }, /resolve builder.1 blocker/], [{ status: 'error' }, /resolve builder.1 CLI error/],
+  ] as const) {
+    hc.getTerminal = async () => ({ ...terminal, ...change });
+    const result = await action({ action: 'status' }) as ReturnType<typeof localStatus>;
+    assert.match(result.next, expected);
+    assert.equal(result.continuity.next, result.next);
+    assert.doesNotMatch(JSON.stringify(result), /private-prompt-body/);
+  }
+  assert.match(localStatus(s).next, /Automatic execution/);
+  assert.equal(readFileSync(join(s.dir, 'runtime.json'), 'utf8'), JSON.stringify(runtime));
+  const paused = { id: request.id, writer: writerIdentity(runtime), approval: request.id, status: 'finished' };
+  runtime.assignments[id].state = 'dispatch_unknown';
+  write('runtime.json', JSON.stringify(runtime));
+  for (const hint of ['cliBlocked', 'cliError']) {
+    write('control/serial.json', JSON.stringify({ ...paused, result: { assignment: id, [hint]: true } }));
+    assert.match(localStatus(s).next, /resolve/);
+    for (const status of ['working', 'idle']) {
+      hc.getTerminal = async () => ({ ...terminal, status });
+      const recovered = await action({ action: 'status' }) as ReturnType<typeof localStatus>;
+      assert.ok(recovered.next.includes('collect ' + id));
+    }
+  }
+  hc.getTerminal = async () => {
+    runtime.providers['builder/1'] = { ...provider, instance: randomUUID() };
+    write('runtime.json', JSON.stringify(runtime));
+    return { ...terminal, records: trust };
+  };
+  const changed = await action({ action: 'status' }) as ReturnType<typeof localStatus>;
+  assert.match(changed.next, /verify original/);
+  assert.doesNotMatch(JSON.stringify(changed), /folder trust|"folderTrust":true/i);
+  assert.match(localStatus(s).next, /verify original/);
+});
+
+test('serial status matches the original writer without trusting or exposing the response', t => {
+  const { s, key, write } = fixture(t);
+  const request = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, key.publicKey);
+  confirmApproval(s, request.id);
+  const id = randomUUID();
+  const runtime = newRuntime(s, { id: 'core', pid: process.pid });
+  const provider = runtime.providers['builder/1'] = { address: 't1', instance: randomUUID(), cli: 'codex',
+    model: 'fixture', cwd: s.workspace, phase: 'running' };
+  runtime.assignments[id] = { id, owner: process.pid, state: 'intent', role: 'builder', slot: 1,
+    provider, approvalId: request.id, scope: [], digest: 'fixture', error: 'need access' };
+  runtime.writer = { id: randomUUID(), pid: process.pid, createdAt: Date.now(), generation: 1 };
+  const writer = writerIdentity(runtime);
+  write('runtime.json', JSON.stringify(runtime));
+  const slot = { id: request.id, writer, approval: request.id, status: 'running', signature: 'never-publish-this' };
+  for (const [change, expected] of [
+    [{}, /Automatic execution.*builder/], [{ writer: 'replacement' }, /verify original/],
+    [{ approval: randomUUID() }, /verify original/],
+    [{ status: 'finished', result: { assignment: id, cliBlocked: true } }, /resolve builder/],
+    [{ status: 'finished', result: { assignment: id } }, /collect/],
+  ] as const) {
+    const body = JSON.stringify({ ...slot, ...change });
+    write('control/serial.json', body);
+    const status = localStatus(s);
+    assert.match(status.next, expected);
+    if (status.next.includes('resolve builder')) assert.ok(status.next.includes(id));
+    assert.doesNotMatch(JSON.stringify(status.delivery), /Recover outstanding/);
+    assert.equal(status.continuity.next, status.next);
+    assert.ok(!JSON.stringify(status).includes(slot.signature));
+    assert.equal(readFileSync(join(s.dir, 'control/serial.json'), 'utf8'), body);
+    assert.equal(readFileSync(join(s.dir, 'runtime.json'), 'utf8'), JSON.stringify(runtime));
+  }
+  write('control/serial.json', JSON.stringify(slot));
+  write('02-design.md', 'Changed after send');
+  assert.match(localStatus(s).next, /Automatic execution.*builder/);
+  runtime.providers['builder/1'] = { ...provider, instance: randomUUID() };
+  write('runtime.json', JSON.stringify(runtime));
+  assert.match(localStatus(s).next, /verify original/);
+  write('control/serial.json', 'broken');
+  assert.match(localStatus(s).next, /verify original/);
 });

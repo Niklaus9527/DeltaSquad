@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { pendingApproval } from '../control/approvals.js';
 import { hasPendingVerification } from '../control/verification.js';
-import { HcClient } from '../hc.js';
+import { createHost } from '../adapters/host/index.js';
 import { pinBuild, resolveBuild, withInstallationLock, type Installation } from '../installation.js';
 import { pending } from '../scope.js';
 import { readRuntime, sameExecution, withinSession, withSessionState } from './binding.js';
 import { initSession, listStoredSessions, loadExistingSession, withCurrentSession } from './store.js';
 import { inspectProvider, newRuntime, persistRuntime, processExists, writerActive } from './runtime.js';
-import type { RoleOverrides, Runtime, RuntimeHc, Session } from './types.js';
+import type { RoleOverrides, Runtime, AgentHost, Session } from './types.js';
 
 // Do not confuse a pending document in a stopped pre-binding session with
 // a running old process. Such documents can be reopened on first adoption.
@@ -33,7 +33,7 @@ function inspectRuntime(session: Session) {
 
 // A dead Advisor alone is not a handover. Keep the same build for recovery
 // whenever a worker, writer or unresolved decision still needs that build.
-async function canSwitch(session: Session, runtime: Runtime, hc: RuntimeHc) {
+async function canSwitch(session: Session, runtime: Runtime, hc: AgentHost) {
   if (hasWork(session, runtime)) return false;
   for (const [key, record] of Object.entries(runtime.providers)) {
     if (record.phase !== 'running') return false;
@@ -47,7 +47,7 @@ async function canSwitch(session: Session, runtime: Runtime, hc: RuntimeHc) {
 // Start and resume are the only operations that can create a new generation.
 // Probe Core first. Never hold either lock over a Core call or a user prompt.
 export async function prepareLaunch(workspace: string, id: string | undefined, overrides: RoleOverrides,
-  installation: Installation | undefined, hc: RuntimeHc) {
+  installation: Installation | undefined, hc: AgentHost) {
   const previous = id ? loadExistingSession(workspace, id, process.env, 'route') : undefined;
   const snapshot = previous && inspectRuntime(previous);
   if (installation?.pinned && installation.pinned.digest !== snapshot?.execution?.digest) {
@@ -95,7 +95,7 @@ export function releaseIfIdle(session: Session, runtime: Runtime) {
 
 // Compare only the safety-relevant identities. A new receipt, a changed result
 // or a worker starting on a verified build must not delay a compatible update.
-export async function checkUpdate(installation: Installation, compatible: boolean, hc: RuntimeHc = new HcClient()) {
+export async function checkUpdate(installation: Installation, compatible: boolean, hc: AgentHost = createHost()) {
   function scan() {
     const sessions = listStoredSessions(undefined, process.env, { all: true, strict: 'update' });
     const active = new Map<string, Runtime>();

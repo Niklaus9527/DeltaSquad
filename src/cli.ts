@@ -4,22 +4,26 @@ import { Command } from 'commander';
 import * as p from '@clack/prompts';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { isWorkerRole, roleIds, squadRoles, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, HcError, HcResponseError, needsFolderTrust, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerAttach, type ViewerTarget } from './hc.js';
-import { inspectProvider } from './session/runtime.js';
+import { isWorkerRole, roleIds, type RoleConfig, type RoleId, type WorkerRole } from './core/ports/agent.js';
+import { squadRoles } from './config.js';
+import type { Frontend, Terminal, ViewerAttach, ViewerTarget } from './core/ports/host.js';
+import { createHost, HostError, HostResponseError, redactDiagnosticsText, startViewerReporting } from './adapters/host/index.js';
+import { observeRoles } from './session/observations.js';
 import { hasWorkerView, observeWorker, workerTabHint } from './session/worker-input.js';
 import { readRuntime, withinSession, type Binding } from './session/binding.js';
 import { checkUpdate, prepareLaunch, resumeSession } from './session/continuity.js';
 import { currentInstallation, getInstallation, resolveBuild } from './installation.js';
 import {
   resolveRole, loadSession, loadExistingSession, listStoredSessions,
-  appendEvent, type RoleOverrides, type Runtime, type Session, type SessionSummary,
+  appendEvent, type RoleOverrides, type Session, type SessionSummary,
   reconcileRole, dispatchAssignment, recoverAssignment, listSessions, publicSessionSummary, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
   advisorConnection, roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
-import { approvalListener, hasContinuityState, localStatus, recentEvents, renderContinuityPanel, quoteCliArgument, registerControl, renderStatus, timeoutMs, manualDecision } from './control/commands.js';
+import { renderContinuityPanel, renderStatus } from './cli/status.js';
+import { hasContinuityState, localStatus, recentEvents } from './control/status.js';
+import { approvalListener, quoteCliArgument, registerControl, timeoutMs, manualDecision } from './control/commands.js';
 import { requestRepair, serialTools, serialView, waitForSerial } from './serial.js';
 import { advisorActions } from './control/advisor.js';
 import { advisorChannel, sendAdvisorAction } from './control/advisor-channel.js';
@@ -43,7 +47,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.13.3');
+  .version('0.14.0');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -53,11 +57,13 @@ function installedVersion() {
   } catch { return 'unavailable'; }
 }
 prependManagedBinPath();
-const hc = new HcClient();
+const hc = createHost();
 const viewerArgv = (sessionDir: string, id: string): string[] => [process.execPath, entry, '_view', sessionDir, id];
+// A managed Advisor may run in its private inbox, outside the project.
+const advisorWorkspace = process.env.DELTASQUAD_ROLE === 'advisor' ? process.env.DELTASQUAD_PROJECT_DIR : undefined;
 const workspace = (options: Options) => path.resolve(String(options.dir || process.cwd()));
 function coreDiagnostic(error: unknown): string {
-  return error instanceof HcError || error instanceof HcResponseError ? error.message : 'Invalid Core response';
+  return error instanceof HostError || error instanceof HostResponseError ? error.message : 'Invalid Core response';
 }
 // Runtime and event history can predate redaction at the Core boundary.
 function diagnosticField(key: string, value: unknown) {
@@ -80,30 +86,21 @@ function printTerminals(terminals: Terminal[]) {
 async function probeLiveRoles(session: Session, inspectViews = false) {
   const runtime = readRuntime(session);
   if (!runtime) return { lines: ['Activity: unknown · no runtime record'] };
-  try {
-    if ((await hc.coreIdentity()).id !== runtime.coreId) {
-      return { lines: ['Activity: unknown · connect to the original Core'], mismatch: true };
-    }
-  } catch (error) {
-    return { lines: ['Activity: unknown · Core unavailable'], error: coreDiagnostic(error) };
-  }
-  const providers = await Promise.all(Object.entries(runtime.providers).map(async ([key, provider]) => {
+  const observed = await observeRoles(session, hc, runtime);
+  if (observed.mismatch) return { observed, lines: ['Activity: unknown · connect to the original Core'], mismatch: true };
+  if (observed.error) return { observed, lines: ['Activity: unknown · Core unavailable'], error: coreDiagnostic(observed.error) };
+  const providers = observed.roles.map(({ key, issue, error, state, status, folderTrust, live }) => {
     const [role, slot] = key.split('/');
     const label = Object.values(runtime.views).find(view => view.role === role && view.slot === Number(slot))?.target.label
       || roleDisplayLabel(session, role as RoleId, Number(slot));
-    const base = { role, slot: Number(slot), label, ...provider };
-    try {
-      const result = await inspectProvider(session, hc, runtime, key, provider);
-      if (result.kind === 'match') {
-        return { ...base, state: result.terminal.state, status: result.terminal.status, folderTrust: result.live && needsFolderTrust(result.terminal), identityMatches: true,
-          live: result.live ? 'live' : 'finished' };
-      }
-      const live = { gone: 'unavailable', reused_address: 'address reused', identity_mismatch: 'identity mismatch' };
-      return { ...base, state: 'unavailable', identityMatches: false, reason: result.kind, live: live[result.kind] };
-    } catch (error) {
-      return { ...base, state: 'unavailable', error: coreDiagnostic(error), live: 'Core unavailable' };
+    const base = { role, slot: Number(slot), label, ...runtime.providers[key] };
+    if (issue === 'unavailable') return { ...base, state: 'unavailable', error: coreDiagnostic(error), live: 'Core unavailable' };
+    if (issue) {
+      const names = { gone: 'unavailable', reused_address: 'address reused', identity_mismatch: 'identity mismatch' };
+      return { ...base, state: 'unavailable', identityMatches: false, reason: issue, live: names[issue] };
     }
-  }));
+    return { ...base, state, status, folderTrust, identityMatches: true, live: live ? 'live' : 'finished' };
+  });
   const lines = providers.map(provider => {
     const label = `${provider.label} · ${provider.live}`;
     if (!('status' in provider) || provider.live !== 'live') return escapeTerminalText(label);
@@ -120,7 +117,7 @@ async function probeLiveRoles(session: Session, inspectViews = false) {
   }
   const activity = providers.some(p => p.live === 'live') ? 'live'
     : providers.some(p => p.live === 'Core unavailable' || p.live === 'identity mismatch') ? 'unknown' : 'stopped';
-  return { lines: [`Activity: ${activity}`, ...lines], runtime: { ...runtime, providers } };
+  return { observed, lines: [`Activity: ${activity}`, ...lines], runtime: { ...runtime, providers } };
 }
 
 async function attachment(session: Session, id: string, address: string, observe: boolean,
@@ -138,9 +135,9 @@ async function attachment(session: Session, id: string, address: string, observe
     catch { return false; }
   };
   async function showProgress() {
-    const status = localStatus(session);
-    if (!hasContinuityState(status)) return;
     const live = await probeLiveRoles(session);
+    const status = localStatus(session, undefined, live.observed);
+    if (!hasContinuityState(status)) return;
     if (controller.signal.aborted || (!observe && !ownsInput())) return;
     const panel = renderContinuityPanel(status, live.lines);
     let interactive = process.platform !== 'win32';
@@ -187,7 +184,7 @@ async function attachment(session: Session, id: string, address: string, observe
     let channel: ReturnType<typeof advisorChannel> | undefined;
     return await interactiveAttachment(input, controller, run, verify, async ask => {
       if (expected.providers['advisor/1'].advisorRequests) await poll('advisor', async () => {
-        channel ??= advisorChannel(session, ownsInput, advisorActions(session, options, hc, controller.signal, ownsInput));
+        channel ??= advisorChannel(session, ownsInput, advisorActions(session, options, hc, controller.signal, ownsInput, serial.files));
         channel.poll();
       });
       await poll('approval', () => serviceGate(ask));
@@ -391,7 +388,7 @@ program.command('resume [session]')
     await openSession(dir, selected);
   });
 program.command('attach [session]', { hidden: true })
-  .description('Attach existing roles to this terminal or Herdr workspace')
+  .description('Attach existing roles to this terminal or host workspace')
   .option('--dir <path>')
   .option('--write', 'Explicitly transfer the Advisor input to this view')
   .action(async (id: string | undefined, options: Options) => {
@@ -415,7 +412,7 @@ registerControl(program, invocation(), waitForSerial);
 registerVerification(program);
 program.command('coordinate', { hidden: true })
   .description('Submit one scoped JSON action on stdin to this Advisor view')
-  .requiredOption('--session <name>').option('--dir <path>', 'Session workspace', process.env.DELTASQUAD_PROJECT_DIR)
+  .requiredOption('--session <name>').option('--dir <path>', 'Session workspace', advisorWorkspace)
   .action(async options => {
     const session = existing(workspace(options), options.session);
     const input = JSON.parse(readFileSync(0, 'utf8'));
@@ -547,7 +544,7 @@ program.command('status [session]')
   .option('--local', 'Inspect persisted status without contacting Core')
   .option('--details', 'Include full scopes, assignments and diagnostic details')
   .option('--all')
-  .option('--dir <path>')
+  .option('--dir <path>', 'Session workspace', advisorWorkspace)
   .action(async (id: string | undefined, options: Options) => {
     if (id && options.all) throw new Error('Choose a session name or --all');
     const dir = workspace(options);
@@ -558,22 +555,23 @@ program.command('status [session]')
       return;
     }
     for (const session of sessions) {
+      const runtime = options.details ? readRuntime(session) : undefined;
+      const ownSummary = !options.all && process.env.DELTASQUAD_ROLE === 'advisor'
+        && process.env.DELTASQUAD_SESSION_DIR === session.dir
+        && (!options.details || runtime?.providers['advisor/1']?.advisorRequests);
+      const live = options.local || ownSummary ? undefined : await probeLiveRoles(session, true);
       const events = recentEvents(session);
-      const status = localStatus(session, events);
+      const status = localStatus(session, events, live?.observed);
       console.log(renderStatus(status, Boolean(options.details)));
       const execution = options.all && readRuntime(session)?.execution;
       const source = execution && installation();
       const decision = manualDecision(session, status, invocation(execution && source ? resolveBuild(source, execution) : entry));
       if (decision) console.log(decision);
       if (options.details) {
-        const running = readRuntime(session)?.execution?.version ?? 'unbound';
+        const running = runtime?.execution?.version ?? 'unbound';
         console.log(escapeTerminalText(`DSQ running: ${running} · installed: ${installedVersion()}`));
       }
-      // A routine progress check in the Advisor sandbox needs no Core socket.
-      const ownSummary = !options.all && !options.details && process.env.DELTASQUAD_ROLE === 'advisor'
-        && process.env.DELTASQUAD_SESSION_DIR === session.dir;
-      if (options.local || ownSummary) continue;
-      const live = await probeLiveRoles(session, true);
+      if (!live) continue;
       console.log('Live (Core)\n' + live.lines.join('\n'));
       if (live.mismatch) throw new Error('Core identity mismatch. Connect to the original Core.');
       if (live.runtime && !live.runtime.stopping && live.runtime.providers.length && live.runtime.providers.every(row =>
@@ -685,8 +683,16 @@ if (import.meta.main ?? realpathSync(process.argv[1]) === entry) try {
   await withinSession(selected, () => program.parseAsync());
 } catch (error) {
   if (error !== forwarded) {
-    const message = error instanceof HcError ? coreDiagnostic(error) : error instanceof Error ? error.message : String(error);
+    const message = error instanceof HostError ? coreDiagnostic(error) : error instanceof Error ? error.message : String(error);
     console.error(`dsq: ${message}`);
+    const cause = error as NodeJS.ErrnoException;
+    const session = process.env.DELTASQUAD_SESSION_DIR;
+    if (process.env.DELTASQUAD_ROLE === 'advisor' && session && cause?.path
+      && ['EACCES', 'EPERM', 'EROFS'].includes(cause.code ?? '')
+      && path.resolve(cause.path).startsWith(path.resolve(session) + path.sep)) {
+      console.error('Advisor session access denied. Check saved status before retrying. Only a saved request can be approved. '
+        + 'Report the denied operation once and request only the access it needs.');
+    }
     process.exitCode = 1;
   }
 }

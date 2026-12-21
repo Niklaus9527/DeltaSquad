@@ -48,13 +48,34 @@ flowchart LR
   separate interactive terminal. DeltaSquad rechecks the inputs before
   recording each decision.
 
+### How a decision reaches the terminal
+
+[Session status](src/control/status.ts) combines saved decisions with optional
+[live observations](src/session/observations.ts). A live hint belongs to the
+original assignment only while its Core, role instance and address match.
+The [progress rules](src/core/progress.ts) select one next step for the Advisor,
+CLI and read-only recovery panel. A local snapshot cannot establish liveness.
+Status never authorizes execution.
+
+The [direct repair link](src/core/review-context.ts) compares two revisions
+against one baseline. Only a newly bound Reviewer input receives that context.
+It never changes a previously sealed evidence or acceptance digest.
+
+[Agent drivers](src/core/ports/agent.ts) build commands. The [host
+entry](src/adapters/host/index.ts) supplies the current implementation of
+process and view operations. The session owns assignment identity and input
+rights. Losing a tab does not transfer those rights. Host diagnostics and
+protocol parsing stay within the host implementation. The built-in Advisor
+uses the packaged [dispatch guide](assets/guides/dispatch.md) only for explicit
+work or recovery. User contract overrides keep their own instructions.
+
 ### Future browser client and local service
 
 A future browser client could use a local service sharing the CLI's session,
 approval and delivery rules. It would need to authenticate human decisions
 and revalidate the exact request displayed. Today the CLI owns this workflow.
 
-[RuntimeHc](src/session/types.ts) relies on Herdr Core and terminal
+[AgentHost](src/core/ports/host.ts) relies on Herdr Core and terminal
 identities. A replacement would need to verify worker ownership, match
 receipts to assignments and recover uncertain sends. [Agent CLI adapters](docs/adapters.md)
 translate role and model choices into launch arguments independently of
@@ -206,8 +227,11 @@ on an interactive POSIX terminal pauses its local attach client and waits for
 it to close. The Advisor stays alive. The user can inspect details, approve or
 return the proposal for discussion. The view reconnects and checks that it
 still owns input before recording a decision. The waiting call rechecks that
-the exact ID remains current. A timeout grants no authority. The caller can
-resume by ID or use [independent approval](docs/cli.md#review-a-pending-decision).
+the exact ID remains current. A timeout grants no authority. Ordinary
+decisions can [resume by ID](docs/cli.md#review-a-pending-decision).
+An expired or dismissed serial start requires a fresh decision in the
+writable view after checking for existing work. A separate approval
+records a decision only.
 
 New supported Advisors get a [request file](src/control/advisor-channel.ts)
 under `requests/<instance>/`. The writable view publishes a single-use token
@@ -236,12 +260,17 @@ paths while the input loop remains available for batch decisions.
 
 The view pins built-in executables before the decision. Generated handoffs
 use the same parser and immutable snapshots as manual ones. The response
-slot accepts a time-limited repair note only while the original writer
-holds the matching failed evidence in memory. The initial approval binds
-a public key. Only the waiting Advisor receives the one-use repair token.
-Each signed note binds the evidence, writer, request, expiry and next key.
-Keep tool transcripts private. This protects against replay and edits to
-the request slot within the existing same-user trust model. The view checks the lease,
+slot alone cannot authorize a repair. The original view must still hold
+the failed run and its evidence in memory.
+
+- For native file tools the start request binds the approving view. Its
+  response returns a run ID. That view checks the ID and evidence and can
+  start one repair directly, without a second queue or a file-based secret.
+- For a separate CLI client the start request binds a public key. The
+  waiting client holds the one-use signing key. Each signed repair note
+  binds the evidence, writer, request, expiry and next key.
+
+Keep tool transcripts private. Within the same-user trust model, the view checks the lease,
 approval, pending work and delivery evidence again before recording send
 intent. Losing the view discards the continuation. Receipt collection by
 UUID remains available. No historical record launches a new worker.
@@ -359,7 +388,7 @@ session lock. A per-slot lock serializes launch and stop. Calls to Core,
 terminal reads, view operations and interactive prompts run outside the
 session lock. The coordinator rechecks the selected instance and approval
 before committing send intent. It can recover an interrupted launch from the
-persisted instance labels. [File utilities](src/config.ts) replace JSON atomically and acquire
+persisted instance labels. [File utilities](src/shared/files.ts) replace JSON atomically and acquire
 locks by writing the owner record privately, then publishing it with an
 exclusive hard link on the same filesystem. A process interrupted during the
 write can leave a private temporary file, while the lock name stays available.
@@ -490,14 +519,14 @@ do not isolate code from files or networks accessible to the user.
   [receipts](src/receipts.ts) collect replies. The
   [assignment paths](src/shared/assignment-paths.ts) identify the handoff
   by slot and the review report by round and slot.
-- The [adapter registry](src/adapters/index.ts) selects a
-  [contract](src/config.ts) that translates a role into arguments, environment
+- The [adapter registry](src/adapters/agent/index.ts) selects a
+  [contract](src/core/ports/agent.ts) that translates a role into arguments, environment
   and launch directory. Vendor-specific behavior stays inside adapters.
   See [extending the CLI](docs/adapters.md).
 - [Shared hash](src/shared/hash.ts) and [validation](src/shared/validation.ts)
   have no orchestration dependencies. Each caller owns its serialization
   format, identity and authorization checks.
-- [Process utilities](src/hc.ts) use literal arguments and `shell: false`.
+- [Process utilities](src/shared/process.ts) use literal arguments and `shell: false`.
   Windows command resolution recognizes supported shims and rejects
   unsupported wrappers.
 

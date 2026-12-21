@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { WorkerRole } from '../config.js';
+import type { WorkerRole } from '../core/ports/agent.js';
 import { isSlotNumber, isUuid } from './validation.js';
 
 // Keep dispatch references portable. Convert to a native path only at the filesystem boundary.
@@ -15,6 +15,11 @@ export const evidencePath = (digest: string) => `handoffs/evidence-${digest}.jso
 // Keep the usual slot and one alternative available without a directory grant.
 export const advisorDrafts = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
   ...[1, 2].flatMap(slot => [handoffPath('builder', slot), handoffPath('reviewer', slot)])] as const;
+
+export function launchSettings(instance: string) {
+  if (!isUuid(instance)) throw new Error('Invalid provider instance');
+  return `control/permissions-${instance}.json`;
+}
 
 export function advisorFiles(instance: string) {
   if (!isUuid(instance)) throw new Error('Invalid Advisor instance');

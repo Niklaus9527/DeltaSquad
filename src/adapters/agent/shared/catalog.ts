@@ -1,4 +1,4 @@
-import type { ModelCatalog } from '../../config.js';
+import type { ModelCatalog } from '../../../core/ports/agent.js';
 
 /** Accept both list and object responses. An empty but valid catalog takes
  * priority over a cache, which may belong to a different account or client. */
