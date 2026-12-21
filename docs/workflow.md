@@ -29,7 +29,8 @@ additional permissions.
 
 ## Continuous execution
 
-Look for **Serial** on the plan decision. Accepting it in the writable
+All four built-in Advisors can use the same execution path. Look for
+**Serial** on the plan decision. Accepting it in the writable
 Advisor view starts one Builder on all listed files. DeltaSquad captures
 the result, verifies it and requests independent review only after the
 checks pass. The Advisor diagnoses failures and directs each repair.
@@ -41,8 +42,9 @@ view open. For [trusted local checks](#trusted-local-checks), you decide
 at plan approval or per revision. Native CLI prompts may also appear. Multi-Builder work, external
 evidence, custom commands and Windows use explicit dispatch.
 
-After disconnection, check status and collect outstanding receipts using
-their original IDs. Reattaching or resuming an approval never starts new
+After disconnection, check status. If automatic execution still owns the
+assignment, leave collection to the original view. If ownership is unclear,
+verify the original process and recover outstanding receipts by their IDs. Reattaching or resuming an approval never starts new
 work. If the original execution owner is gone, reconcile the existing
 changes and agree a fresh plan before starting another run.
 
@@ -70,6 +72,10 @@ proposal. Esc leaves the decision pending. If no prompt appears, see
 
 Use `dsq status feature-search --local` to locate the **session directory**.
 The documents, handoffs, reports and logs below live outside the project.
+The three numbered documents and `plan.json` live at the session root.
+An Advisor with a [coordination channel](adapters.md) submits drafts
+through the writable view. Its private request directory holds only
+the request, never the approved documents.
 
 ## Approve the design and plan
 
@@ -281,6 +287,13 @@ It keeps the approval ID and prior results. To opt into
 per-candidate approval, specify `"localApproval": "candidate"`. Plans without
 independent review also retain per-candidate confirmation.
 
+Before approval, preflight describes the proposed interactive decision.
+After approval it uses the saved terms. A separate approval can require
+confirmation for every candidate. If the plan allows automatic runs but
+this view lacks the grant, preflight sets both `renewalRequired` and
+`requiresBatchConfirmation`. A changed tool, changed fixed input or exhausted
+grant fails preflight. Probing never grants permission or consumes a run.
+
 In the sample plan, DeltaSquad installs dependencies and then runs the tests
 in the same fresh copy. List preparation steps explicitly. Checks start with
 a temporary home and filtered environment, without your existing
@@ -456,6 +469,14 @@ with the complete current evidence. An earlier report remains available
 but cannot establish that the Reviewer examined later results.
 
 </details>
+
+A repaired candidate can include **Repair comparison** in the bound
+Reviewer input. It links the immediately preceding candidate, the repair
+assignment, changed file hashes, prior mandatory checks and original reports.
+The current manifest still decides which checks count. When ordering matters,
+such as reproducing a defect before a fix, include it in the approved design.
+If required proof is missing the Reviewer reports a blocker. A matching file
+hash alone cannot establish the meaning of an assertion.
 
 ### Resolve findings
 

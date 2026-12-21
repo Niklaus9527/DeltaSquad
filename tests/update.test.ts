@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { currentInstallation, getInstallation, pinBuild, resolveBuild, sessionProtocol, withInstallationLock } from '../src/installation.js';
 
 import { writeGlobalConfig } from '../src/config.js';
-import { HcClient } from '../src/hc.js';
+import { HcClient } from '../src/adapters/host/herdr/client.js';
 import { pendingApproval, requestApproval } from '../src/control/approvals.js';
 import { withinSession } from '../src/session/binding.js';
 import { checkUpdate, prepareLaunch, resumeSession } from '../src/session/continuity.js';
@@ -256,6 +256,25 @@ test('pinning refuses external dependencies, redirects and incomplete assets wit
   symlinkSync(path.resolve('node_modules/picocolors'), path.join(f.pkg, 'node_modules/picocolors'), 'junction');
   await assert.rejects(f.prepare(), /regular files/);
   assert.deepEqual(readdirSync(store), []);
+});
+
+test('pinning requires the dispatch guide without invalidating pre-0.14 runtimes', async t => {
+  const f = installedRuntime(t);
+  const guide = 'assets/guides/dispatch.md';
+  unlinkSync(path.join(f.pkg, guide));
+  await assert.rejects(f.prepare(), /Incomplete DeltaSquad package/);
+  assert.deepEqual(readdirSync(path.join(f.prefix, '.deltasquad-runtimes')), []);
+
+  const manifest = path.join(f.pkg, 'package.json');
+  const original = readFileSync(manifest, 'utf8');
+  writeFileSync(manifest, JSON.stringify({ ...JSON.parse(original), version: '0.13.3' }));
+  const legacy = currentInstallation(f.installation);
+  const saved = await withInstallationLock(legacy, async () => pinBuild(legacy));
+  writeFileSync(manifest, original);
+  copyFileSync(guide, path.join(f.pkg, guide));
+  const installed = await f.prepare();
+  assert.ok(existsSync(path.resolve(resolveBuild(f.installation, installed), '../..', guide)));
+  assert.ok(existsSync(resolveBuild(f.installation, saved)));
 });
 
 test('only verified builds under the same prefix may be resolved or reused', async t => {

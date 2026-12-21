@@ -1,0 +1,41 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { nextStep, type Progress } from '../src/core/progress.js';
+import { linkRepair } from '../src/core/review-context.js';
+
+const base: Progress = {
+  stopping: false, priorLightweight: false,
+  approvals: { gate1: true, gate2: true, gate3: false },
+  active: { state: 'intent', role: 'builder', slot: 1, id: 'original' },
+};
+
+test('coordination separates ownership, CLI hints and original receipt recovery', () => {
+  for (const [serial, expected] of [
+    ['owned', 'wait'], ['blocked', 'resolve'], ['error', 'resolve'], ['unknown', 'inspect'], ['paused', 'collect'],
+  ] as const) {
+    assert.equal(nextStep({ ...base, serial }), expected);
+    assert.equal(nextStep({ ...base, serial, stopping: true }), 'stop');
+  }
+  assert.equal(nextStep({ ...base, active: { ...base.active!, state: 'blocked' }, serial: 'owned' }), 'resolve');
+  const delivery = { ready: true, issues: [] };
+  assert.equal(nextStep({ ...base, delivery, active: undefined, serial: 'unknown' }), 'accept');
+});
+
+test('compare the direct repair only, including unchanged tests, reverted files and deletions', () => {
+  const previous = { id: 'a', workspace: 'tree', approvalId: 'gate', generation: 1, baseline: 'common',
+    builders: ['first'], changes: [{ file: 'test', before: null, after: 'test hash' }, { file: 'source', before: 'original', after: 'edit' }] };
+  const current = { ...previous, generation: 2, id: 'b', repairOf: 'a', builders: ['first', 'fix'],
+    changes: [previous.changes[0], { file: 'removed', before: 'removed hash', after: null }] };
+  const task = { id: 'fix', role: 'builder', approvalId: 'gate', workspace: 'tree', state: 'completed', repairOf: 'a' };
+  assert.deepEqual(linkRepair(current, previous, [task])?.files, [
+    { file: 'test', previous: 'test hash', current: 'test hash' },
+    { file: 'source', previous: 'edit', current: 'original' },
+    { file: 'removed', previous: 'removed hash', current: null },
+  ]);
+  for (const change of [{ generation: 3 }, { approvalId: 'new' }, { workspace: 'other' }, { baseline: 'other' },
+    { repairOf: undefined }, { builders: ['first'] }]) assert.equal(linkRepair({ ...current, ...change }, previous, [task]), undefined);
+  for (const change of [{ state: 'failed' }, { role: 'reviewer' }, { approvalId: 'new' }, { repairOf: 'other' }]) {
+    assert.equal(linkRepair(current, previous, [{ ...task, ...change }]), undefined);
+  }
+  assert.equal(linkRepair(current, undefined, [task]), undefined);
+});

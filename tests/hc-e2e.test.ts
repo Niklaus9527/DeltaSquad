@@ -6,7 +6,9 @@ import { randomUUID } from 'node:crypto';
 import { planTemplate, requestApproval, confirmApproval } from '../src/control/approvals.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join, delimiter, resolve } from 'node:path';
-import { HcClient, HcError, HcTargetError, execSafe, resolveExecutable, workerName } from '../src/hc.js';
+import { execSafe, resolveExecutable } from '../src/shared/process.js';
+import { clientOptions, HcClient, workerName } from '../src/adapters/host/herdr/client.js';
+import { HcError, HcTargetError } from '../src/adapters/host/herdr/protocol.js';
 import { modelFingerprint } from '../src/shared/hash.js';
 import { canonicalWorkspace, writeGlobalConfig } from '../src/config.js';
 import { dispatchAssignment, initSession, listRuntime, reconcileRole, recoverAssignment, stopManagedRoles } from '../src/session.js';
@@ -65,12 +67,12 @@ test('Advisor fallback validates the target of a Windows hc shim outside the pro
   writeFileSync(shim, '@echo off\r\n"%_prog%" "%dp0%\\shim-project\\client.cjs" %*\r\n');
   const nested = { ...env, PATH: '', PATHEXT: '.CMD', DELTASQUAD_ROLE: 'advisor',
     DELTASQUAD_PROJECT_DIR: workspace, DELTASQUAD_HC_BIN: shim };
-  const result = await execSafe('hc', [], { env: nested, platform: 'win32' });
+  const result = await execSafe('hc', [], { ...clientOptions(nested), platform: 'win32' });
   assert.equal(result.ok, false);
   assert.equal(result.stdout, '');
   writeFileSync(join(scratch, 'external.cjs'), 'console.log("external")');
   writeFileSync(shim, '@echo off\r\n"%_prog%" "%dp0%\\external.cjs" %*\r\n');
-  assert.equal((await execSafe('hc', [], { env: nested, platform: 'win32' })).stdout.trim(), 'external');
+  assert.equal((await execSafe('hc', [], { ...clientOptions(nested), platform: 'win32' })).stdout.trim(), 'external');
 });
 
 test('execSafe preserves argv and returns structured process errors', async () => {

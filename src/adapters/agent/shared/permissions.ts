@@ -1,6 +1,7 @@
 import path from 'node:path';
-import type { RolePolicy } from '../../config.js';
-import { advisorDrafts, advisorFiles, assertDraftTarget, draftPath, workerInputPath } from '../../shared/assignment-paths.js';
+import { resolveAssetsDir } from '../../../config.js';
+import type { RolePolicy } from '../../../core/ports/agent.js';
+import { advisorDrafts, advisorFiles, assertDraftTarget, draftPath, workerInputPath } from '../../../shared/assignment-paths.js';
 
 // A path is data inside a tool rule. Never let it introduce a glob or a second rule.
 export function literalToolPath(value: string): boolean {
@@ -43,6 +44,8 @@ export function roleFiles(req: RolePolicy): FileRule[] {
     for (const file of advisorDrafts) rules.push({ file: path.join(req.sessionDir, file), access: 'write' });
     if (req.advisorInstance) {
       const { request, response } = advisorFiles(req.advisorInstance);
+      const guide = path.join(resolveAssetsDir(), 'guides', 'dispatch.md');
+      if (canTargetFile(guide)) rules.push({ file: guide, access: 'read' });
       rules.push({ file: path.join(req.sessionDir, request), access: 'write' },
         { file: path.join(req.sessionDir, response), access: 'read' });
     }

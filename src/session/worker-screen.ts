@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { MenuInput } from '../control/interaction.js';
-import type { Terminal, ViewerAttach } from '../hc.js';
+import type { Terminal, ViewerAttach } from '../core/ports/host.js';
 import { escapeTerminalText } from '../shared/validation.js';
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });

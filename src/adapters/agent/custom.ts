@@ -1,5 +1,6 @@
-import { binaryCheck } from '../hc.js';
-import { baseDeltaSquadEnv, type Adapter } from '../config.js';
+import { binaryCheck } from '../../shared/process.js';
+import { baseDeltaSquadEnv } from '../../config.js';
+import { type AgentDriver } from '../../core/ports/agent.js';
 export function tokenizeCommand(raw: string): string[] {
   const args: string[] = [];
   let token = '';
@@ -31,7 +32,7 @@ export function tokenizeCommand(raw: string): string[] {
   if (started) args.push(token);
   return args;
 }
-export const custom: Adapter = {
+export const custom: AgentDriver = {
   id: 'custom', displayName: 'Custom command',
   familyHint: 'custom', isolation: 'prompt-only',
   builtin: true, commandModel: true,

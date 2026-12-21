@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { canonicalWorkspace } from '../src/config.js';
 import { sha256 } from '../src/shared/hash.js';
-import { resolveCommand } from '../src/hc.js';
+import { resolveCommand } from '../src/shared/process.js';
 import { approvedPlan, confirmApproval, requestApproval, type Context, type Plan } from '../src/control/approvals.js';
-import { localStatus, renderStatus } from '../src/control/commands.js';
+import { renderStatus } from '../src/cli/status.js';
+import { localStatus } from '../src/control/commands.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { reportMatches } from '../src/receipts.js';
 import { reviewDecision, type Finding } from '../src/control/decisions.js';
@@ -44,7 +45,10 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
   };
   if (git) gitCommand('init', '--quiet');
   const runtime = (tasks: Record<string, unknown>[]) => writeFileSync(session('runtime.json'),
-    JSON.stringify({ assignments: Object.fromEntries(tasks.map((item, i) => [i, { workspace, approvalId: approval.id, ...item }])) }));
+    JSON.stringify({ assignments: Object.fromEntries(tasks.map(item => {
+      const task = { id: randomUUID(), slot: 1, workspace, approvalId: approval.id, ...item };
+      return [task.id, task];
+    })) }));
   const before = () => ensureBaseline(ctx, approval);
   const candidate = () => captureCandidate(ctx, approval);
   const status = () => deliveryStatus(ctx, approval);
@@ -248,7 +252,7 @@ test('returning to earlier bytes creates a fresh candidate and reopens that revi
   const tasks: Record<string, unknown>[] = [];
   const build = (contents: string) => {
     writeFileSync(f.file('x.ts'), contents);
-    tasks.push({ id: 'build-' + tasks.length, role: 'builder', state: 'completed' });
+    tasks.push({ id: randomUUID(), role: 'builder', state: 'completed' });
     f.runtime(tasks);
   };
   const resolved = { ...major, status: 'resolved' as const };
@@ -273,7 +277,7 @@ test('returning to earlier bytes creates a fresh candidate and reopens that revi
   assert.equal(restored.revision, a.revision);
   assert.notEqual(restored.id, a.id);
   assert.equal(restored.generation, 3);
-  assert.deepEqual(restored.builders, ['build-0', 'build-1', 'build-2']);
+  assert.deepEqual(restored.builders, tasks.map(task => task.id));
   assert.deepEqual(f.candidate(), restored);
   assert.equal(f.status().checks[0].status, 'stale');
   assert.ok(f.status().reports.every(report => report.status === 'stale'));
@@ -487,16 +491,16 @@ test('a plan is not a dispatch. Unassigned net changes stop writes, even within 
   const f = fixture(t);
   f.plan.files.push('y.ts');
   f.before();
-  const builder = { id: 'b1', role: 'builder', provider: {}, state: 'completed', scope: [f.file('x.ts')] };
+  const builder = { id: randomUUID(), role: 'builder', provider: {}, state: 'completed', scope: [f.file('x.ts')] };
   f.runtime([builder]);
   writeFileSync(f.file('y.ts'), 'unassigned');
   assert.deepEqual(f.status().outside, []);
   assert.deepEqual(f.status().unattributed, ['y.ts']);
   assert.match(f.status().blocked!, /unattributed/);
   assert.throws(() => assertCanBuild(f.ctx, f.approval), /unattributed/);
-  f.runtime([builder, { ...builder, id: 'b2', state: 'preparing', provider: undefined, scope: [f.file('y.ts')] }]);
+  f.runtime([builder, { ...builder, id: randomUUID(), state: 'preparing', provider: undefined, scope: [f.file('y.ts')] }]);
   assert.match(f.status().blocked!, /unattributed/);
-  f.runtime([builder, { ...builder, id: 'b2', state: 'intent', scope: [f.file('y.ts')] }]);
+  f.runtime([builder, { ...builder, id: randomUUID(), state: 'intent', scope: [f.file('y.ts')] }]);
   assert.equal(f.status().blocked, undefined);
 });
 
@@ -515,7 +519,7 @@ test('extending non-Git coverage records existing newly approved files without r
   const f = fixture(t);
   writeFileSync(f.file('y.ts'), 'preexisting');
   f.before();
-  const first = { role: 'builder', state: 'completed', id: 'first', approvalId: f.approval.id, provider: {}, scope: [f.file('x.ts')] };
+  const first = { role: 'builder', state: 'completed', id: randomUUID(), approvalId: f.approval.id, provider: {}, scope: [f.file('x.ts')] };
   f.runtime([first]);
   writeFileSync(f.file('x.ts'), 'built');
   f.candidate();
@@ -535,7 +539,7 @@ test('extending non-Git coverage records existing newly approved files without r
   f.before();
   assert.deepEqual(f.status().unattributed, ['y.ts']);
   assert.deepEqual(f.status().coverageHistory, expanded.coverageHistory);
-  f.runtime([first, { ...first, id: 'second', approvalId: f.approval.id, scope: [f.file('y.ts')] }]);
+  f.runtime([first, { ...first, id: randomUUID(), approvalId: f.approval.id, scope: [f.file('y.ts')] }]);
   assert.equal(f.status().blocked, undefined);
   assert.deepEqual(f.candidate().changes.map(file => file.kind), ['added', 'modified']);
 });
@@ -544,7 +548,7 @@ test('a previously absent file stays covered across scope removal and reapproval
   const f = fixture(t);
   f.plan.files.push('later.ts');
   f.before();
-  f.runtime([{ role: 'builder', id: 'first', state: 'completed', provider: {}, scope: [f.file('x.ts')] }]);
+  f.runtime([{ role: 'builder', id: randomUUID(), state: 'completed', provider: {}, scope: [f.file('x.ts')] }]);
   f.plan.files.pop();
   writeFileSync(f.file('later.ts'), 'outside');
   f.before();
@@ -564,11 +568,11 @@ test('in-flight assignments exclude Gate 3 and active writes exclude capture, wi
   f.record(id);
   f.review(id).seal();
   for (const state of ['preparing', 'intent', 'dispatch_unknown', 'blocked']) {
-    f.runtime([{ id: 'b1', role: 'builder', state }]);
+    f.runtime([{ id: randomUUID(), role: 'builder', state }]);
     assert.throws(f.candidate, /active/);
     assert.equal(f.status().ready, false);
     assert.equal(f.status().blocked, undefined);
-    f.runtime([{ id: 'r1', role: 'reviewer', state }]);
+    f.runtime([{ id: randomUUID(), role: 'reviewer', state }]);
     assert.equal(f.candidate().id, id);
     assert.equal(f.status().ready, false);
   }
@@ -598,8 +602,8 @@ test('strict review excludes a failed preparation but retains earlier send attem
   f.plan.roles.reviewer = { ...f.plan.roles.reviewer, provider: 'review' };
   f.plan.review.differentProvider = true;
   f.before();
-  const prior = { id: 'old', role: 'builder', approvalId: randomUUID(), state: 'failed', scope: [f.file('x.ts')] };
-  const current = { ...prior, id: 'new', approvalId: f.approval.id, state: 'completed', provider: {}, builderProvider: 'another' };
+  const prior = { id: randomUUID(), role: 'builder', approvalId: randomUUID(), state: 'failed', scope: [f.file('x.ts')] };
+  const current = { ...prior, id: randomUUID(), approvalId: f.approval.id, state: 'completed', provider: {}, builderProvider: 'another' };
   f.runtime([prior, current]);
   const { id } = f.candidate();
   f.record(id);
@@ -980,8 +984,9 @@ test('persistent findings are a read-only continuity hint across approval types 
   assert.equal(digest, sha256(JSON.stringify(details)));
   assert.equal(details.rounds, 0);
 
-  f.runtime([{ id: 'waiting', role: 'reviewer', slot: 1, state: 'intent' }]);
-  assert.match(localStatus(session).next, /collect waiting/);
+  const waiting = randomUUID();
+  f.runtime([{ id: waiting, role: 'reviewer', slot: 1, state: 'intent' }]);
+  assert.ok(localStatus(session).next.includes('collect ' + waiting));
   f.runtime([]);
   writeFileSync(f.session(f.check.output), 'changed');
   assert.match(localStatus(session).next, /output changed/);

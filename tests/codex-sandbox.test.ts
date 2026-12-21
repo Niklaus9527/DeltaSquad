@@ -4,8 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getAdapter } from '../src/adapters/index.js';
-import { execSafe, resolveExecutable } from '../src/hc.js';
+import { getAdapter } from '../src/adapters/agent/index.js';
+import { execSafe, resolveExecutable } from '../src/shared/process.js';
 
 interface ProbeEvidence {
   workspaceRead: boolean; workspaceWrite: boolean; reportWrite: boolean;

@@ -1,5 +1,6 @@
-import { binaryCheck, execSafe } from '../hc.js';
-import { baseDeltaSquadEnv, modelOptions, type Adapter, type RolePolicy } from '../config.js';
+import { binaryCheck, execSafe } from '../../shared/process.js';
+import { baseDeltaSquadEnv, modelOptions } from '../../config.js';
+import { type AgentDriver, type RolePolicy } from '../../core/ports/agent.js';
 import { canTargetFile, roleFiles } from './shared/permissions.js';
 
 const fileTools = 'Read,Glob,Grep,LS';
@@ -23,7 +24,7 @@ function toolPolicy(req: RolePolicy) {
   }
   return [...flags, '--allowedTools', rules.join(',')];
 }
-export const claude: Adapter = {
+export const claude: AgentDriver = {
   id: 'claude', displayName: 'Claude Code', familyHint: 'anthropic', isolation: 'tool-policy',
   builtin: true, toolPolicy, canUseRoleFiles: canTargetFile, advisorRequests: 'files',
   install: {

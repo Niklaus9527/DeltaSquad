@@ -1,13 +1,15 @@
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, readGlobalConfig, roleIds, stateRoot, validateConfig, ws6, type RoleConfig, type RoleId } from '../config.js';
-import { getAdapter, validateRoleConfig } from '../adapters/index.js';
+import { atomicWriteJson } from '../shared/files.js';
+import { roleIds, workerRoleIds, type RoleConfig, type RoleId } from '../core/ports/agent.js';
+import { canonicalWorkspace, hasPreviousRoles, readGlobalConfig, stateRoot, validateConfig, ws6 } from '../config.js';
+import { adapters, getAdapter, validateRoleConfig } from '../adapters/agent/index.js';
 import { planTemplate, sessionDocumentTemplates } from '../control/approvals.js';
 import { modelFingerprint, sha256 } from '../shared/hash.js';
 import { isSlotText, isWorkspaceHash } from '../shared/validation.js';
 import { advisorInput, readRuntime, withSessionState } from './binding.js';
-import type { Terminal } from '../hc.js';
-import type { Session, SessionRoles, RoleOverrides, RuntimeHc } from './types.js';
+import type { Terminal } from '../core/ports/host.js';
+import type { Session, SessionRoles, RoleOverrides, AgentHost } from './types.js';
 
 export const isLive = (terminal: Terminal) => !['finished', 'exited', 'done', 'dead', 'lost'].includes(terminal.state);
 export function validateSessionId(id: string): string {
@@ -103,6 +105,16 @@ export interface SessionSummary extends Session {
   live: boolean;
   liveRoles: string[];
 }
+// Managed dispatch uses session selections. An older plan can name different
+// workers, and command-backed models must never travel in prompts or replies.
+export function managedWorkers(session: Session) {
+  for (const role of workerRoleIds) {
+    const driver = adapters[session.roles[role].cli];
+    if (!driver?.builtin || driver.commandModel) return;
+  }
+  return planTemplate(session).roles;
+}
+
 // Keep the original configuration for resume. A command-backed role stores
 // its entire command in model, while other adapters use a displayable ID.
 export function publicSessionSummary(summary: SessionSummary) {
@@ -157,7 +169,7 @@ export function listStoredSessions(workspace = process.cwd(), env = process.env,
   }
   return sessions;
 }
-export async function listSessions(workspace = process.cwd(), env = process.env, hc?: Pick<RuntimeHc, 'listTerminals'> & Partial<Pick<RuntimeHc, 'coreIdentity'>>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
+export async function listSessions(workspace = process.cwd(), env = process.env, hc?: Pick<AgentHost, 'listTerminals'> & Partial<Pick<AgentHost, 'coreIdentity'>>, options: { all?: boolean } = {}): Promise<SessionSummary[]> {
   const summaries = listStoredSessions(workspace, env, { ...options, route: true }).map<SessionSummary>(session => ({
     ...session, activity: 'unknown', live: false, liveRoles: [],
   }));

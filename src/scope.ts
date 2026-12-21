@@ -1,8 +1,10 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { Assignment, Runtime, Session } from './session/types.js';
-import { atomicWriteJson, canonicalWorkspace, hasPreviousRoles, isWorkerRole, withStateLock, ws6 } from './config.js';
-import { isWorkspaceHash } from './shared/validation.js';
+import { atomicWriteJson, withStateLock } from './shared/files.js';
+import { isWorkerRole } from './core/ports/agent.js';
+import { canonicalWorkspace, hasPreviousRoles, ws6 } from './config.js';
+import { isSlotNumber, isUuid, isWorkspaceHash } from './shared/validation.js';
 
 // Validate even uncreated files. Never resolve a symlink before checking its component.
 export function assertScopedFile(workspace: string, relative: string): string {
@@ -53,6 +55,20 @@ export function scopedFiles(workspace: string, files: string[]): string[] {
 
 type Claim = { session: string; workspace: string; createdAt: string };
 export const pending = (task: {state: string}) => ['preparing', 'intent', 'dispatch_unknown', 'blocked'].includes(task.state);
+
+// Status, evidence and worker input must agree on which assignment a
+// receipt belongs to. Never treat unreadable history as an empty session.
+export function verifiedAssignments(rows: Runtime['assignments']): Assignment[] | undefined {
+  if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return;
+  const tasks: Assignment[] = [];
+  for (const [id, task] of Object.entries(rows)) {
+    if (!isUuid(id) || task?.id !== id || !isWorkerRole(task.role) || !isSlotNumber(task.slot)
+      || (task.error !== undefined && typeof task.error !== 'string')
+      || (!pending(task) && !['completed', 'failed', 'interrupted'].includes(task.state))) return;
+    tasks.push(task);
+  }
+  return tasks;
+}
 
 function holdsWorkspace(task: Assignment): boolean {
   if (task.role !== 'builder' || ['completed', 'failed', 'interrupted'].includes(task.state)) return false;

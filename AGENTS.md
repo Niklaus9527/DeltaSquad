@@ -8,10 +8,12 @@ or construction. Verify behavior with the approved test matrix and independent
 review. Runtime dependencies are `commander` and `@clack/prompts`. Development
 dependencies are `typescript`, `tsup`, and `@types/node`.
 
-Keep the dependency direction: CLI → setup/doctor/session → config/process
-utilities and the adapter registry → individual adapters. Adapters translate
-contracts into argv and never call orchestration entrypoints. Within `src/`,
-concrete vendor identifiers belong only in `src/adapters/`; presets stay in assets.
+Keep decisions in `core/` free of CLI, I/O and implementation imports.
+CLI and orchestration use the public entries in `adapters/agent/` and
+`adapters/host/`. Agent drivers translate policy into argv. Hosts manage
+processes, communication and views. Neither imports the other or calls
+orchestration. Keep concrete vendor identifiers inside `src/adapters/`
+and presets in assets.
 
 All subprocesses use `shell: false`. Resolve supported Windows shims to their
 executable targets; reject unsupported wrappers. Never evaluate metadata or

@@ -32,8 +32,9 @@ session unchanged. Without a terminal, bare `dsq` prints help and exits 1.
 | Inspect structured evidence | `dsq status feature-search --json` | Returns local status as JSON, including the current candidate and blockers when available. |
 
 Inside a managed Advisor, plain `status` for its own session shows the saved
-summary without opening a Core connection. Use `--details` for live diagnostics.
-In a regular terminal, plain `status` includes live roles as usual.
+summary without opening a Core connection. When the Advisor uses a coordination
+channel, `--details` also stays offline. For live diagnostics run
+`dsq status feature-search --details` in a regular terminal.
 
 Without a name, `dsq resume` offers a picker. In scripts it requires a name.
 To end a task, [choose which roles to stop](#stop-a-task).
@@ -92,6 +93,12 @@ pending request, `assignments` for existing UUIDs and `next` for a suggested
 action. When `delivery` is available, inspect `delivery.issues` before requesting
 Gate 3. If it is null, check `approvals.reason` and `problem`. With `--all`,
 `status --json` returns an array.
+
+An automatic execution message means the original writer still appears
+to own the work. It does not establish that the model is responding.
+If status asks for an ownership check, inspect the original role and
+assignment before taking action. A missing tab alone cannot establish
+that a worker stopped. Reading status never sends or collects a task.
 
 ## Review a pending decision
 
@@ -278,15 +285,18 @@ with the indicated value.
 | Request approval of requirements | `dsq request-approval --session feature-search --gate 1 --wait` |
 | Request approval of the design and plan after Gate 1 | `dsq request-approval --session feature-search --gate 2 --wait` |
 | Combine the first two decisions for one small, reversible Builder task | `dsq request-approval --session feature-search --lightweight --wait` |
-| Resume waiting for the same request | `dsq request-approval --session feature-search --request <request-id> --wait` |
+| Resume an ordinary decision without automatic execution | `dsq request-approval --session feature-search --request <request-id> --wait` |
 | Send a prepared Builder handoff | `dsq dispatch --session feature-search --role builder --slot 1` |
 | Collect an existing result | `dsq dispatch --session feature-search --status <assignment-uuid>` |
 
 For [continuous execution](workflow.md#continuous-execution), the Advisor
-sets `"execution":"serial"` on the plan and includes `--wait --json --start`
-on a **new** Gate 2 or lightweight request. `status` describes the decision.
+sets `"execution":"serial"` on the plan. On a **new** Gate 2 or lightweight
+request both JSON routes use `"start":true`. The direct CLI uses
+`--wait --json --start`. `status` describes the decision.
 `execution.status` describes the run. Only `ready` invites a Gate 3 request.
-After diagnosing a `diagnose` result the Advisor can use
+For `diagnose`, submit a short diagnosis with the `repair` action. Native
+file tools use the returned `repairId` and the current channel token.
+The coordinate client uses `repairToken`. The direct CLI accepts
 `dsq dispatch --session feature-search --repair <repairToken> --note <diagnosis>`
 once for that evidence in the same view. Keep the single-use token private. A paused or uncertain result calls
 for status inspection. Resuming a request or approving from a separate
@@ -297,15 +307,18 @@ decision only if no run or assignment started for that approval.
 
 Choose either `--gate` or `--lightweight` for a new request. With `--wait`,
 the writable Advisor view on an interactive POSIX terminal can display
-the decision. The wait lasts 300 seconds by default. Use `--timeout <seconds>`
-to change it. With `--wait --json`, inspect `status`.
+the decision. The default wait is 300 seconds, or 900 with `--start`.
+Use `--timeout <seconds>` to change it. If a start request expires, first
+check status for an existing decision and any work in progress. Never
+resend work. Starting an unexecuted plan requires a new `--start`
+request and a fresh human decision. With `--wait --json`, inspect `status`.
 
 | Status | Meaning |
 | --- | --- |
 | `approved` | The exact decision is still valid. The waiting call succeeds. |
 | `revise` | The user returned to discussion. This ID can no longer be approved. |
 | `unavailable` | The view could not prepare the planned tools. The Advisor runs preflight, resolves the blocker and requests a fresh decision. No approval was granted. |
-| `timeout` or `fallback` | No approval. Resume by ID or use the supplied approval command. |
+| `timeout` or `fallback` | No approval. For ordinary decisions resume by ID or use the supplied approval command. |
 | `stale` | Check the current inputs and decisions before requesting another approval. |
 
 Without `--wait`, the command prints the executable and project path for

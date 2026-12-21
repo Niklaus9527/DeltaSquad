@@ -62,7 +62,8 @@ test('updating from A to B preserves the live squad and the pending task on A', 
   run([path.join(repo, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.json', '--noEmit', 'false', '--outDir', compiled], repo);
   writeFileSync(path.join(compiled, 'package.json'), '{"type":"module"}');
   const module = file => import(pathToFileURL(path.join(compiled, 'src', file)).href);
-  const { HcClient, execSafe } = await module('hc.js');
+  const { HcClient } = await module('adapters/host/herdr/client.js');
+  const { execSafe } = await module('shared/process.js');
   const { stateRoot, ws6 } = await module('config.js');
   const { confirmApproval, previewApproval } = await module('control/approvals.js');
   const hc = new HcClient(env);

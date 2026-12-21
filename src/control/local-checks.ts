@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { resolveCommand } from '../hc.js';
+import { resolveCommand } from '../shared/process.js';
 import { localCheckScope as scope, planBatch, type Context, type Plan } from './approvals.js';
 import { repairLimit } from './decisions.js';
 import { fileHash, sha256 } from './candidate.js';
@@ -43,12 +43,25 @@ function verifyGrant(approved: ReturnType<typeof localTools>, fresh: ReturnType<
   if (!isDeepStrictEqual(approved, fresh)) throw new Error('Local tools changed since plan approval. Review a fresh plan.');
 }
 
+export const noAutomaticRun = 'No automatic run remains. Inspect the original evidence before retrying.';
+
 // This grant lives only in the view that presented and accepted the plan.
 // No file or CLI argument can restore a grant after reconnecting.
 export function localBatchConsent() {
   let grant: { approval: string; tools: ReturnType<typeof localTools>; revisions: Set<string> } | undefined;
+  function available(approval: string, tools: ReturnType<typeof localTools>) {
+    if (grant?.approval !== approval || grant.revisions.size > repairLimit) return;
+    verifyGrant(grant.tools, tools);
+    return grant.revisions;
+  }
   return {
     has(approval: string) { return grant?.approval === approval; },
+    // Probing a grant must not consume a revision or turn a stale grant into a renewal.
+    check(approval: string, tools: ReturnType<typeof localTools>) {
+      if (grant?.approval !== approval) return false;
+      if (!available(approval, tools)) throw new Error(noAutomaticRun);
+      return true;
+    },
     preview(s: Context, plan: Plan, approval: string, candidate?: Input) {
       if (!planBatch(plan)) return;
       const tools = localTools(plan, s.dir, candidate);
@@ -58,9 +71,9 @@ export function localBatchConsent() {
         accept: (used: string[] = []) => { grant = { approval, tools, revisions: new Set(used) }; } };
     },
     claim(approval: string, revision: string, tools: ReturnType<typeof localTools>) {
-      if (approval !== grant?.approval || grant.revisions.has(revision) || grant.revisions.size > repairLimit) return false;
-      verifyGrant(grant.tools, tools);
-      grant.revisions.add(revision);
+      const revisions = available(approval, tools);
+      if (!revisions || revisions.has(revision)) return false;
+      revisions.add(revision);
       return true;
     },
   };

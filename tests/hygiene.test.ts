@@ -14,7 +14,7 @@ function files(dir: string): string[] {
 function assertVendorBoundary(dir: string): void {
   for (const file of files(dir).filter(file => file.endsWith('.ts'))) {
     if (!path.relative(dir, file).startsWith(`adapters${path.sep}`)) {
-      assert.doesNotMatch(readFileSync(file, 'utf8'), /agy|codex|claude|copilot/i, file);
+      assert.doesNotMatch(readFileSync(file, 'utf8'), /agy|codex|claude|copilot|herdr/i, file);
     }
   }
 }
@@ -65,18 +65,21 @@ test('M12 nested core vendor guard rejects identifiers and permits adapter ident
     assert.doesNotThrow(() => assertVendorBoundary(dir));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-const registry = 'adapters/index.ts';
-const isUtility = (id: string) => /^(config|hc)(\.ts$|\/)/.test(id) || id.startsWith('shared/');
+const registry = 'adapters/agent/index.ts';
+const isUtility = (id: string) => id === 'config.ts' || id.startsWith('shared/');
+const isCore = (id: string) => id.startsWith('core/');
 
 function allowedDependency(from: string, to: string): boolean {
-  if (isUtility(to)) return true;
+  if (from.startsWith('control/') && to.startsWith('cli/')) return false;
+  if (isCore(from)) return isCore(to);
+  if (isCore(to) || isUtility(to)) return true;
   if (isUtility(from)) return false;
   if (from.startsWith('session/') && to === 'dispatch.ts') return false;
-  if (!from.startsWith('adapters/')) return !to.startsWith('adapters/') || to === registry;
-  if (from === registry) return to.startsWith('adapters/');
-  // Both adapters/foo.ts and adapters/foo/index.ts can use private helpers in adapters/foo/.
-  const adapter = from.split('/')[1].replace(/\.ts$/, '');
-  return to !== registry && (to.startsWith('adapters/shared/') || to.startsWith(`adapters/${adapter}/`));
+  if (!from.startsWith('adapters/')) return !to.startsWith('adapters/') || to === registry || to === 'adapters/host/index.ts';
+  const [, family, name] = from.split('/');
+  const root = 'adapters/' + family + '/';
+  if (!to.startsWith(root) || to === root + 'index.ts') return false;
+  return from === root + 'index.ts' || to.startsWith(root + 'shared/') || to.startsWith(root + name.replace(/\.ts$/, '') + '/');
 }
 
 function assertModuleGraph(dir: string): void {
@@ -86,9 +89,9 @@ function assertModuleGraph(dir: string): void {
     const imports = ts.preProcessFile(readFileSync(file, 'utf8')).importedFiles;
     const dependencies: string[] = [];
     for (const { fileName: spec } of imports) {
-      if (spec.startsWith('node:')) continue;
+      if (spec.startsWith('node:')) { assert.ok(!isCore(id), id + ' imports ' + spec); continue; }
       if (!spec.startsWith('.')) {
-        assert.ok(!isUtility(id) && !id.startsWith('adapters/'), `${id} imports ${spec}`);
+        assert.ok(!isUtility(id) && !isCore(id) && !id.startsWith('adapters/'), `${id} imports ${spec}`);
         continue;
       }
       const target = path.posix.join(path.posix.dirname(id), spec.replace(/\.js$/, '.ts'));
@@ -109,26 +112,36 @@ function assertModuleGraph(dir: string): void {
 test('M12 source imports form an acyclic graph and adapters depend only on utilities and shared helpers', () => {
   assertModuleGraph('src');
 });
+test('the core and adapters cannot reach concrete implementations or orchestration', () => {
+  for (const target of ['session.ts', 'config.ts', 'cli.ts', registry, 'adapters/host/index.ts']) {
+    assert.equal(allowedDependency('core/progress.ts', target), false);
+  }
+  assert.equal(allowedDependency('control/status.ts', 'cli/status.ts'), false);
+  assert.equal(allowedDependency('session.ts', 'adapters/host/herdr/client.ts'), false);
+  assert.equal(allowedDependency('adapters/agent/custom.ts', 'adapters/host/index.ts'), false);
+  assert.equal(allowedDependency('adapters/host/herdr/client.ts', registry), false);
+  assert.equal(allowedDependency('session.ts', 'adapters/host/index.ts'), true);
+});
 test('M12 nested adapter helpers can be shared without importing orchestration or the registry', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsq-modules-'));
   try {
-    const shared = path.join(dir, 'adapters', 'shared');
+    const shared = path.join(dir, 'adapters', 'agent', 'shared');
     mkdirSync(shared, { recursive: true });
     const entry = path.join(dir, registry);
     const helper = path.join(shared, 'index.ts');
     writeFileSync(path.join(dir, 'config.ts'), 'export const value = 1;');
-    writeFileSync(entry, "import '../session.js';");
+    writeFileSync(entry, "import '../../session.js';");
     assert.throws(() => assertModuleGraph(dir), /imports session\.ts/);
     writeFileSync(entry, "export * from './example.js';");
-    mkdirSync(path.join(dir, 'adapters', 'example'));
-    writeFileSync(path.join(dir, 'adapters', 'example.ts'), "export * from './example/options.js';");
-    writeFileSync(path.join(dir, 'adapters', 'example', 'options.ts'), "export { value } from '../shared/index.js';");
-    writeFileSync(helper, "export { value } from '../../config.js';");
+    mkdirSync(path.join(dir, 'adapters', 'agent', 'example'));
+    writeFileSync(path.join(dir, 'adapters', 'agent', 'example.ts'), "export * from './example/options.js';");
+    writeFileSync(path.join(dir, 'adapters', 'agent', 'example', 'options.ts'), "export { value } from '../shared/index.js';");
+    writeFileSync(helper, "export { value } from '../../../config.js';");
     assert.doesNotThrow(() => assertModuleGraph(dir));
-    writeFileSync(helper, "import '../../session.js';");
+    writeFileSync(helper, "import '../../../session.js';");
     assert.throws(() => assertModuleGraph(dir), /imports session\.ts/);
     writeFileSync(helper, "import('../index.js');");
-    assert.throws(() => assertModuleGraph(dir), /imports adapters\/index\.ts/);
+    assert.throws(() => assertModuleGraph(dir), /imports adapters\/agent\/index\.ts/);
     writeFileSync(helper, "import './other.js';");
     writeFileSync(path.join(shared, 'other.ts'), "import './index.js';");
     assert.throws(() => assertModuleGraph(dir), /ESM import cycle/);
@@ -137,7 +150,7 @@ test('M12 nested adapter helpers can be shared without importing orchestration o
 test('M12 fresh ESM graphs support registry-first and each adapter-first import', () => {
   const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/adapters');
   const modules = files(dir).filter(file => file.endsWith('.js')).map(file => pathToFileURL(file).href);
-  assert.ok(modules.includes(pathToFileURL(path.join(dir, 'index.js')).href), 'Missing adapter registry');
+  for (const family of ['agent', 'host']) assert.ok(modules.includes(pathToFileURL(path.join(dir, family, 'index.js')).href));
   for (const first of modules) {
     const urls = [first, ...modules.filter(url => url !== first)];
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `for(const url of ${JSON.stringify(urls)}) await import(url);`], { cwd: root, encoding: 'utf8', shell: false });

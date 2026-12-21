@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, type RoleId } from './config.js';
+import { atomicWriteJson } from './shared/files.js';
+import type { RoleId } from './core/ports/agent.js';
 import { draftPath, isReviewReport } from './shared/assignment-paths.js';
 
 interface Identity {

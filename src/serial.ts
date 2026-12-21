@@ -1,36 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import path from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { atomicWriteJson, workerRoleIds } from './config.js';
-import { getAdapter } from './adapters/index.js';
+import { atomicWriteJson } from './shared/files.js';
+import { workerRoleIds } from './core/ports/agent.js';
+import { getAdapter } from './adapters/agent/index.js';
 import { approvedPlan, draftPlan, pendingApproval, type Plan } from './control/approvals.js';
-import { localPath } from './control/candidate.js';
 import { captureCandidate, deliveryStatus, readAssignments } from './control/evidence.js';
 import { inputs, outside } from './control/executor.js';
 import { repairKey, signRepair, signedRepair } from './control/repair-key.js';
 import { checkEnvironment, hasPendingVerification, waitForVerification } from './control/verification.js';
-import { resolveCommand, redactDiagnosticsText } from './hc.js';
+import { resolveCommand } from './shared/process.js';
+import { redactDiagnosticsText } from './adapters/host/index.js';
 import { pending } from './scope.js';
-import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type DispatchResult, type RuntimeHc, type Session } from './session.js';
+import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type DispatchResult, type AgentHost, type Session } from './session.js';
 import { advisorInput, readRuntime, writerIdentity } from './session/binding.js';
 import { isSingleLineText, isUuid } from './shared/validation.js';
-
-// One response slot for the waiting Advisor. It never authorizes a launch.
-// Only the writer that observed a fresh, interactive decision owns the continuation.
-type Run = { id: string; approval: string; writer: string };
-type Repair = { digest: string; note: string; until: number };
-type Slot = Run & { publicKey?: string; nextKey?: string; signature?: string; status: 'running' | 'waiting' | 'finished'; repair?: Repair; result?: { status: string; repairDigest?: string } };
-const file = (s: Session) => localPath(s.dir, 'control/serial.json');
-function read(s: Session): Slot | undefined {
-  const name = file(s), stat = lstatSync(name, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw new Error('Invalid serial response');
-  return JSON.parse(readFileSync(name, 'utf8'));
-}
+import { canStartSerial, serialFile as file, readSerial as read, type Run, type Repair } from './control/serial-state.js';
 
 export function serialStarted(s: Session, approval: string) {
-  return read(s)?.approval === approval || readAssignments(s).some(task => task.approvalId === approval);
+  return !canStartSerial(approval, read(s), readAssignments(s));
 }
 
 function writer(s: Session) {
@@ -43,16 +31,16 @@ function message({ id, approval, writer }: Run, { digest, note, until }: Repair,
   return Buffer.from(JSON.stringify([id, approval, writer, digest, note, until, nextKey]));
 }
 
-export async function waitForSerial(s: Session, id: string, key: ReturnType<typeof repairKey>) {
+export async function waitForSerial(s: Session, id: string, key: ReturnType<typeof repairKey> | undefined, valid = () => true) {
   const start = Date.now();
-  for (;;) {
+  while (valid()) {
     const slot = read(s);
     if (slot?.id === id) {
       if (slot.status === 'finished') {
         if (!slot.result?.repairDigest) return slot.result;
         const { repairDigest, ...result } = slot.result;
-        if (slot.publicKey !== key.publicKey || deliveryStatus(s, approvedPlan(s)).digest !== repairDigest) break;
-        return { ...result, repairToken: key.token };
+        if (slot.publicKey !== key?.publicKey || deliveryStatus(s, approvedPlan(s)).digest !== repairDigest) break;
+        return key ? { ...result, repairToken: key.token } : { ...result, repairId: id };
       }
       if (slot.writer !== writer(s) || (slot.status === 'waiting' && (slot.repair?.until ?? 0) < Date.now())) break;
     } else if (Date.now() - start > 2000) break;
@@ -64,11 +52,11 @@ export async function waitForSerial(s: Session, id: string, key: ReturnType<type
 
 function validateRepair(digest: unknown, note: unknown) {
   if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest) || !isSingleLineText(note) || note.length > 2000) {
-    throw new Error('Provide the current --repair token and one short --note with the diagnosis');
+    throw new Error('Expected current repair evidence and a short, single-line diagnosis');
   }
 }
 
-function repairContext(current: Session, id: string, note: string, until: number) {
+function repairContext(current: Session, id: string, note: string) {
   const previous = read(current), approval = approvedPlan(current);
   const state = deliveryStatus(current, approval);
   const owner = writer(current);
@@ -76,11 +64,17 @@ function repairContext(current: Session, id: string, note: string, until: number
   validateRepair(digest, note);
   const expired = previous?.status === 'waiting' && previous.repair && previous.repair.until <= Date.now();
   if (!approval.plan.execution || approval.accepted || pendingApproval(current) || !state.repair || state.repair.prior
-    || !previous?.publicKey || (previous.status !== 'finished' && !expired) || previous.approval !== approval.id || previous.writer !== owner) {
+    || !previous || (previous.status !== 'finished' && !expired) || previous.approval !== approval.id || previous.writer !== owner) {
     throw new Error('No current serial repair. Inspect status before continuing.');
   }
   const run = { id, approval: approval.id, writer: owner };
-  return { run, repair: { digest, note, until }, publicKey: previous.publicKey };
+  return { run, repair: { digest, note }, previous };
+}
+
+function signedContext(s: Session, id: string, note: string, until: number) {
+  const { run, repair, previous } = repairContext(s, id, note);
+  if (!previous.publicKey) throw new Error('Expected a signed serial repair');
+  return { run, repair: { ...repair, until }, publicKey: previous.publicKey };
 }
 
 export async function requestRepair(s: Session, token: string, note: string,
@@ -89,7 +83,7 @@ export async function requestRepair(s: Session, token: string, note: string,
   const id = randomUUID();
   function signedRequest(current: Session) {
     const until = Date.now() + 15_000;
-    const { run, repair, publicKey } = repairContext(current, id, note, until);
+    const { run, repair, publicKey } = signedContext(current, id, note, until);
     const signature = signRepair(token, message(run, repair, key.publicKey), publicKey);
     return { run, repair, publicKey, nextKey: key.publicKey, signature };
   }
@@ -108,7 +102,7 @@ export function queueRepair(s: Session, request: Record<string, unknown>) {
   if (!isUuid(id) || typeof note !== 'string' || typeof until !== 'number' || !Number.isSafeInteger(until)
     || until < Date.now() || until > Date.now() + 15_000 || typeof nextKey !== 'string' || !/^[\w-]{59}$/.test(nextKey)
     || typeof signature !== 'string') throw new Error('Invalid repair request');
-  const { run, repair, publicKey } = repairContext(s, id, note, until);
+  const { run, repair, publicKey } = signedContext(s, id, note, until);
   if (!signedRepair(publicKey, message(run, repair, nextKey), signature)) throw new Error('Invalid repair signature');
   atomicWriteJson(file(s), { ...run, status: 'waiting', repair, publicKey, nextKey, signature });
   return { id };
@@ -152,6 +146,7 @@ export function pinSessionTools(s: Session, plan: Plan, roles: readonly (keyof S
   };
 }
 
+type Diagnosis = Pick<Repair, 'digest' | 'note'>;
 type Launch = NonNullable<ReturnType<typeof serialTools>>;
 type Delivery = ReturnType<typeof deliveryStatus>;
 function summary(state: Delivery) {
@@ -163,10 +158,13 @@ function summary(state: Delivery) {
     repairDigest: repair && !repair.prior ? state.digest : undefined };
 }
 
-export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, signal: AbortSignal, owns: () => boolean,
+export function serialView(s: Session, options: AttachOptions, hc: AgentHost, signal: AbortSignal, owns: () => boolean,
   notifyTrust?: (role: 'builder' | 'reviewer', workspace: string) => void) {
   let active = false;
-  let followup: { approval: string; digest: string; pin: Launch; writer: string; publicKey: string } | undefined;
+  let followup: (Run & { digest: string; pin: Launch; publicKey?: string }) | undefined;
+  // A native file request never leaves this view to wait in a CLI client.
+  // Bind the approval to this instance and retain the repair only in memory.
+  const fileStart = 'view:' + randomUUID();
   const valid = () => !signal.aborted && owns();
   async function prepare(id: string) {
     if (active || !valid() || hasPendingVerification(s) || readAssignments(s).some(pending)) throw new Error('Resolve outstanding work first');
@@ -176,7 +174,9 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
     const plan = draftPlan(s, request);
     const pin = serialTools(s, plan, options.env);
     if (!pin) throw new Error('Missing serial plan');
-    const publicKey = request.start;
+    const local = request.start.startsWith('view:');
+    if (local && request.start !== fileStart) throw new Error('Advisor view changed. Request a fresh serial start.');
+    const publicKey = local ? undefined : request.start;
     const owner = writer(s);
     await checkEnvironment(s, plan);
     let consumed = false;
@@ -187,7 +187,7 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
     };
   }
 
-  function begin(run: Run, pin: Launch, publicKey: string, repair?: Repair) {
+  function begin(run: Run, pin: Launch, publicKey?: string, repair?: Diagnosis) {
     if (active || !valid() || writer(s) !== run.writer) throw new Error('Serial writer changed');
     atomicWriteJson(file(s), { ...run, status: 'running' });
     active = true;
@@ -197,15 +197,34 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
       .then(result => {
         if (!valid() || read(s)?.id !== run.id) return;
         if ('repairDigest' in result && result.repairDigest) {
-          followup = { approval: run.approval, digest: result.repairDigest, pin, writer: run.writer, publicKey };
+          followup = { ...run, digest: result.repairDigest, pin, publicKey };
         }
         atomicWriteJson(file(s), { ...run, status: 'finished', result, publicKey });
       }).catch(error => console.error(redactDiagnosticsText(String(error)))).finally(() => { active = false; });
   }
 
+  const wait = (id: string) => waitForSerial(s, id, undefined, valid);
+  async function repairFile(repairId: unknown, note: unknown) {
+    const id = await withCurrentSession(s, current => {
+      const expected = followup;
+      if (!expected || expected.publicKey || expected.id !== repairId || typeof note !== 'string') {
+        throw new Error('No current serial repair for this Advisor view');
+      }
+      const { run, repair, previous } = repairContext(current, randomUUID(), note);
+      if (previous.status !== 'finished' || previous.id !== expected.id || previous.publicKey
+        || run.approval !== expected.approval || run.writer !== expected.writer || repair.digest !== expected.digest) {
+        throw new Error('Stale repair evidence');
+      }
+      begin(run, expected.pin, undefined, repair);
+      return run.id;
+    });
+    return wait(id);
+  }
+
   async function poll() {
     const expected = followup;
-    if (!expected || !valid() || read(s)?.status !== 'waiting') return;
+    const publicKey = expected?.publicKey;
+    if (!publicKey || !valid() || read(s)?.status !== 'waiting') return;
     await withCurrentSession(s, () => {
       const slot = read(s);
       if (followup !== expected || slot?.status !== 'waiting' || slot.writer !== expected.writer
@@ -213,12 +232,12 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
       const { digest, note, until } = slot.repair;
       if (digest !== expected.digest || !Number.isSafeInteger(until) || until <= Date.now() || until > Date.now() + 15_000) return;
       validateRepair(digest, note);
-      if (!slot.nextKey || !slot.signature || !signedRepair(expected.publicKey, message(slot, slot.repair, slot.nextKey), slot.signature)) return;
-      begin({ id: slot.id, approval: expected.approval, writer: expected.writer }, expected.pin, slot.nextKey, { digest, note, until });
+      if (!slot.nextKey || !slot.signature || !signedRepair(publicKey, message(slot, slot.repair, slot.nextKey), slot.signature)) return;
+      begin({ id: slot.id, approval: expected.approval, writer: expected.writer }, expected.pin, slot.nextKey, { digest, note });
     });
   }
 
-  async function execute(run: Run, pin: Launch, repair?: Repair) {
+  async function execute(run: Run, pin: Launch, repair?: Diagnosis) {
     const current = () => {
       const approval = approvedPlan(s);
       if (!valid() || writer(s) !== run.writer || approval.id !== run.approval || approval.accepted || pendingApproval(s)
@@ -287,5 +306,5 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
     if (result.candidateId !== candidate) throw new Error('Candidate changed during review');
     return summary(result);
   }
-  return { prepare, poll };
+  return { prepare, poll, files: { start: fileStart, wait, repair: repairFile } };
 }

@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, atomicWriteText, canonicalWorkspace, roleIds, workerRoleIds, type RoleConfig, type RoleId, type WorkerRole } from '../config.js';
+import { atomicWriteJson, atomicWriteText } from '../shared/files.js';
+import { canonicalWorkspace } from '../config.js';
+import { roleIds, workerRoleIds, type RoleConfig, type RoleId, type WorkerRole } from '../core/ports/agent.js';
 import { scopedFiles, worktreeRoot } from '../scope.js';
 import { modelFingerprint, sha256 as hash } from '../shared/hash.js';
 import { escapeTerminalText, isAdapterId, isSingleLineText as text, isUuid } from '../shared/validation.js';
@@ -198,6 +200,7 @@ interface Snapshot {
 }
 interface View extends Reference {
   automaticLocal?: true;
+  serialStart?: true;
   approved: boolean;
   summary: string;
   approvedAt?: string;
@@ -212,6 +215,7 @@ function roleDefaults(ctx: Context) {
 }
 const control = (ctx: Context, file: string) => path.join(realpathSync(ctx.dir), 'control', file);
 const indexPath = (ctx: Context) => control(ctx, 'approvals.json');
+export const hasApprovalRecord = (ctx: Context) => !!lstatSync(indexPath(ctx), { throwIfNoEntry: false });
 
 function read(file: string): string {
   if (!lstatSync(file).isFile() || realpathSync(file) !== file) throw new Error(`Invalid approval file: ${file}`);
@@ -318,6 +322,7 @@ function currentPlan(ctx: Context, state: Ledger, assignmentId?: string, require
     throw new Error('Lightweight approval already used for another assignment');
   }
   return { id: saved.id, ...validatedPlan(saved.inputs[manifest]), lightweight, assignmentId: state.assignmentId,
+    automaticLocal: saved.automaticLocal,
     repairs: saved.repairLimit === repairLimit ? true as const : undefined, accepted: state.gate3 ? true as const : undefined,
     requirements: saved.inputs[req], design: saved.inputs[design] };
 }
@@ -453,6 +458,7 @@ function executionTerms(saved: Snapshot, plan: Plan) {
     ? 'One small Builder assignment. Repairs run one at a time within its files.'
     : 'One small, reversible Builder assignment only.');
   if (plan.execution) lines.push('Serial · Builder 1 (all approved files) → checks → Reviewer 1. Advisor directs in-scope repairs. Human Gate 3.');
+  else lines.push('Explicit dispatch · Advisor coordinates each assignment. Human Gate 3.');
   if (saved.repairLimit) lines.push(`Up to ${saved.repairLimit} in-scope repair rounds for failed checks or review findings before a human decision.`);
   const action = plan.checks.find(check => check.action)?.action;
   if (action === 'local') lines.push(saved.automaticLocal
@@ -484,7 +490,7 @@ function preview(ref: Reference, saved: Snapshot): View {
   }
   // Never render active terminal control sequences from a draft in an approval prompt.
   const summary = escapeTerminalText(lines.join('\n'));
-  return { ...ref, approved: false, summary, ...(saved.automaticLocal && { automaticLocal: true as const }) };
+  return { ...ref, approved: false, summary, ...(saved.start && { serialStart: true as const }), ...(saved.automaticLocal && { automaticLocal: true as const }) };
 }
 
 // Mutations run under the caller's session lock. No user interaction is performed while locked.
@@ -537,6 +543,11 @@ function currentRequest(ctx: Context, state: Ledger, id: string, delivery?: Deli
 }
 export function previewApproval(ctx: Context, id: string, delivery?: Delivery): View {
   return currentRequest(ctx, ledger(ctx), id, delivery);
+}
+// The original snapshot retains the start intent even after Esc clears the live key.
+export function expiredStart(ctx: Context, ref: Pending) {
+  return (ref.gate === 2 || ref.gate === 'lightweight') && (!ref.until || ref.until <= Date.now())
+    && !!snapshot(ctx, ref).start;
 }
 export function pendingApproval(ctx: Context) {
   return ledger(ctx).pending;

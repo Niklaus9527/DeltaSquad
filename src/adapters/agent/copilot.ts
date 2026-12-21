@@ -1,5 +1,6 @@
-import { binaryCheck } from '../hc.js';
-import { baseDeltaSquadEnv, modelOptions, type Adapter, type RolePolicy } from '../config.js';
+import { binaryCheck } from '../../shared/process.js';
+import { baseDeltaSquadEnv, modelOptions } from '../../config.js';
+import { type AgentDriver, type RolePolicy } from '../../core/ports/agent.js';
 import { canTargetFile, roleFiles } from './shared/permissions.js';
 
 function toolPolicy(req: RolePolicy) {
@@ -8,7 +9,7 @@ function toolPolicy(req: RolePolicy) {
   // --add-dir also trusts skills and agents in that directory.
   return files.map(({ file, access }) => `--allow-tool=${access}(${file})`);
 }
-export const copilot: Adapter = {
+export const copilot: AgentDriver = {
   id: 'copilot', displayName: 'GitHub Copilot', familyHint: 'multi', isolation: 'tool-policy',
   builtin: true, toolPolicy, canUseRoleFiles: canTargetFile, advisorRequests: 'files',
   install: {

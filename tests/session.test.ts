@@ -6,14 +6,18 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { canonicalWorkspace, configDir, stateRoot, ws6, writeGlobalConfig, readGlobalConfig, withStateLock, type GlobalConfig } from '../src/config.js';
+import { canonicalWorkspace, configDir, stateRoot, resolveAssetsDir, ws6, writeGlobalConfig, readGlobalConfig, type GlobalConfig } from '../src/config.js';
 import { reserveWorkspace } from '../src/scope.js';
-import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, watchSessionViews, advisorConnection, claimSessionWriter, releaseSessionWriter, type RuntimeHc } from '../src/session.js';
+import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, advisorConnection, claimSessionWriter, releaseSessionWriter, type AgentHost } from '../src/session.js';
 import { approvalStatus, approvedPlan, requestApproval, confirmApproval, planTemplate, type Gate } from '../src/control/approvals.js';
 import { captureCandidate, ensureBaseline, recordChecks } from '../src/control/evidence.js';
-import { localStatus, recentEvents, renderContinuityPanel } from '../src/control/commands.js';
+import { renderContinuityPanel } from '../src/cli/status.js';
+import { localStatus, recentEvents } from '../src/control/commands.js';
 import { inspectProvider, matchesProvider } from '../src/session/runtime.js';
-import { HcClient, HcError, HcTargetError, resolveExecutable, resolveCommand, type WorkerInput, type Terminal } from '../src/hc.js';
+import { resolveExecutable, resolveCommand } from '../src/shared/process.js';
+import type { WorkerInput, Terminal } from '../src/core/ports/host.js';
+import { HcClient } from '../src/adapters/host/herdr/client.js';
+import { HcError, HcTargetError } from '../src/adapters/host/herdr/protocol.js';
 import { modelFingerprint } from '../src/shared/hash.js';
 import { advisorActions } from '../src/control/advisor.js';
 import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
@@ -269,11 +273,19 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
     const advisorPrompt = advisor.argv[advisor.argv.indexOf('--prompt') + 1];
     assert.equal(advisorPrompt.split(roleContract('advisor', f.env).text).length, 2);
     assert.match(advisorPrompt, /DeltaSquad command: node \/cli\.js/);
-    assert.match(advisorPrompt, /handoffs\/b<slot>\.md/);
-    assert.match(advisorPrompt, /handoffs\/r<slot>\.md/);
-    assert.match(advisorPrompt, /reports\/round-<N>-r<slot>\.md/);
+    assert.doesNotMatch(advisorPrompt, /Resuming a task/);
+    mkdirSync(path.join(s.dir, 'control'), { recursive: true });
+    writeFileSync(path.join(s.dir, 'control', 'approvals.json'), '{}');
+    const resumed = buildRoleCommand(s, 'advisor', 'node /cli.js', f.env);
+    assert.match(resumed.argv.join(' '), /Resuming a task.*status <session> --json/);
+    const guide = readFileSync(/^Dispatch guide: (.*)$/m.exec(advisorPrompt)![1], 'utf8');
+    assert.doesNotMatch(advisorPrompt, /handoffs\/b<slot>/);
+    assert.match(advisorPrompt, /Before the first approval/);
+    assert.match(guide, /handoffs\/b<slot>\.md/);
+    assert.match(guide, /handoffs\/r<slot>\.md/);
+    assert.match(guide, /reports\/round-<N>-r<slot>\.md/);
     assert.doesNotMatch(advisorPrompt, /hc send --wait <worker>|ask the user to approve the request in an independent terminal/);
-    assert.match(advisorPrompt, /round, slot, review lens, and exact report path/);
+    assert.match(guide, /round, slot, review lens, and exact report path/);
     assert.equal(advisor.env.DELTASQUAD_HANDOFF, undefined);
     mkdirSync(path.join(configDir(f.env), 'roles'), { recursive: true });
     writeFileSync(path.join(configDir(f.env), 'roles', 'advisor.md'), 'Custom procedure');
@@ -281,7 +293,7 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
     const prompt = custom.argv[custom.argv.indexOf('--prompt') + 1];
     assert.match(prompt, /^Custom procedure\nWorkspace:/);
     assert.ok(prompt.includes(s.dir));
-    assert.doesNotMatch(prompt, /request-approval|Begin Stage/);
+    assert.doesNotMatch(prompt, /request-approval|Dispatch guide/);
   } finally { f.cleanup(); }
 });
 
@@ -426,7 +438,7 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
   const starts: { input: WorkerInput; parent?: string }[] = [];
   let core = { id: 'isolated-core-A', pid: 1 };
   let behavior = 'ack';
-  const hc: RuntimeHc = {
+  const hc: AgentHost = {
     env,
     coreIdentity: async () => core,
     listTerminals: async filters => [...rows.values()].filter(row => Object.entries(filters || {}).every(([key, value]) => row.labels[key] === value)),
@@ -781,6 +793,22 @@ test('Advisor retries an interrupted response write without repeating the action
   assert.equal(readFileSync(review, 'utf8'), 'newer');
 });
 
+test('managed status follows current built-in workers without disclosing command models', posixView, async t => {
+  const f = await coordinated(t);
+  const change = (cli: string, model: string) => {
+    const current = structuredClone(f.session);
+    current.roles.builder = { ...current.roles.builder, cli, model };
+    writeFileSync(path.join(f.session.dir, 'session.json'), JSON.stringify(current));
+  };
+  change('codex', 'new-selection');
+  const status = await f.actions({ action: 'status' }) as { workerSelections: typeof f.plan.roles };
+  assert.equal(status.workerSelections.builder.model, 'new-selection');
+  assert.equal(f.plan.roles.builder.model, 'fixture');
+  change('custom', 'node private-command');
+  const json = JSON.stringify(await f.actions({ action: 'status' }));
+  assert.doesNotMatch(json, /private-command|workerSelections/);
+});
+
 test('structured startup trust returns immediately, then one original assignment can finish', posixView, async t => {
   const f = await coordinated(t);
   f.approve();
@@ -794,6 +822,7 @@ test('structured startup trust returns immediately, then one original assignment
   assert.equal(result.cliBlocked, true);
   const view = JSON.stringify(await f.actions({ action: 'status' }));
   assert.match(view, /"folderTrust":true/);
+  assert.match(view, /Human: check the folder trust prompt/);
   assert.doesNotMatch(view, /sensitive-prompt-body/);
   assert.ok(!JSON.stringify(await listRuntime(f.session, f.hc)).includes('folderTrust'));
   const target = result.provider!.address;
@@ -3947,12 +3976,14 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
     };
     const options = { ...f.options, cli, model: 'family-one' };
     await reconcileRole(f.session, 'advisor', 1, options, f.hc);
+    assert.ok(!f.starts[0].input.argv.join(' ').includes(f.session.roles.reviewer.model));
     const sessionFile = (file: string) => path.join(f.session.dir, file);
     const files = ['01-requirements.md', '02-design.md', '03-review.md', 'plan.json',
       'handoffs/b1.md', 'handoffs/r1.md', 'handoffs/b2.md', 'handoffs/r2.md'];
     const expected = files.map(file => rule(sessionFile(file)));
     const instance = f.starts[0].input.labels.ds_instance;
-    if (process.platform !== 'win32') expected.push(rule(sessionFile('requests/' + instance + '/request.json')),
+    if (process.platform !== 'win32') expected.push(rule(path.join(resolveAssetsDir(), 'guides', 'dispatch.md'), true),
+      rule(sessionFile('requests/' + instance + '/request.json')),
       rule(sessionFile('control/advisor-' + instance + '.json'), true));
     assert.deepEqual(native(f.starts[0].input.argv), expected);
     const builder = await reconcileRole(f.session, 'builder', 1, { ...options, model: 'family-two' }, f.hc);
@@ -3987,13 +4018,13 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
   });
 }
 
-test('Builder input is portable when a CLI has no file rules or preserves existing permissions', async t => {
+test('Builder input is portable when a CLI has no file rules or preserves explicit Ask rules', async t => {
   const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-input-')));
   const f = runtimeFixture(root);
   t.after(f.cleanup);
   const settings = path.join(root, '.gemini/antigravity-cli/settings.json');
   mkdirSync(path.dirname(settings), { recursive: true });
-  const original = '{"permissions":{"allow":["command(existing-tool)"]}}';
+  const original = '{"permissions":{"allow":["command(existing-tool)"],"ask":["read_file(*)"]}}';
   writeFileSync(settings, original);
   await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
   for (const [cli, model] of [['codex', ''], ['agy', 'another-family'], ['custom', 'third-party --prompt "{PROMPT}"']]) {
@@ -4113,4 +4144,56 @@ test('Builder recovery requires valid document bindings and preserves pre-v0.10 
     assert.equal(received.state, mode === 'legacy' ? 'completed' : 'blocked');
     if (mode !== 'legacy') assert.match(received.error ?? '', /invalid document binding/);
   }
+});
+
+test('agy keeps local rules private, preserves denies and retires settings with the role', { skip: process.platform === 'win32' }, async t => {
+  const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-rules-')));
+  const f = runtimeFixture(root);
+  t.after(f.cleanup);
+  const env: NodeJS.ProcessEnv = f.options.env;
+  writeFileSync(path.join(root, 'agy'), '#!/usr/bin/env node\nconsole.log("  --settings JSON or file path\\n  --mode plan")\n', { mode: 0o755 });
+  env.PATH = [root, path.dirname(process.execPath), env.PATH].join(path.delimiter);
+  const file = path.join(root, '.gemini/antigravity-cli/settings.json');
+  mkdirSync(path.dirname(file), { recursive: true });
+  const allow = ['command(private-tool)'], deny = ['command(private-denial)'];
+  const original = JSON.stringify({ permissions: { allow, deny }, unrelated: 'never-copy' });
+  writeFileSync(file, original);
+  const options = { ...f.options, cli: 'agy', model: 'one' };
+  f.session.roles.builder = { cli: 'codex', model: 'updated-builder', isolation: 'os-sandbox' };
+  f.session.roles.reviewer = { cli: 'agy', model: 'updated-reviewer', isolation: 'soft-policy' };
+  const settings: string[] = [];
+  for (const role of ['advisor', 'builder', 'reviewer'] as const) {
+    const terminal = await reconcileRole(f.session, role, 1, options, f.hc);
+    const { argv } = f.starts.at(-1)!.input;
+    const target = argv[argv.indexOf('--settings') + 1];
+    settings.push(target);
+    assert.ok(target.startsWith(path.join(f.session.dir, 'control', 'permissions-')));
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    const policy = JSON.parse(readFileSync(target, 'utf8'));
+    assert.deepEqual(Object.keys(policy), ['permissions']);
+    assert.deepEqual(policy.permissions.deny, deny);
+    assert.equal(policy.permissions.allow.includes(allow[0]), role !== 'reviewer');
+    assert.ok(policy.permissions.allow.some((rule: string) => rule.includes(terminal.labels.ds_instance)));
+    if (role === 'advisor') {
+      assert.match(argv.at(-1)!, /updated-builder.*updated-reviewer/);
+      assert.ok(policy.permissions.allow.includes('write_file(' + path.join(f.session.dir, '01-requirements.md') + ')'));
+      assert.ok(policy.permissions.allow.includes('write_file(' + path.join(f.session.dir, advisorFiles(terminal.labels.ds_instance).request) + ')'));
+    }
+    if (role === 'reviewer') assert.equal(argv[argv.indexOf('--mode') + 1], 'plan');
+    for (const text of [JSON.stringify(f.starts), ...['runtime.json', 'events.jsonl'].map(name => readFileSync(path.join(f.session.dir, name), 'utf8'))]) {
+      assert.doesNotMatch(text, /private-tool|private-denial|never-copy/);
+    }
+  }
+  assert.equal(readFileSync(file, 'utf8'), original);
+  const get = f.hc.getTerminal;
+  f.hc.getTerminal = async address => {
+    const terminal = await get(address);
+    writeFileSync(file, JSON.stringify({ permissions: { deny } }));
+    return terminal;
+  };
+  await assert.rejects(reconcileRole(f.session, 'builder', 2, options, f.hc), /Role policy changed during startup/);
+  assert.equal(f.starts.length, 3);
+  await assert.rejects(reconcileRole(f.session, 'advisor', 1, options, f.hc), /permissions changed/);
+  await stopManagedRoles(f.session, f.hc, true);
+  assert.equal(settings.filter(name => existsSync(name)).length, 0);
 });

@@ -17,11 +17,11 @@ manual tools, install the executable and make it available on PATH.
 
 | Adapter ID | Installation | Model suggestions | Sign-in probe |
 | --- | --- | --- | --- |
-| [agy](../src/adapters/agy.ts) | Manual | `agy models`, then static suggestions if unavailable | Unknown |
-| [codex](../src/adapters/codex.ts) | `@openai/codex`, Node 20+ | `codex debug models`, then cached and static suggestions if unavailable | `codex login status` |
-| [claude](../src/adapters/claude.ts) | `@anthropic-ai/claude-code`, Node 22+ | Built-in list | `claude auth status --json` |
-| [copilot](../src/adapters/copilot.ts) | `@github/copilot`, Node 22+ | Built-in list | Unknown |
-| [custom](../src/adapters/custom.ts) | Manual | Enter a command | Unknown |
+| [agy](../src/adapters/agent/agy.ts) | Manual | `agy models`, then static suggestions if unavailable | Unknown |
+| [codex](../src/adapters/agent/codex.ts) | `@openai/codex`, Node 20+ | `codex debug models`, then cached and static suggestions if unavailable | `codex login status` |
+| [claude](../src/adapters/agent/claude.ts) | `@anthropic-ai/claude-code`, Node 22+ | Built-in list | `claude auth status --json` |
+| [copilot](../src/adapters/agent/copilot.ts) | `@github/copilot`, Node 22+ | Built-in list | Unknown |
+| [custom](../src/adapters/agent/custom.ts) | Manual | Enter a command | Unknown |
 
 Setup filters hidden and duplicate model IDs from structured catalogs.
 If the Codex probe fails, the adapter can read `models_cache.json` under
@@ -63,20 +63,31 @@ session models and worktree. The view can release one blocked Builder after
 a new plan for that worktree supersedes its assignment. It cannot approve
 gates, operate unrelated terminals or execute shell text from a request.
 
+Herdr workers keep their Advisor parent with `--no-notify`. This stops
+delayed activity messages from entering the Advisor prompt. DSQ still
+checks the worker, the current assignment and its receipt.
+
 - The managed Codex Advisor starts in its private request directory.
   DSQ does not add the worktree, response or ledger as writable roots.
   The `coordinate` client waits on the same request through completion.
 - Claude Code, Copilot and agy get exact write access to the request and
   read access to the response when their native file rules are available.
-  They use explicit dispatch through those files. Existing strict rules,
-  unsupported paths and CLI trust decisions still apply.
+  The same view runs the serial plan and handles in-scope repairs.
+  Strict rules, unsupported paths and CLI trust decisions still apply.
 - Windows, custom adapters and existing processes retain their original
   command path. A session already running keeps its pinned build.
 
-For agy, the session option [overrides CLI settings](https://antigravity.google/docs/settings/?tab=cli).
-If you already have an allow list, Advisor and Builder keep it and omit
-the optional grants. The [Reviewer](#when-can-a-reviewer-submit-without-a-prompt)
-uses its own scoped list when supported. Custom tools receive role
+For agy, [session settings](https://antigravity.google/docs/cli/settings/) replace permission lists.
+Advisor and Builder keep existing allows and add the exact role files.
+The [Reviewer](#when-can-a-reviewer-submit-without-a-prompt) gets only the
+submission and input rules. All three preserve denies. When merging local
+rules, DSQ passes a private settings file by path and removes it when the
+provider is retired. If file settings are unsupported, or you configured
+strict mode or explicit Ask rules, DSQ leaves the CLI policy alone.
+
+Preflight reports `advisorDraftAccess: managed` when a writable view can
+save drafts. Access from the model itself remains unverified until use.
+Custom tools receive role
 guidance through `{PROMPT}` and use their own flags.
 
 ### What protects the review workspace?
@@ -116,9 +127,7 @@ submission. For `agy`, a new Reviewer checks `--help` for plan mode and
 [`--settings`](https://antigravity.google/docs/settings/?tab=cli).
 The session rule replaces this process's allow list with `read_file` for
 its input and `write_file` for its submission. It grants no shell commands.
-The CLI must support plan mode even
-when the optional session rule is unavailable. Advisor and Builder only
-need the settings switch for their optional rules.
+The CLI must support plan mode even when the optional session rule is unavailable.
 
 DeltaSquad omits the rule if it cannot verify support, read the policy
 or express one unambiguous path. This includes explicit CLI `ask` rules,
@@ -134,7 +143,7 @@ not restrict writes to a single report. Test the intended boundary in a
 disposable workspace before relying on it.
 
 The [launcher](../src/session/providers.ts) uses the working directory
-validated by the [registry](../src/adapters/index.ts). Builders work in the
+validated by the [registry](../src/adapters/agent/index.ts). Builders work in the
 approved worktree. On macOS and Linux a new managed Codex Builder opens
 an empty private directory under `scratch/<instance>` and receives the
 worktree via `--add-dir`. It reads project guidance from
@@ -212,17 +221,17 @@ an omitted probe, yield `unknown`.
 
 ## Develop a built-in adapter
 
-Use the [Adapter interface](../src/config.ts) when a CLI requires custom
+Use the [AgentDriver interface](../src/core/ports/agent.ts) when a CLI requires custom
 model discovery, authentication handling or argument translation.
-Implement it under `src/adapters/` and add it to the
-[registry](../src/adapters/index.ts). Keep vendor logic there and reusable
+Implement it under `src/adapters/agent/` and add it to the
+[registry](../src/adapters/agent/index.ts). Keep vendor logic there and reusable
 role combinations in [presets](../assets/presets/). The `build` method
 returns arguments, a working directory and environment data. A built-in that
 launches a Reviewer in the report directory declares `reviewerCwd: 'report_dir'`.
 When adding tool grants, reuse `toolPolicy(request)` in
 `build` so the same arguments identify which process can be reused.
 Implement `canUseRoleFiles(dir, env, role)` to check paths and optional
-CLI capabilities at launch. Translate the coordinator's [role files](../src/adapters/shared/permissions.ts)
+CLI capabilities at launch. Translate the coordinator's [role files](../src/adapters/agent/shared/permissions.ts)
 to exact rules. Omit the grant if the CLI cannot express its scope.
 Use `modelCatalog` only for bounded discovery and return an unknown result
 when access cannot be determined. Leave process launch and orchestration

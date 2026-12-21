@@ -1,5 +1,7 @@
 import { MenuInput, requireHuman, showContinuityPanel, workerInputMenu } from '../control/interaction.js';
-import { getView, renameView, type HcClient, type ViewerAttach } from '../hc.js';
+import type { InteractiveHost, ViewerAttach } from '../core/ports/host.js';
+import { hostViews } from '../adapters/host/index.js';
+import { verifiedAssignments } from '../scope.js';
 import { readRuntime, sameExecution, withSessionState } from './binding.js';
 import { matchesProvider, persistRuntime, providerKey, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
 import { currentView } from './views.js';
@@ -10,7 +12,7 @@ import type { Runtime, Session, StoredView } from './types.js';
 // A worker can have observers in several frontends. Only the original pane
 // may request input, and a new assignment must never inherit that input.
 function workerTask(runtime: Runtime, view: StoredView) {
-  return Object.values(runtime.assignments).find(task =>
+  return verifiedAssignments(runtime.assignments)?.find(task =>
     (task.state === 'intent' || task.state === 'dispatch_unknown')
     && task.role === view.role && task.slot === view.slot
     && task.provider?.instance === view.provider.instance && task.provider.address === view.provider.address);
@@ -21,7 +23,7 @@ export function hasWorkerView(runtime: Runtime, instance: string) {
     && view.view?.managed && !view.closed && currentView(runtime, id, view) && workerTask(runtime, view));
 }
 
-// Herdr needs a connected GUI row even when a provider gives no activity.
+// The host needs a connected GUI row even when a provider gives no activity.
 // Show the distinction on the owned tab without interpreting terminal text.
 export function workerTabHint(session: Session, id: string) {
   let applied: { base: string; name: string } | undefined;
@@ -46,7 +48,7 @@ export function workerTabHint(session: Session, id: string) {
     const previous = applied?.name ?? label;
     if (next === previous) return;
     try {
-      await renameView(stored.view, next, process.env, previous);
+      await hostViews.renameView(stored.view, next, process.env, previous);
       applied = next === label ? undefined : { base: label, name: next };
       retryAt = 0;
     } catch {
@@ -69,7 +71,7 @@ export function workerTabHint(session: Session, id: string) {
   };
 }
 
-export async function observeWorker(session: Session, id: string, original: Runtime, hc: HcClient,
+export async function observeWorker(session: Session, id: string, original: Runtime, hc: InteractiveHost,
   signal: AbortSignal, observe: ViewerAttach) {
   try { requireHuman(); } catch { return observe(signal); }
   if (process.platform === 'win32') return observe(signal);
@@ -121,7 +123,7 @@ export async function observeWorker(session: Session, id: string, original: Runt
     const choice = await workerInputMenu(input, signal, key, task.id, valid);
     if (signal.aborted || (choice === 'cancel' && valid())) return 0;
     if (choice !== 'accept') continue;
-    if (!await getView(view.view, hc.env)) return 0;
+    if (!await hostViews.getView(view.view, hc.env)) return 0;
     await verifyProvider(session, hc, snapshot, key, target.provider);
     const acquired = await updateRuntime(session, hc, async state => {
       const current = bound(state);

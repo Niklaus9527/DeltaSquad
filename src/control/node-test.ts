@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execSafe, resolveCommand } from '../hc.js';
+import { execSafe, resolveCommand } from '../shared/process.js';
 import { nodeTest, type CheckSpec, type Context, type Plan } from './approvals.js';
 import { copyInputs, executeCheck, inputs, outside, type Input } from './executor.js';
 

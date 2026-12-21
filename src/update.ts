@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execSafe } from './hc.js';
+import { execSafe } from './shared/process.js';
 import { getInstallation, isDigest, isStableVersion, sessionProtocol, withInstallationLock, type Installation } from './installation.js';
 import { sha256 } from './shared/hash.js';
 import { compareVersions, escapeTerminalText } from './shared/validation.js';

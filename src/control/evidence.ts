@@ -1,10 +1,12 @@
+import { linkRepair, repairTask } from '../core/review-context.js';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson, atomicWriteText, canonicalWorkspace } from '../config.js';
+import { atomicWriteJson, atomicWriteText } from '../shared/files.js';
+import { canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
 import { workerInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
-import { pending } from '../scope.js';
-import type { Assignment } from '../session/types.js';
+import { pending, verifiedAssignments } from '../scope.js';
+import type { Assignment, Runtime } from '../session/types.js';
 import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
 import { baselineAdditions, compareSnapshots, explicitPaths, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
 import { persistentFindings, repairLimit, repairStop, reviewDecision, type Finding, type Review } from './decisions.js';
@@ -113,19 +115,13 @@ function ledger(ctx: Context): Ledger {
 export function readAssignments(ctx: Context): Assignment[] {
   return readProgress(ctx).assignments;
 }
-// A sent Builder can change files even when its final receipt says "failed".
-// A reservation that failed before send intent cannot consume a repair.
-function repairTask(tasks: Assignment[], candidate: Candidate) {
-  return tasks.find(task => task.role === 'builder' && task.repairOf === candidate.id
-    && task.workspace === candidate.workspace && task.approvalId === candidate.approvalId
-    && (task.provider || task.state === 'completed'));
-}
-export function readProgress(ctx: Context): { assignments: Assignment[]; stopping: boolean } {
+export function readProgress(ctx: Context): { assignments: Assignment[]; stopping: boolean; runtime?: Runtime } {
   const file = localPath(ctx.dir, 'runtime.json');
   if (!present(file)) return { assignments: [], stopping: false };
   const runtime = JSON.parse(readText(file));
-  if (!runtime.assignments || typeof runtime.assignments !== 'object') throw new Error('Cannot verify session assignments');
-  return { assignments: Object.values(runtime.assignments), stopping: runtime.stopping === true };
+  const assignments = verifiedAssignments(runtime?.assignments);
+  if (!assignments) throw new Error('Cannot verify session assignments');
+  return { runtime, assignments, stopping: runtime.stopping === true };
 }
 function saveOriginal(ctx: Context, text: string): string {
   const original = `evidence/${sha256(text)}.md`;
@@ -519,6 +515,32 @@ export function reviewBasis(ctx: Context, candidate: Candidate) {
   const result = basis(candidate, checkResults(ctx, ledger(ctx), candidate, candidate.id));
   if (result.missing) throw new Error(`Complete mandatory check ${result.missing.id} before review: ${result.missing.status}`);
   return result;
+}
+
+// Supplement only the newly sealed input. Historical review and delivery
+// digests depend exclusively on their original mandatory evidence.
+export function repairContext(ctx: Context, current: Candidate, tasks: Assignment[]) {
+  if (!current.repairOf) return;
+  const state = ledger(ctx);
+  const previous = state.candidates.at(-2);
+  const link = linkRepair(current, previous, tasks);
+  if (!link || !previous || state.candidates.at(-1)?.id !== current.id) return { unavailable: 'Unverified repair lineage' };
+  const proof = basis(previous, checkResults(ctx, state, previous, previous.id));
+  const checks = proof.mandatory.map(check => {
+    const { id, status } = check;
+    if (!('provenance' in check) || (status !== 'failed' && status !== 'passed')) return { id, status };
+    const { source, passed, failed, skipped, digest, output } = check;
+    return { id, status, source, passed, failed, skipped, digest, output };
+  });
+  const reports = state.reports.filter(row => row.candidateId === previous.id).map(row => {
+    const { original, digest, assignmentId, findings } = row;
+    if (!row.verified || !row.timely || !row.evidence || !basisMatches(ctx, row.evidence, proof.digest)
+      || original !== 'evidence/' + digest + '.md' || !matches(ctx, original, digest) || !matches(ctx, row.report, digest)) {
+      return { assignmentId, unavailable: 'Unverified previous report' };
+    }
+    return { assignmentId, original, digest, findings: findings.map(({ id, status }) => ({ id, status })) };
+  });
+  return { ...link, checks, reports };
 }
 
 function providerConflict(plan: Plan, tasks: Assignment[]): boolean {
