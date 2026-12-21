@@ -53,7 +53,6 @@ export interface ProviderRecord {
   reportDraft?: true;
   sessionFiles?: 'rules' | 'input-only';
   advisorRequests?: true;
-  autoReview?: true;
   builderScratch?: true;
   builderFiles?: string[];
   approvalPolicy?: BuiltCommand['approvalPolicy'];

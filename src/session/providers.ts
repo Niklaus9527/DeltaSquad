@@ -46,7 +46,8 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   const reportDir = path.join(session.dir, 'reports');
   const matching = provider?.cli === selected.cli ? provider : undefined;
   const builderInstance = role === 'builder' && matching?.builderScratch ? matching.instance : undefined;
-  const cwd = launchDirectory(adapter, role, workspace, reportDir, builderInstance);
+  const advisorInstance = role === 'advisor' && matching?.advisorRequests ? matching.instance : undefined;
+  const cwd = launchDirectory(adapter, role, workspace, reportDir, builderInstance ?? advisorInstance);
   const identity = [selected.cli, selected.model, workspace, cwd];
   const reportDraft = role === 'reviewer' && adapter.canUseRoleFiles && matching?.reportDraft
     ? roleFile(session, draftPath(matching.instance)) : undefined;
@@ -54,12 +55,9 @@ export function resolveRole(session: Session, role: RoleId, options: Partial<Wor
   const fileRuleInstance = matching?.sessionFiles === 'rules' ? matching.instance : undefined;
   const workerInput = role !== 'advisor' && matching?.sessionFiles
     ? roleFile(session, workerInputPath(matching.instance)) : undefined;
-  const advisorInstance = role === 'advisor' && matching?.advisorRequests ? matching.instance : undefined;
   if (advisorInstance) identity.push('advisor-requests', advisorInstance);
-  const autoReview = advisorInstance && matching?.autoReview ? true : undefined;
-  if (autoReview) identity.push('auto-review');
   const access: RolePolicy = { role, writeScope: ROLE_DEFS[role].writeScope, sessionDir: session.dir, reportDir, reportDraft,
-    fileRuleInstance, advisorInstance, autoReview, builderInstance, builderFiles: matching?.builderFiles };
+    fileRuleInstance, advisorInstance, builderInstance, builderFiles: matching?.builderFiles };
   const policy = adapter.toolPolicy?.(access);
   // An empty grant list must not match older processes whose identity omitted grants.
   if (policy) identity.push(...(policy.length ? policy : ['[]']));
@@ -94,7 +92,7 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
       `Advisor response: ${path.join(session.dir, files.response)}`,
       'Use the writable view for routine coordination. Never seek elevated shell access to poll Core or write session state.',
       adapter.advisorRequests === 'directory'
-        ? `Use the supplied command with coordinate --session ${session.sessionId} and one JSON action on stdin. It handles tokens and waiting.`
+        ? `Your launch directory is the request inbox. Read project guidance from the Workspace above. Use the supplied command with coordinate --session ${session.sessionId} and one JSON action on stdin. It handles tokens and waiting.`
         : 'Use native file tools with the request and response files.'] : []),
   ].join('\n');
   const command = buildAdapterCommand(adapter, { ...access, mode: ROLE_DEFS[role].mode,
@@ -392,7 +390,6 @@ export async function reconcileRole(session: Session, role: RoleId, slot: number
         if (role === 'advisor' && process.platform !== 'win32' && realpathSync(session.dir) === session.dir
           && (adapter.advisorRequests === 'directory' || (adapter.advisorRequests === 'files' && record.sessionFiles === 'rules'))) {
           record.advisorRequests = true;
-          if (await adapter.supportsAutoReview?.(options.env ?? process.env)) record.autoReview = true;
         }
         if (role === 'builder' && adapter.builderCwd === 'scratch' && record.sessionFiles && process.platform !== 'win32') {
           record.builderScratch = true;

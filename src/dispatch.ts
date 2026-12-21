@@ -123,19 +123,22 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
     design: documentPath('design', sha256(design)),
     evidence: evidence?.digest,
   };
-  const encode = (files?: string[]) => JSON.stringify({
+  const encode = (files?: string[], filesInInput?: true) => JSON.stringify({
     assignment_id: id, role, slot, handoff: dispatchPath(id), source, digest: hash,
-    ...documents, files, candidateId: candidate?.id, round, lens, report,
+    ...documents, files, filesInInput, candidateId: candidate?.id, round, lens, report,
     instruction: evidence
       ? 'DELTASQUAD_SESSION_DIR. DSQ verifies SHA-256. Submit final report. DSQ_RESULT.'
-      : `Paths from DELTASQUAD_SESSION_DIR. ${files ? 'DSQ verifies' : 'Verify'} SHA-256. Emit DSQ_RESULT JSON.`,
+      : `Paths from DELTASQUAD_SESSION_DIR. ${files || filesInInput ? 'DSQ verifies' : 'Verify'} SHA-256. Emit DSQ_RESULT JSON.`,
   });
-  // Bind the complete write scope before edits. A large assignment keeps the
-  // original pre-edit hash check rather than sending a partial file list.
+  // A large scope travels in the instance's sealed input, never truncated.
+  // Legacy processes without that input still verify the three snapshots.
   const scoped = role === 'builder' ? encode(handoff.scope) : undefined;
   const includeFiles = scoped !== undefined && Buffer.byteLength(scoped, 'utf8') < 900;
   const message = includeFiles ? scoped : encode();
-  if (Buffer.byteLength(message, 'utf8') >= 900) throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
+  const inputMessage = scoped && !includeFiles ? encode(undefined, true) : message;
+  if ([message, inputMessage].some(item => Buffer.byteLength(item, 'utf8') >= 900)) {
+    throw new Error('Dispatch must be under 900 UTF-8 bytes. Shorten the review lens.');
+  }
 
   function seal(workerInstance?: string, assignments?: Record<string, Assignment>) {
     // The session lock guards DSQ state, not edits to the drafts during a worktree scan.
@@ -156,14 +159,16 @@ export function prepareDispatch(session: Context, handoff: ReturnType<typeof rea
     // The immutable snapshots remain the authority for recovery.
     const bindings: NonNullable<Assignment['documents']> = { ...documents, verifyOnReceipt: true };
     if (workerInstance) {
-      let input = includeFiles || evidence
-        ? snapshots.map(([name, body]) => `# ${name}\n\n${body}\n\n`).join('') : '';
+      let input = scoped && !includeFiles ? scoped + '\n\n' : '';
+      input += snapshots.map(([name, body]) => `# ${name}\n\n${body}\n\n`).join('');
       if (evidence) input += reviewLogs(dir, evidence);
-      atomicWriteText(path.join(dir, workerInputPath(workerInstance)), input);
-      bindings.inputDigest = input ? sha256(input) : null;
+      const target = localPath(dir, workerInputPath(workerInstance));
+      atomicWriteText(target, input);
+      bindings.inputDigest = sha256(input);
+      if (sha256(readFileSync(target)) !== bindings.inputDigest) throw new Error('Assignment input changed before dispatch');
     }
     if (role === 'builder' && current.lightweight && !current.assignmentId) bindLightweight(session, current.id, id);
     return bindings;
   }
-  return { message, seal };
+  return { message, inputMessage, seal };
 }

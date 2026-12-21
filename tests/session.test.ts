@@ -616,8 +616,7 @@ test('only an attested launch records the Worker approval policy', async () => {
     await reconcileRole(f.session, 'advisor', 1, options, f.hc);
     const worker = await reconcileRole(f.session, 'builder', 1, options, f.hc);
     const runtime = (await listRuntime(f.session, f.hc))!;
-    assert.equal(runtime.providers['advisor/1'].approvalPolicy, runtime.providers['advisor/1'].autoReview ? 'auto-review'
-      : runtime.providers['advisor/1'].advisorRequests ? 'never' : 'on-request');
+    assert.equal(runtime.providers['advisor/1'].approvalPolicy, runtime.providers['advisor/1'].advisorRequests ? 'never' : 'on-request');
     assert.equal(runtime.providers['builder/1'].approvalPolicy, 'never');
     delete runtime.providers['builder/1'].approvalPolicy;
     writeFileSync(path.join(f.session.dir, 'runtime.json'), JSON.stringify(runtime));
@@ -655,7 +654,9 @@ test('Advisor actions request human gates, dispatch once, recover and register e
   const f = await coordinated(t);
   const argv = f.starts[0].input.argv;
   assert.equal(argv[argv.indexOf('-a') + 1], 'never');
-  assert.equal(argv[argv.indexOf('--add-dir') + 1], path.dirname(f.request));
+  assert.equal(f.advisor.cwd, path.dirname(f.request));
+  assert.equal(argv[argv.indexOf('-C') + 1], path.dirname(f.request));
+  assert.ok(!argv.includes('--add-dir'));
   assert.ok(!argv.includes(f.session.dir));
   assert.ok(argv.some(arg => arg.includes('coordinate --session login')));
   const draft = sendAdvisorAction(f.session, { action: 'draft', file: '01-requirements.md', text: 'Sample requirements' });
@@ -667,9 +668,13 @@ test('Advisor actions request human gates, dispatch once, recover and register e
   const status = approvalStatus(f.session);
   assert.equal(status.gate1, false);
   assert.equal(status.pending?.gate, 1);
+  const joined = f.actions({ action: 'gate', request: status.pending!.id });
+  await delay(30);
+  assert.deepEqual(approvalStatus(f.session).pending, status.pending);
   await assert.rejects(f.actions({ action: 'approve' }), /Unsupported/);
   confirmApproval(f.session, status.pending!.id);
   assert.equal((await gate as { approved: boolean }).approved, true);
+  assert.equal((await joined as { approved: boolean }).approved, true);
   f.decide(2);
   const approval = approvedPlan(f.session).id;
   assert.equal((await f.actions({ action: 'gate', gate: 2 }) as { id: string }).id, approval);
@@ -774,9 +779,9 @@ test('coordinate client uses one bounded file exchange and rejects a different r
   const f = await coordinated(t);
   const cli = path.resolve(import.meta.dirname, '../src/cli.js');
   const command = [cli, 'coordinate', '--session', f.session.sessionId];
-  const env = { ...process.env, DELTASQUAD_ROLE: 'advisor', DELTASQUAD_SESSION_DIR: f.session.dir };
+  const env = { ...process.env, ...f.starts[0].input.env };
   const input = JSON.stringify({ action: 'draft', file: '03-review.md', text: 'Check this revision' });
-  const child = spawn(process.execPath, command, { env, shell: false, cwd: f.session.workspace, timeout: 8000 });
+  const child = spawn(process.execPath, command, { env, shell: false, cwd: f.advisor.cwd, timeout: 8000 });
   let output = '', diagnostics = '';
   child.stdout.on('data', part => { output += part; });
   child.stderr.on('data', part => { diagnostics += part; });
@@ -3860,21 +3865,27 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
     }
     const role = { cli, model: 'builder' };
     f.plan.roles.builder = role;
-    f.plan.files.push('.env', 'src/(escape).ts');
+    const protectedFiles = ['.env', 'src/(escape).ts', 'AGENTS.md', 'src/CLAUDE.local.md', 'GEMINI.md', '.mcp.json'];
+    f.plan.files.push(...protectedFiles);
     f.savePlan();
     f.approve();
     await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
     const warm = await reconcileRole(f.session, 'builder', 1, { ...f.options, ...role }, f.hc);
     const opts = { ...f.options, noWait: true, pinLaunch: (name: string) => name };
     const dispatch = () => dispatchAssignment(f.session, 'builder', 1, opts, f.hc);
-    const first = f.handoff(1, 'builder', { files: JSON.stringify(['src/slot1.ts', '.env', 'src/(escape).ts']) });
+    const first = f.handoff(1, 'builder', { files: JSON.stringify(['src/slot1.ts', ...protectedFiles]) });
     const a = await dispatch();
     assert.notEqual(a.provider!.instance, warm.labels.ds_instance);
     assert.deepEqual(a.provider!.builderFiles, [path.join(f.session.workspace, 'src/slot1.ts')]);
     const rules = () => f.starts.at(-1)!.input.argv.filter(arg => /[Ee]dit\(|write(?:_file)?\(/.test(arg)).join(' ');
     assert.match(rules(), /slot1\.ts\)/);
     assert.doesNotMatch(rules(), /slot2|\.env|escape|\*\*/);
-    if (cli === 'claude') assert.ok(f.starts.at(-1)!.input.argv.includes('dontAsk'));
+    if (cli === 'claude') {
+      assert.ok(f.starts.at(-1)!.input.argv.includes('dontAsk'));
+      assert.match(rules(), /Read,Glob,Grep,LS/);
+      assert.deepEqual(rules().match(/Bash\([^)]+\)/g),
+        ['Bash(git status)', 'Bash(git diff)', 'Bash(git diff --cached)', 'Bash(git log)']);
+    }
     const second = f.handoff(1, 'builder', { files: '["src/slot2.ts"]' });
     await assert.rejects(dispatch(), /busy/);
     assert.equal(f.starts.length, 3);
@@ -3889,7 +3900,7 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
     assert.equal(f.starts.length, 4);
   });
 
-  test(cli + ' scopes Advisor drafts and refreshes a prewarmed Builder input for each dispatch', async t => {
+  test(cli + ' scopes Advisor drafts and refreshes prewarmed Builder grants on direct dispatch', async t => {
     const root = canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-role Δ-')));
     const f = runtimeFixture(root);
     t.after(f.cleanup);
@@ -3929,20 +3940,22 @@ for (const cli of ['claude', 'copilot', ...(path.sep === '/' ? ['agy'] : [])]) {
     for (const filename of f.plan.files.slice(0, 2)) {
       const id = f.handoff(1, 'builder', { files: JSON.stringify([filename]) });
       const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
-      const text = readFileSync(input, 'utf8');
-      assert.equal(task.provider?.instance, builder.labels.ds_instance);
+      const active = sessionFile('handoffs/input-' + task.provider!.instance + '.md');
+      const text = readFileSync(active, 'utf8');
+      assert.notEqual(task.provider!.instance, builder.labels.ds_instance);
+      assert.deepEqual(native(f.starts.at(-1)!.input.argv), [rule(active, true), rule(path.join(f.session.workspace, filename))]);
       assert.equal(task.documents?.inputDigest, createHash('sha256').update(text).digest('hex'));
       for (const item of [id, filename, 'Keep concurrent workers', 'Assign one source file']) assert.ok(text.includes(item));
       if (previous) {
         assert.ok(!text.includes(previous));
-        writeFileSync(input, 'different assignment');
+        writeFileSync(active, 'different assignment');
       }
       const result = await recoverAssignment(f.session, id, f.hc);
       assert.equal(result.state, previous ? 'blocked' : 'completed');
       if (previous) assert.match(result.error!, /assignment input changed/);
       previous = id;
     }
-    assert.equal(f.starts.length, 2);
+    assert.equal(f.starts.length, 4);
     assert.equal(f.sends.length, 2);
   });
 }
@@ -4008,22 +4021,27 @@ test('Builder receives its exact files and completes against the original approv
   assert.equal(f.sends.length, 1);
 });
 
-test('large UTF-8 Builder scopes keep pre-edit hashing and receipt verification without a partial file list', async t => {
+for (const cli of ['claude', 'copilot']) test(cli + ' large UTF-8 Builder scopes bind the full list without a shell grant', async t => {
   const f = runtimeFixture(canonicalWorkspace(mkdtempSync(path.join(tmpdir(), 'dsq-large-'))));
   t.after(f.cleanup);
-  f.plan.roles.builder = { cli: 'copilot', model: '' };
+  f.plan.roles.builder = { cli, model: '' };
   f.plan.files = Array.from({ length: 18 }, (_, i) => `src/数据处理组件测试${i}.ts`);
   f.savePlan();
   f.decide('lightweight');
   await reconcileRole(f.session, 'advisor', 1, f.options, f.hc);
   const id = f.handoff(1, 'builder', { files: JSON.stringify(f.plan.files) });
   const task = await dispatchAssignment(f.session, 'builder', 1, { ...f.options, ...f.plan.roles.builder, noWait: true }, f.hc);
-  assert.equal(task.documents?.inputDigest, null);
-  writeFileSync(path.join(f.session.dir, 'handoffs', 'input-' + task.provider!.instance + '.md'), 'ignored');
+  const input = readFileSync(path.join(f.session.dir, 'handoffs', 'input-' + task.provider!.instance + '.md'), 'utf8');
+  assert.equal(task.documents?.inputDigest, createHash('sha256').update(input).digest('hex'));
+  const full = JSON.parse(input.split('\n')[0]);
+  assert.deepEqual(full.files, f.plan.files);
+  assert.equal(full.assignment_id, id);
   const message = f.sends[0].message;
   assert.ok(Buffer.byteLength(JSON.stringify(message)) < 900);
   assert.ok(!('files' in message));
-  assert.match(String(message.instruction), /Verify SHA-256/);
+  assert.equal(message.filesInInput, true);
+  assert.equal(full.digest, message.digest);
+  assert.match(String(message.instruction), /DSQ verifies SHA-256/);
   writeFileSync(path.join(f.session.dir, String(message.design)), 'changed');
   const recovered = await recoverAssignment(f.session, id, f.hc);
   assert.equal(recovered.state, 'blocked');

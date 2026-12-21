@@ -12,6 +12,7 @@ import { sha256 } from '../src/shared/hash.js';
 import { isUuid } from '../src/shared/validation.js';
 import { resolveCommand } from '../src/hc.js';
 import { newRuntime, persistRuntime } from '../src/session/runtime.js';
+import { writerIdentity } from '../src/session/binding.js';
 import { initSession } from '../src/session/store.js';
 import { approvedPlan, confirmApproval, nodeTest, parsePlan, planTemplate, requestApproval, type Plan } from '../src/control/approvals.js';
 import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewBasis } from '../src/control/evidence.js';
@@ -529,6 +530,80 @@ test('a reported-only plan never promises a runnable check', async t => {
 });
 
 if (process.platform !== 'win32') {
+  test('Gate 2 binds out-of-scope inputs and Git state before the first dispatch baseline', async t => {
+    const f = fixture(t, 'console.log("unit")', [local('unit')]);
+    const s = initSession(f.s.workspace, 'fresh');
+    const plan = f.plan;
+    const script = path.join(s.workspace, 'other.cjs');
+    writeFileSync(script, 'original');
+    writeFileSync(path.join(s.dir, '01-requirements.md'), 'New task');
+    writeFileSync(path.join(s.dir, '02-design.md'), 'Only edit the test');
+    writeFileSync(path.join(s.dir, 'plan.json'), JSON.stringify(plan));
+    const request = requestApproval(s, 'lightweight', undefined, Date.now() + 20000);
+    const consent = localBatchConsent();
+    const preview = consent.preview(s, plan, request.id)!;
+    writeFileSync(script, 'changed while deciding');
+    assert.throws(preview.validate, /outside approved files/);
+    writeFileSync(script, 'original');
+    preview.validate();
+    confirmApproval(s, request.id);
+    preview.accept();
+    writeFileSync(script, 'changed before dispatch');
+    const approval = approvedPlan(s);
+    ensureBaseline(s, approval);
+    const candidate = captureCandidate(s, approval);
+    assert.throws(() => consent.claim(request.id, candidate.revision, localTools(plan, s.dir, candidate)), /outside approved files/);
+    writeFileSync(script, 'original');
+    const git = resolveCommand('git', ['add', '--', 'small.test.cjs']);
+    assert.equal(spawnSync(git.bin, git.args, { cwd: s.workspace, shell: false }).status, 0);
+    assert.throws(() => consent.claim(request.id, 'staged', localTools(plan, s.dir)), /Git state/);
+  });
+
+  test('a replacement writer renews the effective plan once and retains earlier runs and the repair limit', async t => {
+    const f = fixture(t, 'console.log("initial")', [local('unit')]);
+    const gate = requestApproval(f.s, 'lightweight', undefined, Date.now() + 30000);
+    confirmApproval(f.s, gate.id);
+    const approval = approvedPlan(f.s);
+    let asks = 0, consent = localBatchConsent();
+    const first = captureCandidate(f.s, approval);
+    const waiting = await requestVerification(f.s, first.id, false, undefined, writerIdentity(f.runtime));
+    assert.equal(waiting.status, 'waiting');
+    f.runtime.writer!.id = randomUUID();
+    persistRuntime(f.s, f.runtime);
+    await f.run();
+    assert.equal(hasPendingVerification(f.s), false);
+    const verify = async () => {
+      const candidate = captureCandidate(f.s, approval);
+      await requestVerification(f.s, candidate.id, false, undefined, writerIdentity(f.runtime));
+      await serviceChecks(f.s, async panel => {
+        assert.match(panel.summary, /Gate lightweight.*example/);
+        assert.match(panel.summary, /Renew local execution/);
+        assert.match(panel.summary, /without a sandbox/);
+        assert.ok(panel.summary.includes(candidate.id));
+        asks++;
+        return 'accept';
+      }, f.observer.signal, () => true, undefined, consent);
+      return f.read('control/verification.json');
+    };
+    const replacement = await verify();
+    assert.notEqual(replacement.id, waiting.id);
+    assert.equal(replacement.status, 'passed');
+    assert.equal(asks, 1);
+    consent = localBatchConsent();
+    for (let i = 1; i <= 3; i++) {
+      writeFileSync(f.source, 'console.log(' + i + ')');
+      assert.equal((await verify()).status, 'passed');
+      assert.equal(asks, 2);
+    }
+    consent = localBatchConsent();
+    writeFileSync(f.source, 'console.log("extra")');
+    const blocked = await verify();
+    assert.equal(blocked.status, 'blocked');
+    assert.match(blocked.details, /No automatic run remains/);
+    assert.equal(asks, 2);
+    assert.equal(approvedPlan(f.s).id, gate.id);
+  });
+
   test('gate-authorized local checks run once per revision only in the approving view', async t => {
     const f = fixture(t, 'console.log("check")', [local('unit', false, 'small.test.cjs')]);
     const plan = { ...f.plan, localApproval: 'gate' as const };

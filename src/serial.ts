@@ -29,6 +29,10 @@ function read(s: Session): Slot | undefined {
   return JSON.parse(readFileSync(name, 'utf8'));
 }
 
+export function serialStarted(s: Session, approval: string) {
+  return read(s)?.approval === approval || readAssignments(s).some(task => task.approvalId === approval);
+}
+
 function writer(s: Session) {
   const runtime = readRuntime(s);
   if (!runtime || runtime.stopping || advisorInput(runtime.writer) !== 'writable') throw new Error('Serial execution needs a writable Advisor view');

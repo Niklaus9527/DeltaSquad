@@ -9,6 +9,7 @@ import { modelFingerprint } from '../shared/hash.js';
 import { loadSession, appendEvent, withCurrentSession } from '../session/store.js';
 import type { Session, Assignment } from '../session/types.js';
 import { pending } from '../scope.js';
+import { serialStarted } from '../serial.js';
 import { escapeTerminalText as clean, isSingleLineText, isUuid } from '../shared/validation.js';
 import {
   approvalOutcome, approvedPlan, confirmApproval, describeDelta, draftPlan, inspectApprovals, pendingApproval, planSummary,
@@ -121,6 +122,7 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
         if (!valid()) return;
         if (choice === 'cancel') setApprovalWait(s, ref.id);
         else {
+          if (choice === 'accept') batch?.validate();
           decide(s, preview, choice === 'revise', valid);
           if (choice === 'accept' && (batch || start) && approvedPlan(s).id === ref.id) {
             batch?.accept();
@@ -158,6 +160,29 @@ export function manualDecision(session: Session, status: Status, invocation: str
   return 'Review in a separate ' + (process.platform === 'win32' ? 'PowerShell window' : 'terminal') + '\n' + command;
 }
 
+// Coordinate and CLI retries must join the same decision. A decision
+// recorded without a serial launch can still request a fresh start at Gate 2.
+export function requestGate(s: Session, gate: Gate, until: number | undefined, publicKey?: string) {
+  const { approvals, staleRequest } = localStatus(s);
+  const prior = approvals.pending;
+  if (prior && !staleRequest) {
+    if (prior.gate !== gate || (publicKey && prior.until && prior.until > Date.now())) {
+      throw new Error('Resume the pending request ' + prior.id);
+    }
+    if (!publicKey) return setApprovalWait(s, prior.id, until)!;
+  }
+  const name = gate === 1 ? 'gate1' : gate === 3 ? 'gate3' : 'gate2';
+  const existing = approvals.decisions?.[name];
+  if (!prior && existing && approvals[name] && (name !== 'gate2' || !!approvals.lightweight === (gate === 'lightweight'))) {
+    if (!publicKey) return setApprovalWait(s, existing)!;
+    const approval = approvedPlan(s);
+    if (name !== 'gate2' || !approval.plan.execution || approval.accepted || serialStarted(s, existing)) {
+      throw new Error('Plan already approved. Recover the original execution by ID.');
+    }
+  }
+  return requestApproval(s, gate, gate === 3 ? delivery(s) : undefined, until, publicKey);
+}
+
 async function requestDecision(opts: RequestOptions, invocation: string, waitSerial?: SerialWait) {
   if (opts.start && (!opts.wait || opts.request || !opts.json || !waitSerial)) throw new Error('--start requires a fresh --wait --json request');
   if (opts.timeout !== undefined && !opts.wait) throw new Error('--timeout requires --wait');
@@ -176,14 +201,14 @@ async function requestDecision(opts: RequestOptions, invocation: string, waitSer
       throw new Error('Choose --gate 1, 2, 3 or --lightweight');
     }
     const gate = (opts.lightweight ? 'lightweight' : Number(opts.gate)) as Gate;
-    request = await locked(opts, s => requestApproval(s, gate, gate === 3 ? delivery(s) : undefined,
-      opts.wait ? until : undefined, key?.publicKey));
     if (!opts.wait) {
+      const request = await locked(opts, s => requestApproval(s, gate, gate === 3 ? delivery(s) : undefined));
       if (opts.json) return json(request);
       const shell = process.platform === 'win32' ? 'PowerShell window' : 'terminal';
       console.log(clean(request.summary) + '\nIn a separate ' + shell + ', run\n' + clean(approve(request.id)).replaceAll('\n', '\\n'));
       return;
     }
+    request = await locked(opts, s => requestGate(s, gate, until, key?.publicKey));
   }
   console.error('Waiting for approval request ' + request.id);
   const result = await waitOnDecision(session, request, until, invocation);
@@ -202,7 +227,9 @@ export async function waitOnDecision(session: Session, request: Pick<ReturnType<
   while (until && Date.now() < until) {
     const waiting = pendingApproval(session);
     if (waiting?.id !== id || !waiting.until || waiting.digest !== request.digest) break;
-    await delay(Math.min(250, until - Date.now()), undefined, { signal });
+    const remaining = Math.min(until, waiting.until) - Date.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(250, remaining), undefined, { signal });
   }
   const status = await withCurrentSession(session, s => approvalOutcome(s, request, () => delivery(s)));
   const approved = status === 'approved';

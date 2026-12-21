@@ -402,7 +402,7 @@ export function assignmentInputError(ctx: Context, task: Pick<Assignment, 'id' |
     (documents.verifyOnReceipt !== undefined && documents.verifyOnReceipt !== true))) return 'invalid document binding';
   if (task.provider?.sessionFiles) {
     if (!documents?.verifyOnReceipt || documents.inputDigest === undefined) return 'invalid document binding';
-    // Only oversized Builder dispatches explicitly select the three original snapshots.
+    // Older oversized Builder dispatches used only the three original snapshots.
     if (documents.inputDigest !== null && !matches(ctx, workerInputPath(task.provider.instance), documents.inputDigest)) {
       return 'assignment input changed';
     }
@@ -587,7 +587,7 @@ export function assertCanBuild(ctx: Context, approval: Approval, id?: string): s
 
 export function verificationTarget(ctx: Context, approval: Approval, candidateId: string) {
   const tasks = readAssignments(ctx);
-  const { current, blocked, checks } = writeState(ctx, approval, tasks);
+  const { current, blocked, checks, state } = writeState(ctx, approval, tasks);
   const candidate = current?.saved;
   if (blocked || !candidate || candidate.id !== candidateId || tasks.some(pending)) {
     throw new Error(blocked || 'Missing or stale candidate, or outstanding assignment');
@@ -596,7 +596,9 @@ export function verificationTarget(ctx: Context, approval: Approval, candidateId
   if (!actions.length) throw new Error('No automatic check in the approved plan. Use record-checks for reported evidence.');
   const results = checks.filter((_, index) => approval.plan.checks[index].action);
   const result = results.find(row => row.status !== 'passed') ?? results.at(-1)!;
-  return { candidate, actions, result, results };
+  const checked = new Set(state.results.filter(row => row.run?.local).map(row => row.candidateId));
+  const used = state.candidates.filter(row => row.approvalId === approval.id && checked.has(row.id));
+  return { candidate, actions, result, results, localRevisions: [...new Set(used.map(row => row.revision))] };
 }
 
 function mergeRevisionFindings(history: ReturnType<typeof reviewHistory>['history'],

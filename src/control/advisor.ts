@@ -10,10 +10,10 @@ import { readRuntime, writerIdentity } from '../session/binding.js';
 import { inspectProvider, workerInputActive } from '../session/runtime.js';
 import { advisorDrafts } from '../shared/assignment-paths.js';
 import { isSlotNumber, isUuid } from '../shared/validation.js';
-import { approvedPlan, pendingApproval, requestApproval, setApprovalWait } from './approvals.js';
+import { approvedPlan, pendingApproval, setApprovalWait } from './approvals.js';
 import { localPath } from './candidate.js';
-import { localStatus, waitOnDecision } from './commands.js';
-import { captureCandidate, deliveryStatus, recordChecks } from './evidence.js';
+import { localStatus, requestGate, waitOnDecision } from './commands.js';
+import { captureCandidate, recordChecks } from './evidence.js';
 import { waitForVerification } from './verification.js';
 
 type Action = Record<string, unknown>;
@@ -59,22 +59,7 @@ export function advisorActions(s: Session, options: AttachOptions, hc: RuntimeHc
           }
           if (gate !== 1 && gate !== 2 && gate !== 3 && gate !== 'lightweight') throw new Error('Invalid gate');
           if (publicKey !== undefined && (typeof publicKey !== 'string' || !/^[\w-]{59}$/.test(publicKey))) throw new Error('Invalid start key');
-          const { approvals, staleRequest } = localStatus(current);
-          const prior = approvals.pending;
-          if (prior && !staleRequest) {
-            if (prior.gate !== gate || publicKey || prior.start) throw new Error('Resume the pending request ' + prior.id);
-            if (prior.until && prior.until > Date.now()) return prior;
-            return setApprovalWait(current, prior.id, until);
-          }
-          // A repeated message, client retry or lost response must not turn
-          // the same effective decision into another human prompt or launch.
-          const name = gate === 1 ? 'gate1' : gate === 3 ? 'gate3' : 'gate2';
-          const existing = approvals.decisions?.[name];
-          if (!prior && existing && approvals[name] && (name !== 'gate2' || !!approvals.lightweight === (gate === 'lightweight'))) {
-            if (publicKey) throw new Error('Plan already approved. Recover the original execution by ID.');
-            return setApprovalWait(current, existing);
-          }
-          return requestApproval(current, gate, gate === 3 ? deliveryStatus(current, approvedPlan(current)) : undefined, until, publicKey);
+          return requestGate(current, gate, until, publicKey);
         });
         if (!ref) throw new Error('Unknown or superseded request');
         return waitOnDecision(s, ref, until, options.dsqCommand, signal);

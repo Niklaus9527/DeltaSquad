@@ -260,8 +260,11 @@ Check the resolved tools and arguments, then choose **Approve plan and
 automatic local runs**. This authorizes scripts in **future in-scope code**
 with your account's file, credential and network access. The view allows
 one run per revision, up to the initial run and three repairs. A different
-tool or changed approval invalidates that permission. A retry, a replacement
-view or approval in a separate terminal needs a new decision. To opt into
+tool, changed approval, Git drift or changes to copied inputs outside
+the plan invalidate that permission, even before first dispatch. An explicit
+retry needs a new decision. After reconnecting or approving separately,
+the managed view can reopen the plan's execution terms once for its
+remaining runs. It keeps the approval ID and prior results. To opt into
 per-candidate approval, specify `"localApproval": "candidate"`. Plans without
 independent review also retain per-candidate confirmation.
 

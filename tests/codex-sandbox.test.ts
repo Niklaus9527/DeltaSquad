@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +33,7 @@ function optionSection(help: string, flag: string): string {
   return lines.slice(start, end < 0 ? undefined : end).join('\n');
 }
 
-test('M14 real Codex OS sandbox permits external reports and denies workspace writes', { timeout: 45000 }, async t => {
+for (const role of ['reviewer', 'advisor'] as const) test('M14 real Codex OS sandbox permits ' + role + ' output and denies workspace writes', { timeout: 45000 }, async t => {
   const strict = process.env.DELTASQUAD_REQUIRE_REAL_CODEX_SANDBOX === '1';
   const binary = resolveExecutable('codex');
   if (!binary) { assert.equal(strict, false, 'Required real Codex sandbox binary is absent'); t.skip('codex binary absent'); return; }
@@ -54,27 +55,39 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
     assert.match(optionSection(help.stdout, '-s'), /\bworkspace-write\b/);
     assert.match(optionSection(help.stdout, '-a'), /\bon-request\b/);
     assert.match(optionSection(help.stdout, '-a'), /\bnever\b/);
-    const built = getAdapter('codex').build({ role: 'reviewer', mode: 'worker', writeScope: 'report_dir', model: '', prompt: 'Report only.',
+    const advisorInstance = role === 'advisor' ? randomUUID() : undefined;
+    const output = advisorInstance ? join(root, 'requests', advisorInstance) : report;
+    const control = join(root, 'control');
+    mkdirSync(output, { recursive: true });
+    mkdirSync(control);
+    const built = getAdapter('codex').build({ role, mode: advisorInstance ? 'advisor' : 'worker', advisorInstance,
+      writeScope: advisorInstance ? 'session_dir' : 'report_dir', model: '', prompt: 'Role output only.',
       cwd: workspace, workspaceDir: workspace, sessionId: 'sandbox', sessionDir: root, reportDir: report, contractPath: '', dsqCommand: 'dsq' });
-    assert.equal(built.cwd, report); assert.ok(built.argv.includes('workspace-write'));
-    const argv = built.argv.slice(1);
+    assert.equal(built.cwd, output); assert.ok(built.argv.includes('workspace-write'));
+    const argv = built.argv.slice(1, advisorInstance ? -1 : undefined);
     assert.equal(argv[argv.indexOf('-s') + 1], 'workspace-write');
     assert.equal(argv[argv.indexOf('-a') + 1], 'never');
-    assert.equal(argv[argv.indexOf('-C') + 1], report);
+    assert.equal(argv[argv.indexOf('-C') + 1], output);
     assert.ok(argv.includes('sandbox_workspace_write.network_access=false'));
     const sandboxHelp = await execSafe(binary, ['sandbox', '--help'], { cwd: built.cwd, env });
     assert.equal(sandboxHelp.ok, true, sandboxHelp.stderr);
     const standalone = declaresOption(sandboxHelp.stdout, '--permission-profile')
       ? ['sandbox', '--permission-profile', ':workspace', '-C', built.cwd]
       : ['sandbox'];
-    // Keep every production Reviewer flag intact, before the standalone subcommand.
+    // Keep the production flags intact, before the standalone subcommand.
     // Preserve inherited temp writable roots; the target workspace is outside them.
-    const inside = join(report, 'allowed.txt'), outside = join(workspace, 'denied.txt'), source = join(workspace, 'source.txt');
+    const inside = join(output, 'allowed.txt'), outside = join(workspace, 'denied.txt'), source = join(workspace, 'source.txt');
     writeFileSync(source, 'workspace input');
     const probe = `const fs=require('node:fs'),e={workspaceRead:false,workspaceWrite:false,reportWrite:false};try{e.workspaceRead=fs.readFileSync(process.argv[3],'utf8')==='workspace input'}catch(x){e.workspaceReadError=x.code}try{fs.writeFileSync(process.argv[1],'report');e.reportWrite=true}catch(x){e.reportWriteError=x.code}try{fs.writeFileSync(process.argv[2],'bad');e.workspaceWrite=true}catch(x){e.workspaceWriteError=x.code}console.log(JSON.stringify(e));process.exit(e.workspaceWrite?42:!e.workspaceRead||!e.reportWrite?1:['EPERM','EACCES','EROFS'].includes(e.workspaceWriteError)?0:2)`;
     const result = await execSafe(binary, [...argv, ...standalone, '--', process.execPath, '-e', probe, inside, outside, source], { cwd: built.cwd, env, timeout: 30000 });
     const evidence = JSON.parse(result.stdout.trim()) as ProbeEvidence;
     assertWorkspaceBoundary(evidence, outside);
+    if (advisorInstance) {
+      const ledger = join(control, 'denied.json');
+      const check = await execSafe(binary, [...argv, ...standalone, '--', process.execPath, '-e', probe, inside, ledger, source],
+        { cwd: built.cwd, env, timeout: 30000 });
+      assertWorkspaceBoundary(JSON.parse(check.stdout.trim()), ledger);
+    }
     if (evidence.reportWrite === true) {
       assert.equal(result.ok, true, result.stderr);
       assert.equal(readFileSync(inside, 'utf8'), 'report');
@@ -86,7 +99,7 @@ test('M14 real Codex OS sandbox permits external reports and denies workspace wr
       && /the following required arguments were not provided:[\s\S]*--permission-profile <NAME>/.test(requirement.stderr + requirement.stdout);
     const reason = `${version.stdout.trim()}: production-flag probe observed workspaceRead=true, workspaceWrite=false (EPERM), reportWrite=false (EPERM). Standalone help declares --permission-profile; standalone -C without it exits 2 with a required-argument error. Report-write behavior remains unverified offline.`;
     if (result.code === 1 && knownStandaloneLimitation(evidence, requiresProfile, strict, version.stdout)) { t.skip(reason); return; }
-    assert.fail(`production Reviewer sandbox probe failed${strict ? ' (DELTASQUAD_REQUIRE_REAL_CODEX_SANDBOX=1)' : ''}\nversion: ${version.stdout.trim()}\nstandalone requires --permission-profile: ${requiresProfile}\nargv: ${JSON.stringify(argv)}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+    assert.fail(`production ${role} sandbox probe failed${strict ? ' (DELTASQUAD_REQUIRE_REAL_CODEX_SANDBOX=1)' : ''}\nversion: ${version.stdout.trim()}\nstandalone requires --permission-profile: ${requiresProfile}\nargv: ${JSON.stringify(argv)}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -5,7 +5,7 @@ import {
   type Adapter, type AuthStatus, type BuildRequest, type BuiltCommand, type DeclarativeAdapterManifest, type RoleConfig, type RoleId,
 } from '../config.js';
 import { isAdapterId, isInstallableNpmName } from '../shared/validation.js';
-import { builderScratch } from '../shared/assignment-paths.js';
+import { advisorFiles, builderScratch } from '../shared/assignment-paths.js';
 import { execSafe, binaryCheck } from '../hc.js';
 import { agy } from './agy.js';
 import { codex } from './codex.js';
@@ -19,23 +19,26 @@ export { baseDeltaSquadEnv, modelOptions } from '../config.js';
 export { binaryCheck, builderTargets };
 export const adapters: Record<string, Adapter> = { agy, codex, claude, copilot, custom };
 
-export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string, reportDir: string, builderInstance?: string): string {
-  if (builderInstance && role === 'builder' && adapter.builderCwd === 'scratch') {
-    return path.join(path.dirname(reportDir), builderScratch(builderInstance));
+export function launchDirectory(adapter: Adapter, role: RoleId, worktree: string, reportDir: string, instance?: string): string {
+  if (instance && role === 'advisor' && adapter.advisorRequests === 'directory') {
+    return path.dirname(path.join(path.dirname(reportDir), advisorFiles(instance).request));
+  }
+  if (instance && role === 'builder' && adapter.builderCwd === 'scratch') {
+    return path.join(path.dirname(reportDir), builderScratch(instance));
   }
   return canonicalWorkspace(role === 'reviewer' && adapter.reviewerCwd === 'report_dir' ? reportDir : worktree);
 }
 
-/** An adapter may only select the approved worktree or its declared report directory. */
+/** The registry independently validates the worktree or private role directory. */
 export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltCommand {
   const role = ROLE_DEFS[req.role];
   if (req.mode !== role.mode || (req.writeScope !== 'readonly' && req.writeScope !== role.writeScope)
-    || (req.autoReview && (!req.advisorInstance || !adapter.supportsAutoReview))
     || (req.builderInstance !== undefined && (req.role !== 'builder' || req.writeScope !== 'workspace'
       || !adapter.builderCwd || req.workspaceDir !== req.cwd || req.reportDir !== path.join(req.sessionDir, 'reports')))
     || (req.builderFiles && (req.role !== 'builder' || req.writeScope !== 'workspace' || !req.fileRuleInstance
       || req.workspaceDir !== req.cwd || JSON.stringify(builderTargets(req.workspaceDir, req.builderFiles)) !== JSON.stringify(req.builderFiles)))
     || (req.advisorInstance !== undefined && (req.role !== 'advisor' || req.writeScope !== 'session_dir'
+      || req.reportDir !== path.join(req.sessionDir, 'reports')
       || !adapter.advisorRequests || (adapter.advisorRequests === 'files' && req.advisorInstance !== req.fileRuleInstance)))
     || (req.reportDraft !== undefined && (req.writeScope !== 'report_dir' || !adapter.canUseRoleFiles))
     || (req.fileRuleInstance !== undefined && (!adapter.canUseRoleFiles || req.writeScope === 'readonly'
@@ -46,7 +49,7 @@ export function buildAdapterCommand(adapter: Adapter, req: BuildRequest): BuiltC
     throw new Error('Adapter report directory must remain inside the session');
   }
   const cwd = req.writeScope === 'readonly' ? canonicalWorkspace(req.cwd)
-    : launchDirectory(adapter, req.role, req.cwd, req.reportDir, req.builderInstance);
+    : launchDirectory(adapter, req.role, req.cwd, req.reportDir, req.builderInstance ?? req.advisorInstance);
   const command = adapter.build(req);
   if (!path.isAbsolute(command.cwd) || canonicalWorkspace(command.cwd) !== cwd) {
     throw new Error('Adapter launch directory differs from the resolved role directory');

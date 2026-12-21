@@ -12,6 +12,8 @@ function toolPolicy(req: RolePolicy) {
     return `${access === 'read' ? 'Read' : 'Edit'}(/${absolute})`;
   });
   if (req.role === 'builder' && !rules.length) return;
+  // Project context is wider than the edit list. The role contract confines
+  // inspection to task inputs, and native edits still name reserved files.
   if (req.role !== 'builder' || req.builderFiles?.length) rules.unshift(readTools);
   const flags = req.role === 'reviewer' ? ['--disallowedTools', 'NotebookEdit'] : [];
   // Managed work has exact file grants. Return an ungranted tool to the

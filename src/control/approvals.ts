@@ -534,6 +534,8 @@ export function planSummary(ctx: Context, ref: Reference): string {
 export function setApprovalWait(ctx: Context, id: string, until?: number) {
   const state = ledger(ctx);
   if (state.pending?.id === id) {
+    // Joining an active wait must not invalidate its menu or detach a start.
+    if (until && state.pending.until && state.pending.until > Date.now()) return state.pending;
     // Reopening a decision is never a request to start work.
     delete state.pending.start;
     if (until) state.pending.until = until;

@@ -53,7 +53,6 @@ export interface RolePolicy {
   /** Opt in to the fixed Advisor drafts or a worker's own read-only input. */
   fileRuleInstance?: string;
   advisorInstance?: string;
-  autoReview?: true;
   builderInstance?: string;
   builderFiles?: string[];
 }
@@ -71,7 +70,7 @@ export interface BuiltCommand {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
-  approvalPolicy?: 'never' | 'on-request' | 'auto-review';
+  approvalPolicy?: 'never' | 'on-request';
 }
 export type AuthStatus = 'verified' | 'required' | 'unknown';
 export interface AdapterInstallSpec {
@@ -111,7 +110,6 @@ export interface Adapter {
   readonly builtin?: boolean;
   readonly reviewerCwd?: 'report_dir';
   readonly builderCwd?: 'scratch';
-  supportsAutoReview?(env: NodeJS.ProcessEnv): Promise<boolean>;
   readonly advisorRequests?: 'files' | 'directory';
   /** Launch rules and selection identity. An explicit [] revokes prior grants, undefined retains CLI defaults. */
   toolPolicy?(request: RolePolicy): string[] | undefined;

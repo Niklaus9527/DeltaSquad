@@ -6,19 +6,24 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolveCommand } from '../hc.js';
 import { localCheckScope as scope, planBatch, type Context, type Plan } from './approvals.js';
 import { repairLimit } from './decisions.js';
-import { fileHash } from './candidate.js';
+import { fileHash, sha256 } from './candidate.js';
 import type { ManagedCheck } from './evidence.js';
 import { copyInputs, executeCheck, inputs, outside, verifyCopy, type Input } from './executor.js';
 
 const scratch = () => mkdtempSync(path.join(realpathSync(homedir()), '.dsq-verify-'));
 
-export function localTools(plan: Plan, sessionDir: string) {
+export function localTools(plan: Plan, sessionDir: string, candidate?: Input) {
   if (process.platform === 'win32') throw new Error('Local batches require a writable macOS or Linux view');
   const external = (file: string) => outside(plan.workspace, realpathSync(file));
   if (![fileURLToPath(import.meta.url), process.execPath, sessionDir, homedir()].every(external)) {
     throw new Error('Use a trusted DSQ installation, Node, home and session outside the target worktree');
   }
-  inputs(plan.workspace, plan.files);
+  // The dispatch baseline may not exist yet when Gate 2 is shown. Bind the
+  // Git identity and every copied input outside the approved edit list now.
+  const data = inputs(plan.workspace, candidate?.files ?? plan.files);
+  if (candidate && sha256(JSON.stringify(data)) !== candidate.revision) throw new Error('Verification candidate changed');
+  const editable = new Set(plan.files);
+  const fixedInputs = sha256(JSON.stringify([data.git, Object.entries(data.files).filter(([name]) => !editable.has(name))]));
   rmdirSync(scratch()); // Probe the actual destination without running any project code.
   const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(dir => {
     try { return path.isAbsolute(dir) && external(dir); } catch { return false; }
@@ -30,7 +35,12 @@ export function localTools(plan: Plan, sessionDir: string) {
     if (!external(binary)) throw new Error('Verification tools must come from outside the candidate');
     return { check, binary, sha256: fileHash(binary) };
   });
-  return { workspace: plan.workspace, actions, env, scope, projectCompatibility: 'unknown until tested' };
+  return { workspace: plan.workspace, fixedInputs, actions, env, scope, projectCompatibility: 'unknown until tested' };
+}
+
+function verifyGrant(approved: ReturnType<typeof localTools>, fresh: ReturnType<typeof localTools>) {
+  if (approved.fixedInputs !== fresh.fixedInputs) throw new Error('Git state or inputs outside approved files changed. Review a fresh plan.');
+  if (!isDeepStrictEqual(approved, fresh)) throw new Error('Local tools changed since plan approval. Review a fresh plan.');
 }
 
 // This grant lives only in the view that presented and accepted the plan.
@@ -38,16 +48,18 @@ export function localTools(plan: Plan, sessionDir: string) {
 export function localBatchConsent() {
   let grant: { approval: string; tools: ReturnType<typeof localTools>; revisions: Set<string> } | undefined;
   return {
-    preview(s: Context, plan: Plan, approval: string) {
+    has(approval: string) { return grant?.approval === approval; },
+    preview(s: Context, plan: Plan, approval: string, candidate?: Input) {
       if (!planBatch(plan)) return;
-      const tools = localTools(plan, s.dir);
+      const tools = localTools(plan, s.dir, candidate);
       const details = tools.actions.map(({ binary, sha256, check }) =>
         JSON.stringify([binary, ...check.argv!.slice(1)]) + ' · SHA-256 ' + sha256).join('\n');
-      return { details, accept: () => { grant = { approval, tools, revisions: new Set() }; } };
+      return { details, validate: () => verifyGrant(tools, localTools(plan, s.dir, candidate)),
+        accept: (used: string[] = []) => { grant = { approval, tools, revisions: new Set(used) }; } };
     },
     claim(approval: string, revision: string, tools: ReturnType<typeof localTools>) {
       if (approval !== grant?.approval || grant.revisions.has(revision) || grant.revisions.size > repairLimit) return false;
-      if (!isDeepStrictEqual(grant.tools, tools)) throw new Error('Local tools changed since plan approval. Review a fresh plan.');
+      verifyGrant(grant.tools, tools);
       grant.revisions.add(revision);
       return true;
     },

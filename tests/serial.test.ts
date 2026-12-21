@@ -13,6 +13,7 @@ import { serviceChecks } from '../src/control/verification.js';
 import { initSession, claimSessionWriter, reconcileRole, stopManagedRoles, isSessionWriter, releaseSessionWriter } from '../src/session.js';
 import { repairKey } from '../src/control/repair-key.js';
 import { advisorActions } from '../src/control/advisor.js';
+import { requestGate, waitOnDecision } from '../src/control/commands.js';
 import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
 import { localBatchConsent } from '../src/control/local-checks.js';
 import { serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
@@ -57,7 +58,6 @@ function fixture(t: TestContext) {
   const executable = join(bin, role.cli);
   writeFileSync(executable, `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
-if (process.argv.includes('--help')) { console.log('  --approve-for-me'); process.exit(0); }
 const dir = process.env.DELTASQUAD_SESSION_DIR;
 require('node:readline').createInterface({input: process.stdin, terminal: false}).on('line', text => {
   const {role, slot, assignment_id, report, candidateId, lens, round, handoff} = JSON.parse(text);
@@ -119,11 +119,42 @@ test('serial is opt-in, visible, and requires managed checks with review', t => 
   const request = requestApproval(s, 'lightweight', undefined, Date.now() + 10000, key.publicKey);
   assert.match(planSummary(s, request), /Serial .*Builder 1.*Reviewer 1/);
   assert.equal(pendingApproval(s)?.start, key.publicKey);
+  const active = pendingApproval(s);
+  assert.deepEqual(setApprovalWait(s, request.id, Date.now() + 20000), active);
+  assert.throws(() => requestGate(s, 'lightweight', Date.now() + 20000, key.publicKey), /pending/);
+  setApprovalWait(s, request.id);
   setApprovalWait(s, request.id, Date.now() + 20000);
   assert.equal(pendingApproval(s)?.start, undefined);
   confirmApproval(s, request.id);
   assert.equal(approvedPlan(s).plan.execution, 'serial');
   assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+});
+
+test('joining a Gate wait respects the original deadline and leaves the start key alone', async t => {
+  const { s, key } = fixture(t);
+  const request = requestApproval(s, 'lightweight', undefined, Date.now() + 100, key.publicKey);
+  const joined = await waitOnDecision(s, request, Date.now() + 300000, 'dsq', AbortSignal.timeout(5000));
+  assert.equal(joined.status, 'timeout');
+  assert.equal(pendingApproval(s)?.start, key.publicKey);
+});
+
+test('a resumed serial decision can request one fresh start only before any execution', t => {
+  const { s, key, write } = fixture(t);
+  const request = requestApproval(s, 'lightweight', undefined, Date.now() - 1, key.publicKey);
+  const until = Date.now() + 20000;
+  assert.equal(setApprovalWait(s, request.id, until)?.id, request.id);
+  assert.equal(pendingApproval(s)?.start, undefined);
+  confirmApproval(s, request.id);
+  assert.equal(requestGate(s, 'lightweight', until).id, request.id);
+  const fresh = repairKey(s);
+  const next = requestGate(s, 'lightweight', until, fresh.publicKey);
+  assert.notEqual(next.id, request.id);
+  assert.equal(pendingApproval(s)?.start, fresh.publicKey);
+  assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+  confirmApproval(s, next.id);
+  write('control/serial.json', JSON.stringify({ approval: next.id, id: next.id, status: 'running' }));
+  assert.throws(() => requestGate(s, 'lightweight', until, key.publicKey), /Recover the original/);
+  assert.equal(pendingApproval(s), undefined);
 });
 
 test('serial launch is pinned outside the worktree and rejects overrides', { skip: process.platform === 'win32' }, t => {

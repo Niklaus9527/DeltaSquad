@@ -23,7 +23,7 @@ export function builderTargets(workspace: string, scope: string[]): string[] {
     const relative = path.relative(workspace, file);
     return relative && !path.isAbsolute(relative) && canTargetFile(file) && !/[!|;&]/.test(file)
       && !relative.split(path.sep).some(part =>
-        /^(?:\.{1,2}|\.git|\.hooks|\.husky|\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.config|\.agents|\.claude|\.codex|\.gemini|\.github|.*\.(?:pem|key|p12))$/i.test(part));
+        /^(?:\.{1,2}|\.git|\.hooks|\.husky|\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|\.config|\.agents|\.claude|\.codex|\.gemini|\.github|\.mcp\.json|(?:AGENTS(?:\.override)?|CLAUDE(?:\.local)?|GEMINI)\.md|.*\.(?:pem|key|p12))$/i.test(part));
   }).sort();
   return Buffer.byteLength(JSON.stringify(files)) <= 16384 ? files : [];
 }

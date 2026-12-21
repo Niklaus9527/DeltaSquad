@@ -415,7 +415,7 @@ registerControl(program, invocation(), waitForSerial);
 registerVerification(program);
 program.command('coordinate', { hidden: true })
   .description('Submit one scoped JSON action on stdin to this Advisor view')
-  .requiredOption('--session <name>').option('--dir <path>')
+  .requiredOption('--session <name>').option('--dir <path>', 'Session workspace', process.env.DELTASQUAD_PROJECT_DIR)
   .action(async options => {
     const session = existing(workspace(options), options.session);
     const input = JSON.parse(readFileSync(0, 'utf8'));

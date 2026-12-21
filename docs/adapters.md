@@ -43,13 +43,17 @@ Markdown cannot grant tools.
 | Reviewer | Read one input with the handoff, documents and evidence manifest, then check the raw logs and code | Read its own input and write one submission file per instance |
 
 The coordinator verifies the inputs when dispatching and collecting work.
-An oversized Builder file list keeps the original pre-edit hash check.
-Prewarming grants no source writes. A managed dispatch refreshes an idle
+An oversized Builder file list travels in full with the assignment input.
+DSQ checks its digest at dispatch and receipt. A worker without an input
+file still verifies the three original snapshots before editing.
+Prewarming grants no native file edits. A dispatch refreshes an idle
 native worker when its exact edit rules change. The launcher excludes
 aliases, rule metacharacters, secrets and sensitive configuration from
 automatic edit grants. Managed Claude Code sessions with the corresponding
-rules use `dontAsk` to return other tool requests to the agent. No role
-can approve a human gate.
+rules use `dontAsk` to return other tool requests to the agent. They can
+read, search and inspect Git status, diffs and history. Role instructions
+restrict those reads to relevant project and session inputs. These are
+behavioral limits on reads. No role can approve a human gate.
 
 On macOS and Linux, keep the writable Advisor view open. It handles
 [scoped requests](cli.md#record-decisions-and-dispatch-work) including
@@ -59,8 +63,8 @@ session models and worktree. The view can release one blocked Builder after
 a new plan for that worktree supersedes its assignment. It cannot approve
 gates, operate unrelated terminals or execute shell text from a request.
 
-- Codex gets one additional writable directory for this Advisor instance's
-  requests. The response, managed state and Core stay outside that grant.
+- The managed Codex Advisor starts in its private request directory.
+  DSQ does not add the worktree, response or ledger as writable roots.
   The `coordinate` client waits on the same request through completion.
 - Claude Code, Copilot and agy get exact write access to the request and
   read access to the response when their native file rules are available.
@@ -85,11 +89,10 @@ guidance through `{PROMPT}` and use their own flags.
 | `copilot` | `tool-policy` | Requests `read` for the instance's input and `write` for its submission file without adding a trusted directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
-New [Codex](https://developers.openai.com/codex/cli/reference/) Builders and
-Reviewers use `-a never`. A managed Advisor probes for `--approve-for-me`
-to request automatic review in a workspace-write sandbox. Without that flag
-it uses `-a never` and the scoped view. Launches without a coordination
-channel retain `on-request`. Provider policies still apply.
+New [Codex](https://developers.openai.com/codex/cli/reference/) Builders,
+Reviewers and Advisors with a coordination channel use `-a never`.
+Authorized coordination runs through the view. Advisor launches without
+a channel retain `on-request`. Provider policies still apply.
 
 Claude Code and Copilot Reviewers return a receipt in their own terminal.
 DeltaSquad no longer preauthorizes reading or sending to another terminal
@@ -135,7 +138,9 @@ validated by the [registry](../src/adapters/index.ts). Builders work in the
 approved worktree. On macOS and Linux a new managed Codex Builder opens
 an empty private directory under `scratch/<instance>` and receives the
 worktree via `--add-dir`. It reads project guidance from
-`DELTASQUAD_PROJECT_DIR` and runs project commands there. DSQ never
+`DELTASQUAD_PROJECT_DIR` and runs project commands there. The Builder
+contract limits edits to the handed-off files within this writable tree.
+DSQ checks for out-of-scope changes before verification and delivery. DSQ never
 marks the repository trusted or accepts a CLI prompt on the user's behalf.
 For a Codex Reviewer both the process directory and
 `-C` point to the session's `reports/` directory. `DELTASQUAD_PROJECT_DIR`

@@ -120,7 +120,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const scope = dispatchScope(approval, handoff, initial.assignments);
   const { worker, launch } = await resolveWorker(session, role, key, options, plan, initial, hc);
   const priorBuilder = role === 'builder' && worker ? initial.providers[key] : undefined;
-  const refresh = priorBuilder?.sessionFiles === 'rules' && (options.pinLaunch || priorBuilder.builderFiles)
+  const refresh = priorBuilder?.sessionFiles === 'rules'
     && JSON.stringify(priorBuilder.builderFiles ?? []) !== JSON.stringify(builderTargets(workspace, scope))
     ? priorBuilder.instance : undefined;
   const commitReservation = await prepareTransition(session, hc);
@@ -209,7 +209,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       deadline = sending + timeout;
       let outcome = 'error';
       try {
-        const result = await hc.sendAssignment(provider.address, task.message);
+        const result = await hc.sendAssignment(provider.address, selected.sessionFiles ? task.inputMessage : task.message);
         outcome = result.ok ? 'ack' : 'no_ack';
         return result;
       } finally {

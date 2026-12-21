@@ -291,6 +291,9 @@ After diagnosing a `diagnose` result the Advisor can use
 once for that evidence in the same view. Keep the single-use token private. A paused or uncertain result calls
 for status inspection. Resuming a request or approving from a separate
 terminal records a decision only. Omit the plan field for explicit dispatch.
+Repeating a live wait joins the original decision. When the plan was
+approved without starting, a fresh `--start` can request a new plan
+decision only if no run or assignment started for that approval.
 
 Choose either `--gate` or `--lightweight` for a new request. With `--wait`,
 the writable Advisor view on an interactive POSIX terminal can display
