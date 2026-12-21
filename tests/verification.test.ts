@@ -551,6 +551,20 @@ test('direct requests with unavailable tools return to the Advisor before any ap
 });
 
 if (process.platform !== 'win32') {
+  test('direct local verification cannot renew or run through a pending decision', async t => {
+    const f = fixture(t, '', [local('unit')]);
+    const gate = requestApproval(f.s, 'lightweight', undefined, Date.now() + 30000);
+    confirmApproval(f.s, gate.id);
+    const candidate = captureCandidate(f.s, approvedPlan(f.s));
+    await requestVerification(f.s, candidate.id);
+    requestApproval(f.s, 'lightweight');
+    await serviceChecks(f.s, async () => assert.fail('Unexpected prompt'), f.observer.signal, () => true, undefined, localBatchConsent());
+    const result = f.read('control/verification.json');
+    assert.equal(result.status, 'blocked');
+    assert.match(result.details, /existing approval/);
+    assert.equal(f.read('evidence/index.json').results.length, 0);
+  });
+
   test('unavailable serial roles return to the Advisor without a manual fallback', async t => {
     const f = fixture(t, '', [local('unit')]);
     f.write('plan.json', JSON.stringify({ ...f.plan, execution: 'serial' }));

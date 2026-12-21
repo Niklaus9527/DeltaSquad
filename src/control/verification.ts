@@ -199,7 +199,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     const current = read(s, probe);
     return current?.id === id && current.status === 'running' && current.owner === process.pid && current.candidate === candidate;
   };
-  const valid = () => active() && ownsRequest() && ((candidate === undefined && !request.writer) || !pendingApproval(s));
+  const awaitingDecision = () => (candidate !== undefined || !!request.writer) && !!pendingApproval(s);
+  const valid = () => active() && ownsRequest() && !awaitingDecision();
   const finish = (status: string, details?: unknown) => {
     if (!ownsRequest()) return;
     atomicWriteJson(file(s, probe), { ...request, status, details });
@@ -207,7 +208,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       durationMs: started === undefined ? undefined : Math.round(performance.now() - started) });
   };
   try {
-    if (!valid()) throw new Error('Verification owner or request changed');
+    if (!active() || !ownsRequest()) throw new Error('Verification owner or request changed');
+    if (awaitingDecision()) throw new Error('Inspect the existing approval before verifying.');
     if (candidate === undefined) {
       const plan = draftPlan(s);
       if (plan.execution && !checkSerial?.(s, plan)) throw new Error('Serial execution unavailable');

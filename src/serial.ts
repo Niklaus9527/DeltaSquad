@@ -173,7 +173,7 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
     const request = pendingApproval(s);
     if (request?.id !== id || !request.start || !request.until || request.until <= Date.now()
       || (request.gate !== 2 && request.gate !== 'lightweight')) throw new Error('Missing fresh serial start request');
-    const plan = draftPlan(s);
+    const plan = draftPlan(s, request);
     const pin = serialTools(s, plan, options.env);
     if (!pin) throw new Error('Missing serial plan');
     const publicKey = request.start;
