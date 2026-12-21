@@ -285,6 +285,20 @@ test('M7/M9: persistent multi-slot workers wait for explicit dispatch with exact
   } finally { f.cleanup(); }
 });
 
+test('all Advisor transports plan managed verification before requesting Gate 2', t => {
+  const f = fixture();
+  t.after(f.cleanup);
+  const s = initSession(f.workspace, 'planning', {}, f.env);
+  for (const cli of ['codex', 'claude', 'copilot', 'agy', 'custom']) {
+    const model = cli === 'custom' ? 'sample --prompt {PROMPT}' : 'fixture';
+    const { argv } = buildRoleCommand(s, 'advisor', 'dsq', f.env, { cli, model });
+    const prompt = argv.join(' ');
+    assert.match(prompt, /Before the first Gate 2, preflight builds and tests/, cli);
+    assert.match(prompt, /without per-command prompts/, cli);
+    assert.match(prompt, /Maven's/, cli);
+  }
+});
+
 test('M9: managed workers reject ownership tampering and replace explicit model or cwd drift', async () => {
   const f = fixture(), external = externalHc(f), hc = external.hc;
   try {
@@ -402,7 +416,7 @@ function runtimeFixture(root = mkdtempSync(path.join(tmpdir(), 'dsq-b3-runtime-'
   writeSlotDrafts(session.dir);
   const plan = planTemplate(session);
   plan.files = ['src/slot1.ts', 'src/slot2.ts', 'src/slot3.ts'];
-  plan.checks = [{ id: 'unit', command: 'npm test' }];
+  plan.checks = [{ id: 'unit', command: 'npm test', source: 'independent' }];
   const savePlan = () => writeFileSync(path.join(session.dir, 'plan.json'), JSON.stringify(plan));
   savePlan();
   const options = { dsqCommand: 'dsq', env };
@@ -650,6 +664,19 @@ async function coordinated(t: import('node:test').TestContext) {
 }
 
 const posixView = { skip: process.platform === 'win32' };
+test('a missing verification tool goes back to the Advisor before a Gate can open', posixView, async t => {
+  const f = await coordinated(t);
+  f.decide(1);
+  const git = resolveCommand('git', ['init', '--quiet']);
+  assert.equal(spawnSync(git.bin, git.args, { cwd: f.session.workspace, shell: false }).status, 0);
+  const tool = 'dsq-missing-' + randomUUID();
+  f.plan.checks = [{ id: 'unit', action: 'local', command: tool, argv: [tool], counts: true }];
+  f.savePlan();
+  await assert.rejects(f.actions({ action: 'gate', gate: 2 }), /Executable not found/);
+  assert.equal(approvalStatus(f.session).pending, undefined);
+  assert.equal(f.sends.length, 0);
+});
+
 test('Advisor actions request human gates, dispatch once, recover and register evidence without exposing the ledger', posixView, async t => {
   const f = await coordinated(t);
   const argv = f.starts[0].input.argv;
@@ -697,7 +724,7 @@ test('Advisor actions request human gates, dispatch once, recover and register e
   const { id: candidateId } = await f.actions({ action: 'candidate' }) as { id: string };
   const { output } = await f.actions({ action: 'log', text: 'one pass' }) as { output: string };
   await f.actions({ action: 'record', candidateId, checks: [{ ...f.plan.checks[0], output, cwd: f.session.workspace,
-    source: 'self', exitCode: 0, passed: 1, failed: 0, skipped: 0 }] });
+    source: 'independent', exitCode: 0, passed: 1, failed: 0, skipped: 0 }] });
   assert.equal(localStatus(f.session).delivery?.checks[0].status, 'passed');
   await assert.rejects(f.actions({ action: 'gate', gate: 3 }), /not ready/);
   await assert.rejects(f.actions({ action: 'release', id }), /No releasable/);

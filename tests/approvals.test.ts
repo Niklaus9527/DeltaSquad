@@ -25,7 +25,7 @@ function fixture(t: TestContext) {
     advisor: { cli: 'tool', model: 'one' }, builder: { cli: 'tool', model: 'two' }, reviewer: { cli: 'tool', model: 'three' },
   } };
   const write = (name: string, value: string | Buffer) => writeFileSync(path.join(dir, name), value);
-  const plan: Plan = { ...planTemplate(ctx), files: ['src/a.ts'], checks: [{ id: 'build', command: 'npm run build' }] };
+  const plan: Plan = { ...planTemplate(ctx), files: ['src/a.ts'], checks: [{ id: 'build', command: 'npm run build', source: 'ci' }] };
   write('01-requirements.md', 'Keep the result.\n');
   write('02-design.md', 'Save atomically.\n');
   write('plan.json', JSON.stringify(plan));
@@ -75,6 +75,18 @@ function restoreLegacyDraft(ctx: Context, name: string, value: string) {
   writeFileSync(path.join(ctx.dir, name), value);
   rewriteSnapshots(ctx, saved => { if (name in saved.inputs) saved.inputs[name] = value; });
 }
+
+test('a legacy report stays approved without acquiring any execution rights', t => {
+  const { ctx, plan, approve } = fixture(t);
+  approve(1);
+  const previous = approve(2);
+  delete plan.checks[0].source;
+  restoreLegacyDraft(ctx, 'plan.json', JSON.stringify(plan));
+  assert.equal(approvedPlan(ctx).id, previous.id);
+  assert.equal(previewApproval(ctx, previous.id).automaticLocal, undefined);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), /Resolve verification access/);
+  assert.equal(approvedPlan(ctx).id, previous.id);
+});
 
 test('Gate 1 needs only requirements and rejected Gate 2 and lightweight requests preserve a valid pending request', t => {
   const { ctx, write } = fixture(t);
@@ -336,6 +348,36 @@ test('Gate 3 requires fresh candidate evidence when requested, confirmed and sub
 });
 
 for (const gate of [2, 'lightweight'] as const) {
+  test(gate + ' resolves a mixed verification plan before creating a human request', t => {
+    const { ctx, approve, plan, write } = fixture(t);
+    if (gate === 2) approve(1);
+    const checks = [
+      { id: 'unit', command: 'export JAVA_HOME=/opt/jdk && mvn -o -pl api -am test', counts: true },
+      { id: 'diff', command: 'git diff --check', source: 'self' },
+      ...['dev', 'test', 'pre', 'prod'].map(profile => ({
+        id: profile, command: 'Inspect version in ' + profile + ' profile', source: 'self',
+      })),
+    ];
+    const live = () => requestApproval(ctx, gate, undefined, Date.now() + 15000);
+    for (const bad of [checks[0], { ...checks[0], source: 'self' },
+      { id: 'unit', command: 'mvn -o clean package', source: 'self', counts: false },
+      { id: 'unit', command: 'custom-command' },
+      ...['npm ci', 'node --test', 'pytest -q', 'mvn -o -Pdev dependency:tree'].map(command =>
+        ({ id: 'unit', command, source: 'self' })),
+      { id: 'unit', command: 'some-other-test-runner', counts: true, source: 'self' }]) {
+      write('plan.json', JSON.stringify({ ...plan, checks: [bad, ...checks.slice(1)] }));
+      rejectsWithoutWrites(ctx, live, /unit.*local/);
+    }
+    const local = { id: 'unit', action: 'local', command: 'npm test', counts: true, argv: ['npm', 'test'] };
+    write('plan.json', JSON.stringify({ ...plan, checks: [local, ...checks.slice(1)] }));
+    const request = live();
+    assert.equal(request.automaticLocal, true);
+    const summary = planSummary(ctx, request);
+    assert.match(summary, /automatic local execution/);
+    assert.match(summary, /diff.*self/);
+    assert.match(summary, /\["npm","test"\]/);
+  });
+
   test(gate + ' signs bounded repairs and shows the execution boundary in both approval views', t => {
     const { ctx, approve, plan, write } = fixture(t);
     if (gate === 2) approve(1);
@@ -348,13 +390,13 @@ for (const gate of [2, 'lightweight'] as const) {
       if (gate === 'lightweight') assert.match(view, /one at a time within its files/);
     }
     plan.checks = [{ id: 'test', command: 'npm test', action: 'local', argv: ['npm', 'test'], counts: true },
-      { id: 'integration', command: 'integration suite' }, { id: 'lint', command: 'npm run lint', optional: true }];
+      { id: 'integration', command: 'integration suite', source: 'ci' }, { id: 'lint', command: 'npm run lint', optional: true }];
     write('plan.json', JSON.stringify(plan));
     const local = approve(gate);
     for (const view of [local.summary, planSummary(ctx, local)]) {
       assert.match(view, /confirm each candidate separately/);
       assert.match(view, /without a sandbox.*files, credentials and the network/);
-      assert.match(view, /^Required reports · integration$/m);
+      assert.match(view, /^Required reports · integration \(ci\)$/m);
       assert.match(view, /3 in-scope repair rounds/);
     }
     assert.ok(planSummary(ctx, local).includes('["npm","test"]'));
@@ -486,7 +528,7 @@ test('M4: switching between lightweight and standard previews compares approved 
   plan.roles.builder = { cli: 'custom', model: 'node private-option' };
   ctx.roles.reviewer = { cli: 'custom', model: 'node saved-private-option' };
   plan.checks[0].command = 'npm run build:all';
-  plan.checks.push({ id: 'extra', command: 'node --version' });
+  plan.checks.push({ id: 'extra', command: 'node --version', source: 'self' });
   plan.review.required = false;
   write('plan.json', JSON.stringify(plan));
   const second = approve(2);

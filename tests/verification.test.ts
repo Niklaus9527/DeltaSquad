@@ -89,7 +89,7 @@ test('only an effective plan decision suggests a fresh assignment UUID without r
 });
 
 const isolated = { id: 'unit', action: nodeTest.action, command: nodeTest.command };
-const external = { id: 'audit', command: 'manual audit' };
+const external = { id: 'audit', command: 'manual audit', source: 'human' as const };
 for (const checks of [[local('build')], [external], [isolated, external], [isolated, { ...external, optional: true }]]) {
   test('candidate --verify rejects ' + checks.map(row => row.id).join('+') + (checks.length > 1 && 'optional' in checks[1] ? ' optional' : ''), async t => {
     const f = fixture(t, '', checks);
@@ -479,7 +479,7 @@ function reviewInput(f: ReturnType<typeof fixture>, candidate = f.candidate) {
 }
 
 test('Reviewer gets candidate scope and Git drift without importing arbitrary session files or rewriting old evidence', t => {
-  const check = { id: 'reported', command: 'external check' };
+  const check = { id: 'reported', command: 'external check', source: 'ci' as const };
   const f = fixture(t, 'initial', [check]);
   writeFileSync(f.source, 'changed');
   writeFileSync(path.join(f.s.workspace, 'outside.cjs'), 'outside');
@@ -521,7 +521,7 @@ test('local plans bind the tool and literal arguments, count policy and executio
 });
 
 test('a reported-only plan never promises a runnable check', async t => {
-  const f = fixture(t, '', [{ id: 'external', command: 'external check' }]);
+  const f = fixture(t, '', [{ id: 'external', command: 'external check', source: 'ci' }]);
   await requestVerification(f.s);
   await f.run();
   const probe = f.read('control/preflight.json');
@@ -530,6 +530,41 @@ test('a reported-only plan never promises a runnable check', async t => {
 });
 
 if (process.platform !== 'win32') {
+  test('one Gate 2 grant runs a writing check alongside five reports across an in-scope repair', async t => {
+    const script = "require('node:fs').mkdirSync('target');console.log(JSON.stringify({passed:3,failed:0,skipped:0}))";
+    const reports = ['diff','dev','test','pre','prod'].map(id => ({ id, command: 'inspect ' + id, source: 'self' as const }));
+    const f = fixture(t, script, [local('unit', true), ...reports]);
+    const { s } = f;
+    confirmApproval(s, requestApproval(s, 1).id);
+    const gate = requestApproval(s, 2, undefined, Date.now() + 30000);
+    assert.equal(gate.automaticLocal, true);
+    const consent = localBatchConsent();
+    const preview = consent.preview(s, f.plan, gate.id)!;
+    preview.validate();
+    confirmApproval(s, gate.id);
+    preview.accept();
+    const approval = approvedPlan(s);
+    for (const attempt of [0, 1]) {
+      if (attempt) writeFileSync(f.source, script + '\n// in-scope fix');
+      const candidateId = captureCandidate(s, approval).id;
+      // The file/coordinate channel sends the writer identity. A direct CLI does not.
+      await requestVerification(s, candidateId, false, undefined, attempt ? undefined : writerIdentity(f.runtime));
+      await serviceChecks(s, async () => assert.fail('Second approval'), f.observer.signal, () => true, undefined, consent);
+      assert.equal(f.read('control/verification.json').status, 'passed');
+      assert.equal(existsSync(path.join(s.workspace, 'target')), false);
+      const checks = reports.map(report => {
+        const output = 'logs/' + randomUUID() + '.log';
+        f.write(output, 'inspected ' + report.id);
+        return { ...report, output, cwd: s.workspace, exitCode: 0 };
+      });
+      assert.throws(() => recordChecks(s, approval, { candidateId, checks: [{ ...checks[0], source: 'ci' }] }), /source/);
+      recordChecks(s, approval, { candidateId, checks });
+      assert.deepEqual(deliveryStatus(s, approval).checks.map(c => c.status), Array(6).fill('passed'));
+      assert.equal((await requestVerification(s, candidateId)).status, 'passed');
+    }
+    assert.equal(f.read('evidence/index.json').results.length, 12);
+  });
+
   test('Gate 2 binds out-of-scope inputs and Git state before the first dispatch baseline', async t => {
     const f = fixture(t, 'console.log("unit")', [local('unit')]);
     const s = initSession(f.s.workspace, 'fresh');
@@ -667,7 +702,7 @@ if (process.platform !== 'win32') {
   });
 
   test('local preflight separates batch trust from required external reports without exposing PATH', async t => {
-    const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit' }, { id: 'extra', command: 'sample', optional: true }]);
+    const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit', source: 'self' }, { id: 'extra', command: 'sample', optional: true }]);
     await requestVerification(f.s);
     await f.run();
     const { details } = f.read('control/preflight.json');

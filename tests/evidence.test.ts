@@ -31,7 +31,7 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
   const ctx: Context = { dir, workspace: canonicalWorkspace(path.join(root, 'other')), sessionId: 'local',
     roles: { builder: role, reviewer: role, advisor: role } };
   const plan: Plan = { workspace, files: ['x.ts'], roles: { builder: role, reviewer: role },
-    checks: [{ id: 'unit', command: 'npm test' }], review: { required: true } };
+    checks: [{ id: 'unit', command: 'npm test', source: 'independent' }], review: { required: true } };
   const approval: { id: string; plan: Plan } = { id: randomUUID(), plan };
   const file = (name: string) => path.join(workspace, name);
   const session = (name: string) => path.join(dir, name);
@@ -369,6 +369,7 @@ test('verification checks require a known command, output, coherent counts and o
 
 test('successful zero-test claims cannot pass on import or from an older ledger', t => {
   const f = fixture(t);
+  delete f.plan.checks[0].source; // Legacy reports allowed any recorded source.
   f.plan.review.required = false;
   f.plan.checks.push({ id: 'build', command: 'npm run build' }, { id: 'extra', command: 'npm run extra', optional: true });
   f.before();
@@ -398,6 +399,7 @@ test('successful zero-test claims cannot pass on import or from an older ledger'
 
 test('local check locations must be real candidate directories. External results stay explicitly human-verifiable', t => {
   const f = fixture(t);
+  delete f.plan.checks[0].source;
   f.plan.review.required = false;
   f.before();
   const { id } = f.candidate();

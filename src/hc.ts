@@ -368,6 +368,15 @@ process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
     if (!result.ok) throw new HcError('read', result);
     return result.stdout;
   }
+  async readScreen(address: string, signal: AbortSignal): Promise<string> {
+    const result = await execSafe('hc', ['read', '--json', '--lines', '0', address],
+      { env: this.env, signal, timeout: 3000 });
+    if (!result.ok) throw new HcError('read', result);
+    let frame: unknown;
+    try { frame = JSON.parse(result.stdout); } catch { throw new HcResponseError('read'); }
+    if (!isObject(frame) || typeof frame.text !== 'string') throw new HcResponseError('read');
+    return frame.text;
+  }
   async attach(address: string, observe = true, signal?: AbortSignal): Promise<number> {
     return spawnInteractive('hc', ['attach', ...(observe ? ['--observe'] : []), address], { env: this.env, signal });
   }

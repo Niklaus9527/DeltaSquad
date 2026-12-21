@@ -9,7 +9,7 @@ import { advisorInput, processExists, readRuntime, writerIdentity } from '../ses
 import { loadSession, recordDiagnostic, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { isUuid } from '../shared/validation.js';
-import { approvedPlan, draftPlan, nodeTest, pendingApproval, planBatch, planSummary, previewApproval } from './approvals.js';
+import { approvedPlan, checkReportAccess, draftPlan, nodeTest, pendingApproval, planBatch, planSummary, previewApproval } from './approvals.js';
 import { localPath } from './candidate.js';
 import { repairLimit } from './decisions.js';
 import { captureCandidate, deliveryStatus, readProgress, verificationTarget, recordManagedCheck, type ManagedCheck } from './evidence.js';
@@ -161,6 +161,7 @@ export async function requestVerification(s: Session, candidate?: string, retry 
 }
 
 export async function checkEnvironment(s: Session, plan: ReturnType<typeof draftPlan>) {
+  checkReportAccess(plan);
   if (!plan.checks.some(c => c.action)) throw new Error('No automatic checks. Use record-checks for reported evidence.');
   const tools = plan.checks.some(c => c.action === 'local') ? localTools(plan, s.dir) : undefined;
   const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,

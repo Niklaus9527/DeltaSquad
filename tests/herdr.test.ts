@@ -6,6 +6,31 @@ import path from 'node:path';
 import { HcClient, canMoveFrontend, createView, detectFrontend, getView, renameView, closeView, resolveExecutable, resolveCommand, execSafe, binaryCheck, runViewer, startViewerReporting, isTerminalNotFound } from '../src/hc.js';
 import { initSession, claimSessionWriter, releaseSessionWriter, isSessionWriter } from '../src/session.js';
 import { writeGlobalConfig } from '../src/config.js';
+import { differentGrid, workerFrame } from '../src/session/worker-screen.js';
+
+test('observer reflows the current screen for mismatched grids and drops stale rows', () => {
+  const worker = { address: 't7', labels: {}, state: 'live', cwd: '/', cols: 200, rows: 120 };
+  assert.ok(differentGrid(worker, 267, 69));
+  assert.ok(differentGrid(worker, 200, 69));
+  assert.ok(differentGrid(worker, 190, 120));
+  assert.equal(differentGrid(worker, 200, 120), false);
+  const status = '处理构建任务';
+  const text = Array.from({ length: 119 }, (_, i) => 'row ' + i).join('\n') + '\n' + status;
+  const frame = workerFrame(text, 267, 69);
+  assert.equal(frame.split('\r\n').length, 69);
+  assert.ok(frame.startsWith('\x1b[H\x1b[2Jrow 51\r\n'));
+  assert.ok(frame.endsWith('\r\n' + status));
+  assert.equal(frame.split(status).length, 2);
+  assert.equal(workerFrame(status, 7, 3), '\x1b[H\x1b[2J处理构\r\n建任务');
+});
+
+test('observer preserves grapheme boundaries and never replays terminal controls', () => {
+  const prefix = '\x1b[H\x1b[2J';
+  assert.equal(workerFrame('abc👩‍💻e\u0301文', 5, 3), prefix + 'abc\r\n👩‍💻e\u0301\r\n文');
+  const frame = workerFrame('x\x1b]52;c;data\x07\x9b2J\r\u202e\nok', 100, 3).slice(prefix.length);
+  assert.doesNotMatch(frame, /[\x1b\x07\x9b\u202e]/);
+  assert.ok(frame.endsWith('\r\nok'));
+});
 
 const root = mkdtempSync(path.join(tmpdir(), 'dsq-ui-unit-'));
 after(() => rmSync(root, { recursive: true, force: true }));

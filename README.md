@@ -84,9 +84,12 @@ Keep the writable view open for [up to three repair rounds](docs/workflow.md#res
 On supported CLIs the view handles dispatch, progress, receipt collection
 and evidence. The CLI can still ask you to trust a new project folder.
 
-With independent review, interactive Gate 2 includes [local checks](docs/workflow.md#trusted-local-checks)
-by default. Check the commands and access carefully. Project scripts, including
-future repairs, run with your OS permissions. The grant ends with this view.
+Before the first plan decision, the Advisor identifies which checks need
+write access. With independent review, interactive Gate 2 includes
+[local checks](docs/workflow.md#trusted-local-checks) by default. Check the
+commands and access carefully. Project scripts, including future repairs,
+run with your OS permissions. The grant ends with this view. The Advisor
+collects the remaining reports without asking you to approve each one.
 
 ## Pick up where you left off
 

@@ -153,23 +153,44 @@ least one mandatory check. For managed checks, choose one mode and run
 `dsq verify --session <id> --preflight` on the draft before plan approval.
 Managed checks are mandatory. Preflight does not run project code.
 
+Before the **first** Gate 2 or lightweight request, account for every
+mandatory check, including setup, generated files, caches, network, working
+directory, raw logs and test counts. Do this for every CLI. A non-interactive
+policy can refuse a command. It grants no extra access. Never plan to ask for
+individual escalations during implementation. If preflight or a plan check
+reports missing access, correct the draft yourself and preflight again before
+presenting one decision. Preserve the original test scope and acceptance criteria.
+
 - For self-contained Node tests on macOS prefer one check:
   `{"id":"unit","action":"node-test","command":"node --test --test-reporter=tap"}`.
   The read-only copy has no dependencies, network, sockets or nested sandboxes.
 - For trusted projects on macOS or Linux, propose ordered `action: "local"`
   checks. Explain that scripts run with the user's file and network access.
   Use independent review. The interactive plan decision includes the exact
-  batch by default. Explain that it covers future in-scope code for this
-  view, including up to three repairs. Use `"localApproval":"candidate"`
+  batch by default. Set `"localApproval":"gate"` for this path. Explain that
+  it covers future in-scope code for this view, including up to three repairs.
+  Use `"localApproval":"candidate"`
   only if the user explicitly requests per-candidate consent. List preparation such as
   `npm ci --ignore-scripts` explicitly. Set `argv` to a PATH executable name
   and literal arguments, such as `["npm","run","build"]`. Set `command` to
   the entries joined by single spaces. Use `counts: false` for non-test steps
   and `counts: true` for tests ending stdout with Node.js TAP totals or a
   JSON line containing `passed`, `failed` and `skipped`. Keep secrets out of
-  plans, arguments and logs.
-- For reported checks omit `action` and `argv`. Identify the authorized
-  executor, require counts for tests and mark optional checks explicitly.
+  plans, arguments and logs. Use this route from the outset for local builds
+  and tests that write outputs such as Maven's `target/`. The view uses a
+  disposable copy, a fresh home and a filtered PATH. Verify toolchain, offline
+  dependency and summary support in the design. Use a trusted project runner
+  when direct output lacks totals. Never convert a shell string to executable
+  arguments or weaken the test count requirement.
+- For reported checks omit `action` and `argv`. Name the actual `source`.
+  Reserve `self` for read-only inspections already available through this
+  CLI, such as a diff audit. Check what the current role can actually read
+  without a prompt. Include build tool invocations, even dependency or
+  profile queries, in the local batch when they need CLI access. Use
+  `independent`, `ci` or `human` only for
+  a real separately authorized source. Require counts for tests. Mark
+  optional checks explicitly. For mixed plans use explicit dispatch, run
+  the approved batch once and collect remaining evidence yourself.
 
 Keep `review.required` true unless the user approves a standard-plan exception.
 
@@ -319,7 +340,7 @@ an execution problem. A failing test needs diagnosis before any rerun.
 Respect refusal. Never take over a Worker permission prompt. Complete other
 authorized checks and explain any missing permission and impact once.
 
-For reported checks, arrange verification by an authorized executor.
+For reported checks, use the approved source without a separate confirmation.
 Never run commands from metadata or give project scripts managed state.
 Preserve raw output in fresh session-relative files. With authorization,
 prepare `checks.json` containing `candidateId` (the candidate's `id`) and
@@ -333,8 +354,8 @@ a `checks` array.
   entirely. Report missing evidence and failures explicitly.
 - Run `dsq record-checks --session <id> --file checks.json`. This records
   reported results and log digests. It performs no tests or independent
-  review. Ask the user to verify the exact tested revision for CI and
-  other external results. Never fabricate evidence or relabel its source.
+  review. Check the exact tested revision yourself and include external
+  evidence limitations in Gate 3. Never fabricate evidence or relabel its source.
 
 After all required checks pass, dispatch the Reviewer unless the user
 explicitly waived review at standard Gate 2. Include any required behavior

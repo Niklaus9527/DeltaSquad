@@ -3,7 +3,8 @@ import { getView, renameView, type HcClient } from '../hc.js';
 import { readRuntime, sameExecution, withSessionState } from './binding.js';
 import { persistRuntime, providerKey, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
 import { currentView } from './views.js';
-import { appendEvent } from './store.js';
+import { differentGrid, observeScreen } from './worker-screen.js';
+import { appendEvent, isLive } from './store.js';
 import type { Runtime, Session, StoredView } from './types.js';
 
 // A worker can have observers in several frontends. Only the original pane
@@ -76,8 +77,31 @@ export async function observeWorker(session: Session, id: string, original: Runt
   const target = original.views[id];
   const key = providerKey(target.role, target.slot);
   const { instance } = target.provider;
+  const watch = async () => {
+    const verify = () => verifyProvider(session, hc, original, key, target.provider, true);
+    const provider = await verify();
+    if (!isLive(provider)) return 'closed';
+    const mismatch = () => differentGrid(provider, process.stdout.columns, process.stdout.rows);
+    if (!mismatch()) {
+      const resize = new AbortController();
+      const resized = () => { if (mismatch()) resize.abort(); };
+      process.stdout.on('resize', resized);
+      try {
+        const code = await observe(AbortSignal.any([signal, resize.signal]));
+        if (code || signal.aborted) return code;
+        if (!resize.signal.aborted) return isLive(await verify()) ? 0 : 'closed';
+      } finally { process.stdout.off('resize', resized); }
+    }
+    return observeScreen(input, signal, async stop => {
+      const text = await hc.readScreen(provider.address, stop);
+      // read has no identity fields. Discard the frame on address reuse.
+      if (stop.aborted || !isLive(await verify())) return;
+      return text;
+    });
+  };
   for (;;) {
-    const code = await observe(signal);
+    const code = await watch();
+    if (code === 'closed') return 0;
     if (code || signal.aborted) return code;
     const snapshot = readRuntime(session);
     const view = snapshot?.views[id];

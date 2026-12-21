@@ -18,7 +18,7 @@ import {
 import { requireHuman, type Ask } from './interaction.js';
 import { captureAndVerify, verificationHint } from './verification.js';
 import { repairKey } from './repair-key.js';
-import type { BatchConsent } from './local-checks.js';
+import { localTools, type BatchConsent } from './local-checks.js';
 import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
 import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
@@ -162,7 +162,7 @@ export function manualDecision(session: Session, status: Status, invocation: str
 
 // Coordinate and CLI retries must join the same decision. A decision
 // recorded without a serial launch can still request a fresh start at Gate 2.
-export function requestGate(s: Session, gate: Gate, until: number | undefined, publicKey?: string) {
+export function requestGate(s: Session, gate: Gate, until: number | undefined, publicKey?: string, inView = false) {
   const { approvals, staleRequest } = localStatus(s);
   const prior = approvals.pending;
   if (prior && !staleRequest) {
@@ -179,6 +179,13 @@ export function requestGate(s: Session, gate: Gate, until: number | undefined, p
     if (name !== 'gate2' || !approval.plan.execution || approval.accepted || serialStarted(s, existing)) {
       throw new Error('Plan already approved. Recover the original execution by ID.');
     }
+  }
+  // Both Advisor transports run here in the writable view. Resolve tools
+  // before publishing a fresh request so an unusable batch goes back to
+  // the Advisor, not to the human fallback. Never probe from a CLI sandbox.
+  if (inView && (gate === 2 || gate === 'lightweight')) {
+    const plan = draftPlan(s);
+    if (plan.checks.some(check => check.action === 'local')) localTools(plan, s.dir);
   }
   return requestApproval(s, gate, gate === 3 ? delivery(s) : undefined, until, publicKey);
 }
@@ -401,7 +408,7 @@ export function localStatus(session: Session, events = recentEvents(session)) {
   function scope(plan: Plan) {
     return { workspace: plan.workspace, files: plan.files, review: plan.review, ...(plan.execution && { execution: plan.execution }),
       ...(plan.localApproval && { localApproval: plan.localApproval }),
-      checks: plan.checks.map(({ id, optional, action, counts }) => ({ id, optional: !!optional, action, counts })),
+      checks: plan.checks.map(({ id, optional, action, counts, source }) => ({ id, optional: !!optional, action, counts, source })),
       roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
   }
   const roles = Object.fromEntries(Object.entries(session.roles).map(([key, value]) =>

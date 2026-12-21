@@ -59,7 +59,7 @@ export function advisorActions(s: Session, options: AttachOptions, hc: RuntimeHc
           }
           if (gate !== 1 && gate !== 2 && gate !== 3 && gate !== 'lightweight') throw new Error('Invalid gate');
           if (publicKey !== undefined && (typeof publicKey !== 'string' || !/^[\w-]{59}$/.test(publicKey))) throw new Error('Invalid start key');
-          return requestGate(current, gate, until, publicKey);
+          return requestGate(current, gate, until, publicKey, true);
         });
         if (!ref) throw new Error('Unknown or superseded request');
         return waitOnDecision(s, ref, until, options.dsqCommand, signal);

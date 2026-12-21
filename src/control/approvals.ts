@@ -20,6 +20,7 @@ export const localCheckScope = 'Trusted local code • runs as your account with
 export interface CheckSpec {
   id: string; command: string; optional?: boolean; counts?: boolean;
   action?: typeof nodeTest.action | 'local'; argv?: string[];
+  source?: 'self' | 'independent' | 'ci' | 'human';
 }
 export interface Plan {
   execution?: 'serial';
@@ -89,7 +90,11 @@ function validatedPlan(raw: string) {
   const ids = new Set<string>();
   let managed: CheckSpec['action'];
   for (const check of plan.checks) {
-    fields(check, ['id', 'command', 'optional', 'counts', 'action', 'argv'], 'check');
+    fields(check, ['id', 'command', 'optional', 'counts', 'action', 'argv', 'source'], 'check');
+    if (check.source !== undefined && (check.action !== undefined ||
+      !['self', 'independent', 'ci', 'human'].some(value => value === check.source))) {
+      throw new Error('Only reports may declare a source: self, independent, ci or human');
+    }
     if (!text(check.id) || ids.has(check.id) || !text(check.command)
       || (check.counts !== undefined && typeof check.counts !== 'boolean')
       || (check.optional !== undefined && typeof check.optional !== 'boolean')) {
@@ -130,6 +135,25 @@ export function parsePlan(raw: string): Plan {
 
 export function planBatch(plan: Plan) {
   return plan.review.required && plan.localApproval !== 'candidate' && plan.checks.some(c => c.action === 'local');
+}
+
+// This catches common build runners accidentally labelled read-only. It
+// never parses a command into argv or infers permission to run a program.
+const buildRunner = /(?:^|[\s/\\;&|'"])(?:mvnw?|gradlew?|npm|npx|pnpm|yarn|cargo|dotnet|make|cmake|pytest|jest|vitest|tsc|javac)(?:\.(?:cmd|exe|bat))?(?=$|[\s;&|'"])/i;
+const testRunner = /(?:^|[\s/\\;&|'"])(?:node(?:\.exe)?\s+--test|go\s+(?:build|test|install)|python[0-9.]*\s+-m\s+unittest)\b/i;
+
+// Apply only when proposing a new plan. Reopening an older decision must not
+// reinterpret its reports, invalidate its evidence or authorize any execution.
+export function checkReportAccess(plan: Plan) {
+  const unresolved = plan.checks.filter(check => {
+    if (check.action || check.optional) return false;
+    if (!check.source) return true;
+    return check.source === 'self' && (check.counts || buildRunner.test(check.command) || testRunner.test(check.command));
+  });
+  if (unresolved.length) throw new Error('Resolve verification access before Gate 2 for ' +
+    unresolved.map(c => c.id).join(', ') + '. Use action "local" with literal argv and counts for builds, tests or writes, ' +
+    'then preflight. For reports declare source "self" only for available read-only checks, or an already authorized ' +
+    '"independent", "ci" or "human" source. Never ask for per-command approval.');
 }
 
 type Reference = { id: string; gate: Gate; digest: string };
@@ -423,7 +447,8 @@ function executionTerms(saved: Snapshot, plan: Plan) {
     : 'Local batch · confirm each candidate separately.', localCheckScope);
   if (action === nodeTest.action) lines.push(`Automatic · macOS · ${nodeTest.command}`, nodeTest.scope);
   const reports = plan.checks.filter(check => !check.action && !check.optional);
-  if (reports.length) lines.push('Required reports · ' + reports.map(check => check.id).join(', '));
+  if (reports.length) lines.push('Required reports · ' + reports.map(check =>
+    check.id + (check.source ? ' (' + check.source + ')' : '')).join(', '));
   return lines;
 }
 function preview(ref: Reference, saved: Snapshot): View {
@@ -471,6 +496,7 @@ export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, u
   // Record the exact terms shown by this version. Never reinterpret an
   // older approval or a plan approved outside the interactive view.
   const plan: Plan | undefined = (gate === 2 || gate === 'lightweight') ? JSON.parse(inputs[manifest]) : undefined;
+  if (plan) checkReportAccess(plan);
   const saved: Snapshot = { id, gate, requestedAt: new Date().toISOString(), workspace: ctx.workspace,
     start,
     automaticLocal: plan && planBatch(plan) && (until || plan.localApproval === 'gate') ? true : undefined,
