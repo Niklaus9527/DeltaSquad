@@ -67,7 +67,7 @@ async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<Mod
 export const agy: Adapter = {
   id: 'agy', displayName: 'Antigravity',
   familyHint: 'gemini', isolation: 'soft-policy',
-  builtin: true, canUseRoleFiles, toolPolicy,
+  builtin: true, canUseRoleFiles, toolPolicy, advisorRequests: 'files',
   install: {
     kind: 'manual', minimumNode: 20,
     hint: 'Install Antigravity CLI from https://antigravity.google/',

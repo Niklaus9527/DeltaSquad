@@ -64,26 +64,50 @@ function validateRepair(digest: unknown, note: unknown) {
   }
 }
 
-export async function requestRepair(s: Session, token: string, note: string) {
+function repairContext(current: Session, id: string, note: string, until: number) {
+  const previous = read(current), approval = approvedPlan(current);
+  const state = deliveryStatus(current, approval);
+  const owner = writer(current);
+  const digest = state.digest;
+  validateRepair(digest, note);
+  const expired = previous?.status === 'waiting' && previous.repair && previous.repair.until <= Date.now();
+  if (!approval.plan.execution || approval.accepted || pendingApproval(current) || !state.repair || state.repair.prior
+    || !previous?.publicKey || (previous.status !== 'finished' && !expired) || previous.approval !== approval.id || previous.writer !== owner) {
+    throw new Error('No current serial repair. Inspect status before continuing.');
+  }
+  const run = { id, approval: approval.id, writer: owner };
+  return { run, repair: { digest, note, until }, publicKey: previous.publicKey };
+}
+
+export async function requestRepair(s: Session, token: string, note: string,
+  submit?: (request: Record<string, unknown>) => Promise<unknown>) {
   const key = repairKey(s);
   const id = randomUUID();
-  await withCurrentSession(s, current => {
-    const previous = read(current), approval = approvedPlan(current);
-    const state = deliveryStatus(current, approval);
-    const owner = writer(current);
-    const digest = state.digest;
-    validateRepair(digest, note);
-    const expired = previous?.status === 'waiting' && previous.repair && previous.repair.until <= Date.now();
-    if (!approval.plan.execution || approval.accepted || pendingApproval(current) || !state.repair || state.repair.prior
-      || !previous?.publicKey || (previous.status !== 'finished' && !expired) || previous.approval !== approval.id || previous.writer !== owner) {
-      throw new Error('No current serial repair. Inspect status before continuing.');
-    }
-    const run = { id, approval: approval.id, writer: owner };
-    const repair = { digest, note, until: Date.now() + 15_000 };
-    const signature = signRepair(token, message(run, repair, key.publicKey), previous.publicKey);
-    atomicWriteJson(file(current), { ...run, status: 'waiting', repair, publicKey: previous.publicKey, nextKey: key.publicKey, signature });
+  function signedRequest(current: Session) {
+    const until = Date.now() + 15_000;
+    const { run, repair, publicKey } = repairContext(current, id, note, until);
+    const signature = signRepair(token, message(run, repair, key.publicKey), publicKey);
+    return { run, repair, publicKey, nextKey: key.publicKey, signature };
+  }
+  if (submit) {
+    const { repair, nextKey, signature } = signedRequest(s);
+    await submit({ id, note, until: repair.until, nextKey, signature });
+  } else await withCurrentSession(s, current => {
+    const { run, ...signed } = signedRequest(current);
+    atomicWriteJson(file(current), { ...run, status: 'waiting', ...signed });
   });
   return waitForSerial(s, id, key);
+}
+
+export function queueRepair(s: Session, request: Record<string, unknown>) {
+  const { id, note, until, nextKey, signature } = request;
+  if (!isUuid(id) || typeof note !== 'string' || typeof until !== 'number' || !Number.isSafeInteger(until)
+    || until < Date.now() || until > Date.now() + 15_000 || typeof nextKey !== 'string' || !/^[\w-]{59}$/.test(nextKey)
+    || typeof signature !== 'string') throw new Error('Invalid repair request');
+  const { run, repair, publicKey } = repairContext(s, id, note, until);
+  if (!signedRepair(publicKey, message(run, repair, nextKey), signature)) throw new Error('Invalid repair signature');
+  atomicWriteJson(file(s), { ...run, status: 'waiting', repair, publicKey, nextKey, signature });
+  return { id };
 }
 
 // Resolve from the view's environment before displaying the decision. Never
@@ -93,15 +117,21 @@ export function serialTools(s: Session, plan: Plan, env = process.env) {
   if (process.platform === 'win32' || plan.workspace !== s.workspace || !outside(plan.workspace, realpathSync(s.dir))) {
     throw new Error('Serial execution requires the original worktree and an external session on macOS or Linux');
   }
+  return pinSessionTools(s, plan, ['advisor', ...workerRoleIds], env);
+}
+
+export function pinSessionTools(s: Session, plan: Plan, roles: readonly (keyof Session['roles'])[], env = process.env) {
   const tools = new Map<string, string>();
   function identity(name: string) {
     const bin = resolveCommand(name, [], { env }).bin;
     const target = realpathSync(bin);
-    if (!outside(s.workspace, bin) || !outside(s.workspace, target)) throw new Error('Project-local serial tool: ' + name);
+    if ([s.workspace, plan.workspace].some(root => !outside(root, bin) || !outside(root, target))) {
+      throw new Error('Project-local serial tool: ' + name);
+    }
     const st = statSync(target, { bigint: true });
     return { bin, key: [bin, target, st.dev, st.ino, st.size, st.ctimeNs].join('\0') };
   }
-  for (const role of ['advisor', ...workerRoleIds] as const) {
+  for (const role of roles) {
     const selection = role === 'advisor' ? s.roles.advisor : plan.roles[role];
     const adapter = getAdapter(selection.cli, env);
     if (!adapter.builtin || adapter.commandModel || selection.cli !== s.roles[role].cli
@@ -129,7 +159,8 @@ function summary(state: Delivery) {
     repairDigest: repair && !repair.prior ? state.digest : undefined };
 }
 
-export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, signal: AbortSignal, owns: () => boolean) {
+export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, signal: AbortSignal, owns: () => boolean,
+  notifyTrust?: (role: 'builder' | 'reviewer', workspace: string) => void) {
   let active = false;
   let followup: { approval: string; digest: string; pin: Launch; writer: string; publicKey: string } | undefined;
   const valid = () => !signal.aborted && owns();
@@ -207,10 +238,16 @@ export function serialView(s: Session, options: AttachOptions, hc: RuntimeHc, si
         return pin(name);
       }, serial: { id, body, guard }, noWait: true }, hc);
       if (sent.state !== 'intent') return sent;
-      return recoverAssignment(s, id, hc, 600_000, 'recover', undefined, signal);
+      const started = performance.now();
+      const result = await recoverAssignment(s, id, hc, 600_000, 'recover', { source: 'dispatch', started }, signal);
+      if (!result.folderTrust || !valid()) return result;
+      // Keep the live continuation while the user handles the provider's
+      // own trust prompt. Collect the same UUID without dispatching again.
+      notifyTrust?.(role, result.provider?.cwd ?? plan.workspace);
+      return recoverAssignment(s, id, hc, Math.max(0, started + 600_000 - performance.now()), 'recover', undefined, signal);
     }
-    const paused = ({ id, state, error, cliError, cliBlocked }: DispatchResult) =>
-      ({ status: 'paused', assignment: id, state, error: error && redactDiagnosticsText(error), cliError, cliBlocked });
+    const paused = ({ id, state, error, cliError, cliBlocked, folderTrust }: DispatchResult) =>
+      ({ status: 'paused', assignment: id, state, error: error && redactDiagnosticsText(error), cliError, cliBlocked, folderTrust });
     const prior = repair && deliveryStatus(s, current());
     if (repair && (!prior?.repair || prior.repair.prior || prior.digest !== repair.digest)) throw new Error('Stale repair evidence');
     const instruction = prior ? 'Repair only the current failures. ' + JSON.stringify({ ...prior.repair, note: repair!.note,

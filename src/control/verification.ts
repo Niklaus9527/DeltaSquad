@@ -9,11 +9,11 @@ import { advisorInput, processExists, readRuntime, writerIdentity } from '../ses
 import { loadSession, recordDiagnostic, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { isUuid } from '../shared/validation.js';
-import { approvedPlan, draftPlan, nodeTest, pendingApproval } from './approvals.js';
+import { approvedPlan, draftPlan, nodeTest, pendingApproval, planBatch } from './approvals.js';
 import { localPath } from './candidate.js';
 import { captureCandidate, deliveryStatus, readProgress, verificationTarget, recordManagedCheck, type ManagedCheck } from './evidence.js';
 import type { Ask } from './interaction.js';
-import { localTools, runLocalChecks } from './local-checks.js';
+import { localTools, runLocalChecks, type BatchConsent } from './local-checks.js';
 import { preflight, runNodeTests } from './node-test.js';
 
 // The request is a wake-up, never an execution recipe. Only the evidence
@@ -161,14 +161,14 @@ export async function checkEnvironment(s: Session, plan: ReturnType<typeof draft
   const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,
     projectCompatibility: tools.projectCompatibility } : await preflight(plan, s.dir);
   const requiredReports = plan.checks.filter(c => !c.action && !c.optional).map(c => c.id);
-  return { ...capabilities, requiresBatchConfirmation: !!tools, requiredReports };
+  return { ...capabilities, requiresBatchConfirmation: !!tools && !planBatch(plan), requiredReports };
 }
 
 // Called only inside the active, user-owned writable view. Never hold the
 // session lock over a process or prompt. A lost owner leaves an unknown run,
 // which a new writer must not automatically replay.
 export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, ownsInput: () => boolean,
-  checkSerial?: (session: Session, plan: ReturnType<typeof draftPlan>) => unknown) {
+  checkSerial?: (session: Session, plan: ReturnType<typeof draftPlan>) => unknown, consent?: BatchConsent) {
   const active = () => !signal.aborted && ownsInput();
   const next = read(s, false);
   const probe = next?.status !== 'waiting';
@@ -206,12 +206,17 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       const result = await checkEnvironment(s, plan);
       return await withCurrentSession(s, () => finish('available', result));
     }
-    const { approval, actions, result, details } = target(s, candidate, request.combined);
+    const { approval, actions, result, details, candidate: captured } = target(s, candidate, request.combined);
     if ('source' in result && (!request.retry || result.status === 'passed')) {
       return await withCurrentSession(s, () => finish(result.status, details));
     }
     const tools = actions[0].action === 'local' ? localTools(approval.plan, s.dir) : undefined;
-    if (tools || request.retry) {
+    const authorized = tools && planBatch(approval.plan) && !request.retry && !approval.accepted
+      && !pendingApproval(s) && consent?.claim(approval.id, captured.revision, tools);
+    if (tools && request.writer && planBatch(approval.plan) && !authorized) {
+      throw new Error('No automatic run remains in this view. Advisor must inspect the evidence and resolve changed authority at plan review.');
+    }
+    if (!authorized && (tools || request.retry)) {
       // Keep running as the owner reservation until the decision completes.
       // A prompt request alone cannot prove the terminal rendered the menu.
       await withCurrentSession(s, () => {
@@ -233,7 +238,9 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     }
     const recheck = (current: Session) => {
       const fresh = target(current, candidate, request.combined);
-      if (approval.id !== fresh.approval.id || !valid()) throw new Error('Approval, owner or request changed');
+      if (approval.id !== fresh.approval.id || !valid() || (authorized && (fresh.approval.accepted || pendingApproval(current)))) {
+        throw new Error('Approval, owner or request changed');
+      }
       return fresh;
     };
     const input = await withCurrentSession(s, current => {

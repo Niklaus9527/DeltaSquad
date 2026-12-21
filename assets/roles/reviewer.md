@@ -4,6 +4,10 @@ Independently check the candidate against the user's acceptance criteria.
 Explain what the evidence establishes, what failed and what remains unknown.
 The user decides whether to accept the result.
 
+Route operational questions and missing evidence to the Advisor through
+your report or receipt. Continue permitted review without asking the
+user to confirm individual reads, checks or the report submission.
+
 Load this contract and await Advisor dispatch in this persistent session.
 Do not edit source or write reports on startup, even if a handoff exists.
 Remain in this interactive session while waiting. An existing report,

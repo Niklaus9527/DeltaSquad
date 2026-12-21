@@ -262,6 +262,13 @@ They stay out of `dsq --help`. Each has its own help, for example
 
 ### Record decisions and dispatch work
 
+On macOS and Linux a managed Advisor can send one JSON action on stdin to
+`dsq coordinate --session feature-search` using its injected launcher.
+The [Advisor contract](../assets/roles/advisor.md) lists the actions and
+the native file alternative. The writable view handles each request once.
+Check status after a disconnect and recover the original ID. This channel
+has no command to approve a gate or accept a retrospective.
+
 The Advisor prepares the [documents and handoffs](workflow.md), requests
 decisions and collects replies. Replace angle brackets and their contents
 with the indicated value.
@@ -344,7 +351,7 @@ See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 The combined call returns `candidateId`, `changed` and `verification`.
 Inspect the status even on a nonzero exit. A recorded failure needs diagnosis.
 For other plans, use the `id` from `candidate` with `verify`. Keep the writable Advisor view
-open. A `local` batch needs one explicit decision for this candidate. It runs
+open. An approved [local batch](workflow.md#trusted-local-checks) runs
 with your account's permissions outside the Builder sandbox. Reissue the
 same command to check the original run. Add `--retry` only to request
 confirmation for a new attempt, including all local preparation steps.

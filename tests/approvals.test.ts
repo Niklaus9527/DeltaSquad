@@ -359,6 +359,13 @@ for (const gate of [2, 'lightweight'] as const) {
     }
     assert.ok(planSummary(ctx, local).includes('["npm","test"]'));
     assert.equal(approvedPlan(ctx).repairs, true);
+    const live = requestApproval(ctx, gate, undefined, Date.now() + 15_000);
+    assert.equal(live.automaticLocal, true);
+    assert.match(planSummary(ctx, live), /automatic local execution.*future in-scope code/);
+    write('plan.json', JSON.stringify({ ...plan, localApproval: 'candidate' }));
+    const manual = requestApproval(ctx, gate, undefined, Date.now() + 15_000);
+    assert.equal(manual.automaticLocal, undefined);
+    assert.match(planSummary(ctx, manual), /confirm each candidate separately/);
   });
 
   test('legacy ' + gate + ' approvals stay legacy after confirmation on newer versions', t => {

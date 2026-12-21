@@ -11,12 +11,13 @@ import type { Session, Assignment } from '../session/types.js';
 import { pending } from '../scope.js';
 import { escapeTerminalText as clean, isSingleLineText, isUuid } from '../shared/validation.js';
 import {
-  approvalOutcome, approvedPlan, confirmApproval, describeDelta, inspectApprovals, pendingApproval, planSummary,
+  approvalOutcome, approvedPlan, confirmApproval, describeDelta, draftPlan, inspectApprovals, pendingApproval, planSummary,
   previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type ApprovalStatus, type Gate, type Plan,
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
 import { captureAndVerify, verificationHint } from './verification.js';
 import { repairKey } from './repair-key.js';
+import type { BatchConsent } from './local-checks.js';
 import { repairLimit } from './decisions.js';
 import { localPath } from './candidate.js';
 import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readProgress, recordChecks, retrospectiveRequest, workspaceContinuity } from './evidence.js';
@@ -89,7 +90,7 @@ function decide(s: Session, preview: ReturnType<typeof previewApproval>, revise 
   appendEvent(s, revise ? 'approval_returned' : 'approval', { gate, id, digest });
 }
 
-export function approvalListener(session: Session, ownsInput: () => boolean, prepare?: (id: string) => Promise<() => void>) {
+export function approvalListener(session: Session, ownsInput: () => boolean, prepare?: (id: string) => Promise<() => void>, consent?: BatchConsent) {
   const opts = { session: session.sessionId, dir: session.workspace };
   let shown: string | undefined;
   return async (ask: Ask) => {
@@ -104,21 +105,27 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
       } catch { return false; }
     };
     try {
-      const { preview, summary } = await locked(opts, s => {
+      const { preview, summary, batch } = await locked(opts, s => {
         const evidence = forGate3(s);
         const preview = previewApproval(s, ref.id, evidence);
-        return { preview, summary: evidence ? deliverySummary(s, evidence) : planSummary(s, preview) };
+        const batch = preview.automaticLocal ? consent?.preview(s, draftPlan(s), ref.id) : undefined;
+        return { preview, batch, summary: evidence ? deliverySummary(s, evidence) : planSummary(s, preview) };
       });
       if (preview.approved || !valid()) return;
       const start = ref.start ? await prepare?.(ref.id) : undefined;
       if (ref.start && !start) throw new Error('Serial execution unavailable in this view');
-      const choice = await ask({ summary: start ? summary + '\nAccept to start now in this view.' : summary, details: preview.summary }, valid);
+      const tools = batch ? '\n' + batch.details : '';
+      const choice = await ask({ summary: summary + tools + (start ? '\nAccept to start now in this view.' : ''),
+        details: preview.summary + tools, accept: batch ? 'Approve plan and automatic local runs' : undefined }, valid);
       await locked(opts, s => {
         if (!valid()) return;
         if (choice === 'cancel') setApprovalWait(s, ref.id);
         else {
           decide(s, preview, choice === 'revise', valid);
-          if (choice === 'accept' && start && approvedPlan(s).id === ref.id) start();
+          if (choice === 'accept' && (batch || start) && approvedPlan(s).id === ref.id) {
+            batch?.accept();
+            start?.();
+          }
         }
       });
     } catch (error) {
@@ -178,24 +185,32 @@ async function requestDecision(opts: RequestOptions, invocation: string, waitSer
       return;
     }
   }
+  console.error('Waiting for approval request ' + request.id);
+  const result = await waitOnDecision(session, request, until, invocation);
+  if (!result.approved) process.exitCode = 1;
+  const execution = result.approved && key ? await waitSerial!(session, result.id, key) : undefined;
+  if (opts.json) return json({ ...result, execution });
+  const { status, id, fallback } = result;
+  console.log(clean(`${status} · ${id}` + (fallback ? '\nIn a separate terminal, run\n' + fallback : '')));
+}
+
+export async function waitOnDecision(session: Session, request: Pick<ReturnType<typeof requestApproval>, 'id' | 'gate' | 'digest'>,
+  until: number | undefined, invocation: string, signal?: AbortSignal) {
   const { id } = request;
   // The wait owns no lock. On wake-up re-open the session, then check the
   // effective decision and its evidence rather than trusting a wake-up event.
-  console.error('Waiting for approval request ' + id);
   while (until && Date.now() < until) {
     const waiting = pendingApproval(session);
     if (waiting?.id !== id || !waiting.until || waiting.digest !== request.digest) break;
-    await delay(Math.min(250, until - Date.now()));
+    await delay(Math.min(250, until - Date.now()), undefined, { signal });
   }
-  const status = await locked(opts, s => approvalOutcome(s, request, () => delivery(s)));
+  const status = await withCurrentSession(session, s => approvalOutcome(s, request, () => delivery(s)));
   const approved = status === 'approved';
-  if (!approved) process.exitCode = 1;
-  const fallback = status === 'timeout' || status === 'fallback' ? approve(id) : undefined;
+  const fallback = status === 'timeout' || status === 'fallback' ? decisionCommand(invocation, session, id) : undefined;
   if (fallback) appendEvent(session, 'approval_fallback', { id, reason: status });
-  const execution = approved && key ? await waitSerial!(session, id, key) : undefined;
-  if (opts.json) return json({ id, gate: request.gate, status, approved, fallback, execution,
-    nextAssignmentId: approved && !opts.start && (request.gate === 2 || request.gate === 'lightweight') ? randomUUID() : undefined });
-  console.log(clean(`${status} · ${id}` + (fallback ? '\nIn a separate terminal, run\n' + fallback : '')));
+  return { id, gate: request.gate, status, approved, fallback,
+    nextAssignmentId: approved && (request.gate === 2 || request.gate === 'lightweight')
+      && !approvedPlan(session).plan.execution ? randomUUID() : undefined };
 }
 
 export function registerControl(program: Command, invocation: string, waitSerial?: SerialWait) {
@@ -358,6 +373,7 @@ export function localStatus(session: Session, events = recentEvents(session)) {
   }
   function scope(plan: Plan) {
     return { workspace: plan.workspace, files: plan.files, review: plan.review, ...(plan.execution && { execution: plan.execution }),
+      ...(plan.localApproval && { localApproval: plan.localApproval }),
       checks: plan.checks.map(({ id, optional, action, counts }) => ({ id, optional: !!optional, action, counts })),
       roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
   }

@@ -5,7 +5,7 @@ import * as p from '@clack/prompts';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import { isWorkerRole, roleIds, squadRoles, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, HcError, HcResponseError, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
+import { HcClient, HcError, HcResponseError, needsFolderTrust, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
 import { inspectProvider } from './session/runtime.js';
 import { hasWorkerView, observeWorker, workerTabHint } from './session/worker-input.js';
 import { readRuntime, withinSession, type Binding } from './session/binding.js';
@@ -21,6 +21,10 @@ import {
 import { prependManagedBinPath, setup } from './setup.js';
 import { approvalListener, hasContinuityState, localStatus, recentEvents, renderContinuityPanel, quoteCliArgument, registerControl, renderStatus, timeoutMs, manualDecision } from './control/commands.js';
 import { requestRepair, serialTools, serialView, waitForSerial } from './serial.js';
+import { advisorActions } from './control/advisor.js';
+import { advisorChannel, sendAdvisorAction } from './control/advisor-channel.js';
+import { repairKey } from './control/repair-key.js';
+import { localBatchConsent } from './control/local-checks.js';
 import { pendingApproval } from './control/approvals.js';
 import { interactiveAttachment, MenuInput, requireHuman, showContinuityPanel } from './control/interaction.js';
 import { registerVerification, serviceChecks } from './control/verification.js';
@@ -39,7 +43,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.13.1');
+  .version('0.13.2');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -91,7 +95,7 @@ async function probeLiveRoles(session: Session, inspectViews = false) {
     try {
       const result = await inspectProvider(session, hc, runtime, key, provider);
       if (result.kind === 'match') {
-        return { ...base, state: result.terminal.state, status: result.terminal.status, identityMatches: true,
+        return { ...base, state: result.terminal.state, status: result.terminal.status, folderTrust: result.live && needsFolderTrust(result.terminal), identityMatches: true,
           live: result.live ? 'live' : 'finished' };
       }
       const live = { gone: 'unavailable', reused_address: 'address reused', identity_mismatch: 'identity mismatch' };
@@ -103,10 +107,10 @@ async function probeLiveRoles(session: Session, inspectViews = false) {
   const lines = providers.map(provider => {
     const label = `${provider.label} · ${provider.live}`;
     if (!('status' in provider) || provider.live !== 'live') return escapeTerminalText(label);
-    const activity = provider.status || 'unknown';
+    const activity = provider.folderTrust ? 'blocked' : provider.status || 'unknown';
     const help = ['blocked', 'unknown'].includes(activity) && process.platform !== 'win32' && hasWorkerView(runtime, provider.instance)
       ? ' · Ctrl+\\ in the worker view for input options during a task' : '';
-    return escapeTerminalText(`${label} · activity ${activity}${help}`);
+    return escapeTerminalText(`${label} · activity ${activity}${provider.folderTrust ? ' · folder trust required' : ''}${help}`);
   });
   if (inspectViews && providers.some(p => p.role === 'advisor' && p.live === 'live')) {
     const { input, views } = await advisorConnection(runtime);
@@ -153,8 +157,12 @@ async function attachment(session: Session, id: string, address: string, observe
   }
   const checkWriter = () => { if (!ownsInput()) controller.abort(); };
   const verify = async () => await verifiedAdvisorAddress(session, hc) === address && ownsInput();
-  const serial = serialView(session, { dsqCommand: invocation(), viewerArgv, env: process.env }, hc, controller.signal, ownsInput);
-  const serviceGate = approvalListener(session, ownsInput, serial.prepare);
+  const options = { dsqCommand: invocation(), viewerArgv, env: process.env };
+  const serial = serialView(session, options, hc, controller.signal, ownsInput, (role, workspace) => {
+    console.error(escapeTerminalText(`Folder trust required in ${role}/1 for ${workspace}. Open the worker view and check the CLI prompt.`));
+  });
+  const consent = localBatchConsent();
+  const serviceGate = approvalListener(session, ownsInput, serial.prepare, consent);
   const warnings = new Set<string>();
   async function poll(source: string, action: () => Promise<void>) {
     if (!ownsInput()) return;
@@ -176,9 +184,14 @@ async function attachment(session: Session, id: string, address: string, observe
     checkWriter();
     if (!controller.signal.aborted) await showProgress();
     if (!ownsInput()) return 0;
+    let channel: ReturnType<typeof advisorChannel> | undefined;
     return await interactiveAttachment(input, controller, run, verify, async ask => {
+      if (expected.providers['advisor/1'].advisorRequests) await poll('advisor', async () => {
+        channel ??= advisorChannel(session, ownsInput, advisorActions(session, options, hc, controller.signal, ownsInput));
+        channel.poll();
+      });
       await poll('approval', () => serviceGate(ask));
-      await poll('verification', () => serviceChecks(session, ask, controller.signal, ownsInput, serialTools));
+      await poll('verification', () => serviceChecks(session, ask, controller.signal, ownsInput, serialTools, consent));
       await poll('serial', serial.poll);
     });
   } finally {
@@ -400,6 +413,31 @@ program.command('attach [session]', { hidden: true })
   });
 registerControl(program, invocation(), waitForSerial);
 registerVerification(program);
+program.command('coordinate', { hidden: true })
+  .description('Submit one scoped JSON action on stdin to this Advisor view')
+  .requiredOption('--session <name>').option('--dir <path>')
+  .action(async options => {
+    const session = existing(workspace(options), options.session);
+    const input = JSON.parse(readFileSync(0, 'utf8'));
+    if (!input || typeof input.action !== 'string' || process.env.DELTASQUAD_ROLE !== 'advisor'
+      || process.env.DELTASQUAD_SESSION_DIR !== session.dir) throw new Error('Expected an action from this session’s Advisor');
+    if (input.action === 'repair') {
+      const result = await requestRepair(session, input.repairToken, input.note,
+        request => sendAdvisorAction(session, { action: 'signed-repair', ...request }));
+      console.log(JSON.stringify(result));
+      return;
+    }
+    const key = input.action === 'gate' && input.start === true ? repairKey(session) : undefined;
+    if (key) {
+      delete input.start;
+      input.publicKey = key.publicKey;
+    }
+    const result = await sendAdvisorAction(session, input);
+    if (key && result && typeof result === 'object' && 'approved' in result && result.approved && 'id' in result) {
+      Object.assign(result, { execution: await waitForSerial(session, String(result.id), key) });
+    }
+    console.log(JSON.stringify(result));
+  });
 program.command('dispatch', { hidden: true })
   .description('Dispatch the assignment in the selected slot handoff')
   .requiredOption('--session <name>')

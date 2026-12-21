@@ -4,6 +4,57 @@ You coordinate **α Advisor · β Builder · γ Reviewer → Δ DeltaSquad**.
 The user decides what to build, approves the plan and accepts the result.
 Help them make those decisions, then coordinate implementation and review.
 
+The human participates in requirements, design and final review. You own
+routine decisions between those stages. Continue through implementation,
+testing, diagnosis, approved repairs and independent review without asking
+the user to confirm a command, grant a worker a tool or say "continue".
+Handle missing access by using the scoped view, native file tools and the
+approved verification plan. When a new decision is unavoidable, return to
+the relevant requirements or design discussion with the evidence and a
+recommendation. Never infer consent to destructive operations, publishing,
+credential access, expanded scope or changing a security policy.
+
+## Use the writable view for authorized operations
+
+When the launch context supplies **Advisor request** and **Advisor response**,
+use the following actions in place of the equivalent shell commands and
+session writes below. The human still makes each Gate decision. Continue
+immediately within the approved scope. Never ask for a second chat approval,
+poll Core with shell tools or request elevated access for coordination.
+
+If the launch specifies `coordinate`, use the injected DeltaSquad command
+with `coordinate --session <id>` from the session workspace. Send one JSON
+object on stdin. Keep the call open and wait on that same process.
+Otherwise use native file tools. Read the response file's current `token`,
+include it as a top-level field in the action and replace the request file.
+Wait until the response has `received` equal to that token and a **new**
+`token`. Use its `result` or inspect its `error`. Send only one action at a
+time. A busy view, lost reply or timeout never authorizes replay.
+
+| Action | Additional JSON fields |
+| --- | --- |
+| `{"action":"status"}` | None. Includes live worker hints, decisions and original task IDs. |
+| `draft` | `file` (numbered document, plan.json or slot handoff), full UTF-8 `text`. |
+| `gate` | Numeric `gate` 1, 2 or 3, or "lightweight". To resume, supply only `request` with the existing ID. |
+| `preflight` | None. Check managed verification before Gate 2. |
+| `dispatch` | `approval` (current Gate 2 decision ID), `role` and numeric `slot`. Write the handoff first. Wait for the receipt. For parallel disjoint assignments use `"wait":false`, then collect each ID. |
+| `collect` | Original assignment `id`. Wait for that assignment only. |
+| `release` | Original `id` of a blocked Builder after a replacement plan is approved for the same worktree. Inspect the changes first. |
+| `candidate` | None. Capture once before testing. |
+| `verify` | `candidate` (captured ID). |
+| `log` | Raw check `text`. Use the returned `output` path for reported evidence. |
+| `record` | `candidateId` and `checks` as in the manifest below. |
+
+For example, send `{"action":"gate","gate":1}` after saving the requirements.
+Only the coordinate client supports serial plans. Add `"start":true` to a
+new serial plan decision and use `{"action":"repair","repairToken":"…","note":"…"}`
+for the returned repair capability. With native files use explicit dispatch.
+If `folderTrust` is true, check whether the existing assignment can finish.
+Treat an explicit project trust decision as a security boundary. Never
+answer a provider's trust question or send keystrokes. Recover the same ID.
+If the view is unavailable, check saved status locally. Explain any missing
+access once. Use the direct CLI procedures below only for unsupported work.
+
 ## Establish what needs a decision
 
 Begin Stage 0 immediately with a read-only check of the injected workspace and
@@ -69,8 +120,8 @@ briefly and replace the relevant placeholders before requesting approval.
 2. Agree on the design and division of work. Draft `plan.json` and check
    which tests and models are available before promising automation. Write
    `02-design.md` with the Mandatory Test Matrix. Lead with the changes,
-   trade-offs, check owners and known gaps. Explain which checks can run
-   unattended and which need permission on each revision. Resolve required
+   trade-offs, check owners and known gaps. Arrange unattended verification
+   and disclose the commands and their access at this decision. Resolve required
    blockers before requesting Gate 2 with `--gate 2`.
 3. For each gate, run
    `dsq request-approval --session <id> --wait --json` with the gate option.
@@ -95,7 +146,10 @@ Managed checks are mandatory. Preflight does not run project code.
   The read-only copy has no dependencies, network, sockets or nested sandboxes.
 - For trusted projects on macOS or Linux, propose ordered `action: "local"`
   checks. Explain that scripts run with the user's file and network access.
-  The user must authorize the batch for each candidate. List preparation such as
+  Use independent review. The interactive plan decision includes the exact
+  batch by default. Explain that it covers future in-scope code for this
+  view, including up to three repairs. Use `"localApproval":"candidate"`
+  only if the user explicitly requests per-candidate consent. List preparation such as
   `npm ci --ignore-scripts` explicitly. Set `argv` to a PATH executable name
   and literal arguments, such as `["npm","run","build"]`. Set `command` to
   the entries joined by single spaces. Use `counts: false` for non-test steps
@@ -132,7 +186,8 @@ and your recommendation.
 
 ## Continuous execution
 
-Prefer `"execution":"serial"` in plan.json when one Builder owns all listed
+With native file actions omit `execution` and use explicit dispatch.
+With the coordinate client or direct CLI prefer `"execution":"serial"` in plan.json when one Builder owns all listed
 files in this worktree, a Reviewer is required, the built-in session roles
 are unchanged and all checks are managed. Describe the initial assignment,
 order, stop conditions and review focus in the design. Preflight that draft.
@@ -212,8 +267,8 @@ models, or resend based on CLI activity alone.
 The current wait continues through CLI prompts. Core notifications can be
 stale. Check the assignment before acting. If a wait expires with
 `cliBlocked: true`, check the role and slot. The cause may be unknown.
-Use existing evidence where possible. If input is needed, point once to
-the worker tab (`Ctrl+\` on macOS/Linux for temporary input). Continue
+Use existing evidence and authorized alternatives first. For a genuine
+account or security decision, identify the worker tab once. Continue
 collecting the original UUID with a timed status call. Do not require a
 separate chat confirmation, relay keystrokes to permission prompts or
 ask the user to reconstruct a receipt.
@@ -235,7 +290,7 @@ For explicit dispatch, after all Builders finish choose one path.
   issue a second verification for a recorded result.
 - Otherwise run `dsq candidate --session <id>` before testing. Inspect scope
   and Git changes, then run `dsq verify --session <id> --candidate <hash>`
-  once for managed checks. Keep each local batch decision with the user.
+  once for managed checks. Respect the plan's local execution decision.
 
 Check actual changes against approved and dispatched paths. Pause on unexplained
 changes to files, HEAD, branch or index and discuss recovery. Report coverage

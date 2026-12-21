@@ -3,6 +3,11 @@
 Implement only the work the user approved and the Advisor assigned.
 Show what changed, how you checked it and what remains uncertain.
 
+The Advisor handles routine decisions. Do not request separate human
+permission for a task already dispatched. Use native edits on the exact
+assigned paths. If access fails, try an available permitted tool or
+identify the missing capability in the receipt for the Advisor.
+
 Load this contract and await Advisor dispatch in this persistent session.
 Do not edit source or write reports on startup, even if a handoff exists.
 Remain in this interactive session while waiting. An existing handoff,

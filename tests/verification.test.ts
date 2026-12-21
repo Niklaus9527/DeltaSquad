@@ -18,6 +18,7 @@ import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewB
 import { testCounts } from '../src/control/executor.js';
 import { captureAndVerify, hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
 import { localStatus } from '../src/control/commands.js';
+import { localBatchConsent, localTools } from '../src/control/local-checks.js';
 
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
   const home = realpathSync(mkdtempSync(path.join(tmpdir(), 'dsq-run-')));
@@ -528,6 +529,54 @@ test('a reported-only plan never promises a runnable check', async t => {
 });
 
 if (process.platform !== 'win32') {
+  test('gate-authorized local checks run once per revision only in the approving view', async t => {
+    const f = fixture(t, 'console.log("check")', [local('unit', false, 'small.test.cjs')]);
+    const plan = { ...f.plan, localApproval: 'gate' as const };
+    assert.throws(() => parsePlan(JSON.stringify({ ...plan, localApproval: true })), /Gate authorization/);
+    assert.throws(() => parsePlan(JSON.stringify({ ...plan, checks: [isolated] })), /Gate authorization/);
+    assert.throws(() => parsePlan(JSON.stringify({ ...plan, review: { required: false } })), /independent review/);
+    f.write('plan.json', JSON.stringify(plan));
+    const gate = requestApproval(f.s, 'lightweight');
+    assert.match(gate.summary, /automatic local execution.*future in-scope code/);
+    assert.match(gate.summary, /without a sandbox/);
+    const consent = localBatchConsent();
+    const preview = consent.preview(f.s, plan, gate.id)!;
+    assert.match(preview.details, /small.test.cjs.*SHA-256/);
+    assert.equal(consent.claim(gate.id, 'pending', localTools(plan, f.s.dir)), false);
+    confirmApproval(f.s, gate.id);
+    preview.accept();
+    const approval = approvedPlan(f.s);
+    const verify = async () => {
+      const candidate = captureCandidate(f.s, approval);
+      await requestVerification(f.s, candidate.id);
+      await serviceChecks(f.s, async () => assert.fail('Unexpected verification prompt'),
+        f.observer.signal, () => true, undefined, consent);
+      assert.equal(f.read('control/verification.json').status, 'passed');
+      assert.equal(consent.claim(gate.id, candidate.revision, localTools(plan, f.s.dir)), false);
+    };
+    await verify();
+    writeFileSync(f.source, 'console.log("repair")');
+    await verify();
+    writeFileSync(f.source, 'console.log("reconnected")');
+    const candidate = captureCandidate(f.s, approval);
+    await requestVerification(f.s, candidate.id);
+    let asked = false;
+    await serviceChecks(f.s, async () => { asked = true; return 'revise'; }, f.observer.signal, () => true, undefined, localBatchConsent());
+    assert.equal(asked, true);
+    assert.equal(f.read('control/verification.json').status, 'declined');
+  });
+
+  test('plan consent rejects changed binaries, unrelated approvals and excess revisions', t => {
+    const f = fixture(t, '', [local('build')]);
+    const plan = { ...f.plan, localApproval: 'gate' as const };
+    const consent = localBatchConsent();
+    const tools = localTools(plan, f.s.dir);
+    consent.preview(f.s, plan, f.approval.id)!.accept();
+    assert.equal(consent.claim(randomUUID(), 'other', tools), false);
+    assert.throws(() => consent.claim(f.approval.id, 'changed', { ...tools, actions: [] }), /changed/);
+    for (let i = 0; i < 5; i++) assert.equal(consent.claim(f.approval.id, String(i), tools), i < 4);
+  });
+
   test('missing diagnostic writes cannot cancel a queued check or change its recorded result', async t => {
     const f = fixture(t, '', [local('unit', false, 'small.test.cjs')]);
     const log = path.join(f.s.dir, 'events.jsonl');
@@ -547,7 +596,7 @@ if (process.platform !== 'win32') {
     await requestVerification(f.s);
     await f.run();
     const { details } = f.read('control/preflight.json');
-    assert.equal(details.requiresBatchConfirmation, true);
+    assert.equal(details.requiresBatchConfirmation, false);
     assert.deepEqual(details.requiredReports, ['external']);
     assert.equal(details.env, undefined);
     assert.equal(f.read('evidence/index.json').results.length, 0);

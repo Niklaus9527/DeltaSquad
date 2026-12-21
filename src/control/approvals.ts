@@ -23,6 +23,7 @@ export interface CheckSpec {
 }
 export interface Plan {
   execution?: 'serial';
+  localApproval?: 'gate' | 'candidate';
   workspace: string;
   files: string[];
   roles: Record<WorkerRole, RoleConfig & { provider?: string }>;
@@ -53,7 +54,7 @@ function fields(value: unknown, allowed: readonly string[], name: string): asser
 // Commands are descriptive evidence requirements. Nothing in this module executes them.
 function validatedPlan(raw: string) {
   const plan: unknown = JSON.parse(raw);
-  fields(plan, ['workspace', 'files', 'roles', 'checks', 'review', 'execution'], 'root');
+  fields(plan, ['workspace', 'files', 'roles', 'checks', 'review', 'execution', 'localApproval'], 'root');
   if (plan.execution !== undefined && plan.execution !== 'serial') throw new Error('Unknown execution mode');
   const workspace = plan.workspace;
   if (!text(workspace) || !path.isAbsolute(workspace) || canonicalWorkspace(workspace) !== workspace
@@ -113,6 +114,10 @@ function validatedPlan(raw: string) {
     ids.add(check.id);
   }
   if (!plan.checks.some(check => !check.optional)) throw new Error('plan.json needs at least one mandatory check');
+  if (plan.localApproval !== undefined && !(plan.localApproval === 'candidate' && managed === 'local')
+    && (plan.localApproval !== 'gate' || managed !== 'local' || !plan.review.required)) {
+    throw new Error('Gate authorization requires a trusted local batch and independent review');
+  }
   if (plan.execution && (!plan.review.required || plan.checks.some(check => !check.action))) {
     throw new Error('Serial execution requires independent review and only managed checks');
   }
@@ -121,6 +126,10 @@ function validatedPlan(raw: string) {
 
 export function parsePlan(raw: string): Plan {
   return validatedPlan(raw).plan;
+}
+
+export function planBatch(plan: Plan) {
+  return plan.review.required && plan.localApproval !== 'candidate' && plan.checks.some(c => c.action === 'local');
 }
 
 type Reference = { id: string; gate: Gate; digest: string };
@@ -146,11 +155,13 @@ interface Snapshot {
   requestedAt: string;
   parent?: string;
   repairLimit?: number;
+  automaticLocal?: true;
   start?: string;
   inputs: Record<string, string>;
   changes: string[];
 }
 interface View extends Reference {
+  automaticLocal?: true;
   approved: boolean;
   summary: string;
   approvedAt?: string;
@@ -356,6 +367,7 @@ function structuredChanges(name: string, previous: string, value: string): Chang
   if (name === manifest) {
     const before: Plan = JSON.parse(previous), after: Plan = JSON.parse(value);
     compare('execution', before.execution, after.execution);
+    compare('localApproval', before.localApproval, after.localApproval);
     compare('workspace', before.workspace, after.workspace);
     for (const file of before.files) if (!after.files.includes(file)) result.push({ field: 'files', change: 'removed', name: file });
     for (const file of after.files) if (!before.files.includes(file)) result.push({ field: 'files', change: 'added', name: file });
@@ -406,7 +418,9 @@ function executionTerms(saved: Snapshot, plan: Plan) {
   if (plan.execution) lines.push('Serial · Builder 1 (all approved files) → checks → Reviewer 1. Advisor directs in-scope repairs. Human Gate 3.');
   if (saved.repairLimit) lines.push(`Up to ${saved.repairLimit} in-scope repair rounds for failed checks or review findings before a human decision.`);
   const action = plan.checks.find(check => check.action)?.action;
-  if (action === 'local') lines.push('Local batch · confirm each candidate separately.', localCheckScope);
+  if (action === 'local') lines.push(saved.automaticLocal
+    ? 'Approve automatic local execution for future in-scope code in this view. One run per revision, initial plus up to ' + repairLimit + ' repairs.'
+    : 'Local batch · confirm each candidate separately.', localCheckScope);
   if (action === nodeTest.action) lines.push(`Automatic · macOS · ${nodeTest.command}`, nodeTest.scope);
   const reports = plan.checks.filter(check => !check.action && !check.optional);
   if (reports.length) lines.push('Required reports · ' + reports.map(check => check.id).join(', '));
@@ -432,7 +446,7 @@ function preview(ref: Reference, saved: Snapshot): View {
   }
   // Never render active terminal control sequences from a draft in an approval prompt.
   const summary = escapeTerminalText(lines.join('\n'));
-  return { ...ref, approved: false, summary };
+  return { ...ref, approved: false, summary, ...(saved.automaticLocal && { automaticLocal: true as const }) };
 }
 
 // Mutations run under the caller's session lock. No user interaction is performed while locked.
@@ -454,8 +468,12 @@ export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, u
     }
   }
   const id = randomUUID();
+  // Record the exact terms shown by this version. Never reinterpret an
+  // older approval or a plan approved outside the interactive view.
+  const plan: Plan | undefined = (gate === 2 || gate === 'lightweight') ? JSON.parse(inputs[manifest]) : undefined;
   const saved: Snapshot = { id, gate, requestedAt: new Date().toISOString(), workspace: ctx.workspace,
     start,
+    automaticLocal: plan && planBatch(plan) && (until || plan.localApproval === 'gate') ? true : undefined,
     repairLimit: gate === 2 || gate === 'lightweight' ? repairLimit : undefined,
     sessionId: ctx.sessionId, parent, inputs, changes: describeChanges(inputs, previous) };
   const file = control(ctx, `request-${id}.json`);

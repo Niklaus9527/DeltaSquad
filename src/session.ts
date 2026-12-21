@@ -7,6 +7,7 @@ import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
 import { dispatchScope, generatedHandoff, prepareDispatch, readHandoff } from './dispatch.js';
 import { handoffPath } from './shared/assignment-paths.js';
+import { builderTargets } from './adapters/index.js';
 import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { isLive, recordDiagnostic } from './session/store.js';
@@ -23,6 +24,7 @@ export * from './session/views.js';
 
 type DispatchOptions = (AttachOptions | WorkerOptions) & {
   serial?: { id: string; body: string; guard: (checkEvidence?: boolean) => void };
+  guard?: () => void;
   preflight?: (role: WorkerRole, selection: RoleConfig) => Promise<void>;
 };
 
@@ -100,11 +102,13 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     ? existingTask(JSON.parse(readFileSync(runtimePath(session), 'utf8')), handoff) : undefined;
   if (prior) return recoverAssignment(session, id, hc, timeout);
   const approval = approvedPlan(session);
+  options.guard?.();
   if (!!approval.plan.execution !== !!serial || (serial && slot !== 1)) {
     throw new Error('Serial plans require the approved writable view. Recover existing work by UUID or agree a new plan.');
   }
   serial?.guard();
   function recheckApproval(when: string, checkEvidence = false) {
+    options.guard?.();
     serial?.guard(checkEvidence);
     const current = approvedPlan(session);
     if (current.id !== approval.id) throw new Error('Approval changed ' + when);
@@ -113,8 +117,12 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   const { plan } = approval;
   const { workspace } = plan;
   const initial = await updateRuntime(session, hc, async runtime => runtime);
-  dispatchScope(approval, handoff, initial.assignments);
+  const scope = dispatchScope(approval, handoff, initial.assignments);
   const { worker, launch } = await resolveWorker(session, role, key, options, plan, initial, hc);
+  const priorBuilder = role === 'builder' && worker ? initial.providers[key] : undefined;
+  const refresh = priorBuilder?.sessionFiles === 'rules' && (options.pinLaunch || priorBuilder.builderFiles)
+    && JSON.stringify(priorBuilder.builderFiles ?? []) !== JSON.stringify(builderTargets(workspace, scope))
+    ? priorBuilder.instance : undefined;
   const commitReservation = await prepareTransition(session, hc);
   const reserve = () => commitReservation(async runtime => {
     if (runtime.core !== initial.core) throw new Error('Core changed before reservation');
@@ -155,8 +163,11 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   try {
     // A matching live generation has already launched. A catalog query only informs a new launch.
     if (!worker) await options.preflight?.(role, plan.roles[role]);
+    options.guard?.();
     serial?.guard();
-    const provider = worker ?? await reconcileRole(session, role, slot, launch, hc);
+    const provider = worker && !refresh ? worker : await reconcileRole(session, role, slot, {
+      ...launch, builderAssignment: role === 'builder' ? id : undefined, refresh,
+    }, hc);
     const target = await prepareTransition(session, hc);
     const snapshot: Runtime = JSON.parse(readFileSync(runtimePath(session), 'utf8'));
     const selected = snapshot.providers[key];
@@ -173,6 +184,9 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       }
       verifyTarget(session, role, key, runtime, resolveRole(session, role, launch, record));
       const fresh = recheckApproval('during startup', true);
+      if (record.builderFiles && JSON.stringify(record.builderFiles) !== JSON.stringify(builderTargets(workspace, assignment.scope))) {
+        throw new Error('Builder file grants changed before dispatch');
+      }
       if (role === 'builder' && assertCanBuild(session, fresh, id) !== assignment.repairOf) {
         throw new Error('Repair candidate changed before dispatch');
       }
@@ -189,6 +203,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     });
     // View synchronization overlaps the send. Another reader may collect the receipt first.
     const send = async () => {
+      options.guard?.();
       event('dispatch_send_start', { prepareMs: Math.round(performance.now() - clock.started) });
       const sending = performance.now();
       deadline = sending + timeout;

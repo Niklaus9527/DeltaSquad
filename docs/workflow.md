@@ -37,8 +37,8 @@ You still decide whether to accept the result at Gate 3.
 
 This path requires the original Git worktree, built-in session roles,
 one Reviewer and only managed checks. Keep the interactive macOS or Linux
-view open. A trusted local batch still needs your permission on each
-revision. Native CLI prompts may also appear. Multi-Builder work, external
+view open. For [trusted local checks](#trusted-local-checks), you decide
+at plan approval or per revision. Native CLI prompts may also appear. Multi-Builder work, external
 evidence, custom commands and Windows use explicit dispatch.
 
 After disconnection, check status and collect outstanding receipts using
@@ -90,7 +90,7 @@ without running project code. Resolve gaps before approving.
 
 This example assumes a trusted project at `/work/shop` with a lockfile
 and an `npm test` script that prints Node.js TAP totals. A [local batch](#trusted-local-checks)
-needs your permission again once the exact candidate is known.
+is included in the interactive plan decision in this example.
 Keep the actual workspace and role choices from the session template unless
 you explicitly choose different ones.
 
@@ -251,12 +251,19 @@ submodules. Inputs such as `.env`, `.npmrc` and private keys can block a run.
 
 ### Trusted local checks
 
-On macOS and Linux, the writable Advisor view asks once for the exact
-candidate and batch. **Only approve code you trust.** Project scripts can
+On macOS and Linux, the writable Advisor view includes the exact batch at
+Gate 2 or lightweight review by default when independent review is required.
+**Only approve code you trust.** Project scripts can
 access files, credentials and networks available to your OS account. The
 temporary copy keeps build outputs separate but provides no security sandbox.
-Inspect the commands, dependencies and changed scripts before choosing
-**Trust and run this batch**. Declining leaves the checks incomplete.
+Check the resolved tools and arguments, then choose **Approve plan and
+automatic local runs**. This authorizes scripts in **future in-scope code**
+with your account's file, credential and network access. The view allows
+one run per revision, up to the initial run and three repairs. A different
+tool or changed approval invalidates that permission. A retry, a replacement
+view or approval in a separate terminal needs a new decision. To opt into
+per-candidate approval, specify `"localApproval": "candidate"`. Plans without
+independent review also retain per-candidate confirmation.
 
 In the sample plan, DeltaSquad installs dependencies and then runs the tests
 in the same fresh copy. List preparation steps explicitly. Checks start with
@@ -432,8 +439,8 @@ If a mandatory check fails or a verified review leaves a Blocker or Major
 open, the Advisor can send the failure back to the Builder without another
 plan decision. Each repair stays within the approved scope. The Advisor
 captures the changed code, repeats the checks and requests fresh review.
-[Local batches](#trusted-local-checks) still need your permission for each
-candidate. The Reviewer rechecks each finding under its original ID,
+[Local batches](#trusted-local-checks) use the original view's grant.
+The Reviewer rechecks each finding under its original ID,
 category and severity. Omitting a finding leaves it open.
 
 For example, a filter might clear correctly in the form but survive in a

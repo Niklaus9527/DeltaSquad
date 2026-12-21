@@ -2,8 +2,10 @@ import { mkdirSync, mkdtempSync, realpathSync, rmdirSync, rmSync } from 'node:fs
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { resolveCommand } from '../hc.js';
-import { localCheckScope as scope, type Context, type Plan } from './approvals.js';
+import { localCheckScope as scope, planBatch, type Context, type Plan } from './approvals.js';
+import { repairLimit } from './decisions.js';
 import { fileHash } from './candidate.js';
 import type { ManagedCheck } from './evidence.js';
 import { copyInputs, executeCheck, inputs, outside, verifyCopy, type Input } from './executor.js';
@@ -31,8 +33,30 @@ export function localTools(plan: Plan, sessionDir: string) {
   return { workspace: plan.workspace, actions, env, scope, projectCompatibility: 'unknown until tested' };
 }
 
+// This grant lives only in the view that presented and accepted the plan.
+// No file or CLI argument can restore a grant after reconnecting.
+export function localBatchConsent() {
+  let grant: { approval: string; tools: ReturnType<typeof localTools>; revisions: Set<string> } | undefined;
+  return {
+    preview(s: Context, plan: Plan, approval: string) {
+      if (!planBatch(plan)) return;
+      const tools = localTools(plan, s.dir);
+      const details = tools.actions.map(({ binary, sha256, check }) =>
+        JSON.stringify([binary, ...check.argv!.slice(1)]) + ' · SHA-256 ' + sha256).join('\n');
+      return { details, accept: () => { grant = { approval, tools, revisions: new Set() }; } };
+    },
+    claim(approval: string, revision: string, tools: ReturnType<typeof localTools>) {
+      if (approval !== grant?.approval || grant.revisions.has(revision) || grant.revisions.size > repairLimit) return false;
+      if (!isDeepStrictEqual(grant.tools, tools)) throw new Error('Local tools changed since plan approval. Review a fresh plan.');
+      grant.revisions.add(revision);
+      return true;
+    },
+  };
+}
+export type BatchConsent = ReturnType<typeof localBatchConsent>;
+
 // A disposable copy prevents accidental edits to the checkout. It is NOT a
-// security boundary. The writable view must collect per-candidate trust.
+// security boundary. The writable view must collect explicit trust.
 export async function runLocalChecks(ctx: Context, candidate: Input, batch: string,
   tools: ReturnType<typeof localTools>, signal: AbortSignal, recheck: () => Promise<void>,
   record: (result: ManagedCheck) => Promise<boolean>) {

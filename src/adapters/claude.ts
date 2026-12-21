@@ -12,13 +12,18 @@ function toolPolicy(req: RolePolicy) {
     return `${access === 'read' ? 'Read' : 'Edit'}(/${absolute})`;
   });
   if (req.role === 'builder' && !rules.length) return;
-  if (req.role !== 'builder') rules.unshift(readTools);
+  if (req.role !== 'builder' || req.builderFiles?.length) rules.unshift(readTools);
   const flags = req.role === 'reviewer' ? ['--disallowedTools', 'NotebookEdit'] : [];
+  // Managed work has exact file grants. Return an ungranted tool to the
+  // agent for recovery instead of opening a second human decision loop.
+  if (req.advisorInstance || req.builderFiles?.length || req.reportDraft && req.fileRuleInstance) {
+    flags.push('--permission-mode', 'dontAsk');
+  }
   return [...flags, '--allowedTools', rules.join(',')];
 }
 export const claude: Adapter = {
   id: 'claude', displayName: 'Claude Code', familyHint: 'anthropic', isolation: 'tool-policy',
-  builtin: true, toolPolicy, canUseRoleFiles: canTargetFile,
+  builtin: true, toolPolicy, canUseRoleFiles: canTargetFile, advisorRequests: 'files',
   install: {
     kind: 'npm', package: '@anthropic-ai/claude-code', minimumNode: 22,
     hint: 'npm install -g @anthropic-ai/claude-code',

@@ -169,6 +169,27 @@ test('codex readonly and empty model remain explicit without empty model argv', 
   assert.ok(!built.argv.includes('-m'));
   assert.equal(built.cwd, req().cwd);
 });
+test('managed Codex Advisor probes automatic review, without conflicting or unsafe flags', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-auto-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = isolatedEnv(root);
+  const adapter = adapters.codex;
+  const advisorInstance = randomUUID();
+  const managed = req({ role: 'advisor', mode: 'advisor', writeScope: 'session_dir', advisorInstance });
+  for (const [line, supported] of [['  --approve-for-me', true], ['no --approve-for-me support', false]] as const) {
+    executable(root, 'codex', 'console.log(' + JSON.stringify(line) + ')');
+    const available = await adapter.supportsAutoReview!(env);
+    assert.equal(available, supported);
+    const { argv, approvalPolicy } = adapter.build({ ...managed, autoReview: available || undefined });
+    assert.equal(approvalPolicy, supported ? 'auto-review' : 'never');
+    assert.equal(argv.includes('--approve-for-me'), supported);
+    assert.equal(argv.includes('-a'), !supported);
+    assert.equal(argv.includes('-s'), !supported);
+    assert.ok(argv.includes('sandbox_workspace_write.network_access=false'));
+    assert.ok(!argv.some(arg => /dangerous|yolo|full-access|trust_level/.test(arg)));
+  }
+  assert.throws(() => buildAdapterCommand(adapter, req({ autoReview: true })), /permissions/);
+});
 test('TOML injection escapes quotes, slashes, control characters without line breaks', () => {
   assert.equal(tomlQuote('a"\\\n\r\t\x00\x07\x7f'), '"a\\"\\\\\\n\\r\\t\\u0000\\u0007\\u007f"');
   assert.equal(tomlQuote('Unicode Δ'), '"Unicode Δ"');

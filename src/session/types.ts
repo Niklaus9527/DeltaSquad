@@ -52,6 +52,10 @@ export interface ProviderRecord {
   selection?: string;
   reportDraft?: true;
   sessionFiles?: 'rules' | 'input-only';
+  advisorRequests?: true;
+  autoReview?: true;
+  builderScratch?: true;
+  builderFiles?: string[];
   approvalPolicy?: BuiltCommand['approvalPolicy'];
   phase: 'starting' | 'running' | 'stopping';
   legacy?: boolean;
@@ -80,7 +84,7 @@ export interface Assignment {
   error?: string;
 }
 // A live observation is never part of the persisted assignment.
-export type DispatchResult = Assignment & { cliBlocked?: true; cliError?: true };
+export type DispatchResult = Assignment & { cliBlocked?: true; cliError?: true; folderTrust?: true };
 export type Execution = import('../installation.js').ExecutionBuild & { generation: string; launching?: number };
 export interface Runtime {
   execution?: Execution;

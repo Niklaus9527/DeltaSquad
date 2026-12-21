@@ -63,7 +63,9 @@ dsq
 若方案标明[连续执行](docs/workflow.md#continuous-execution)，在当前窗口批准后，DSQ 会依次安排实现、验证和独立审查。检查失败或审查发现问题时，Advisor 再介入判断。
 
 例如，Reviewer 发现恢复已保存的搜索时，清空的分类又出现了。Advisor 会在已批准的范围内协调修复和复审，无需你再次确认方案。
-保持可写窗口打开，小队最多可[自动修复三轮](docs/workflow.md#resolve-findings)。如果要用你的系统权限[在本机执行一批命令](docs/workflow.md#trusted-local-checks)，每个候选版本仍需单独授权。
+日常只在需求分析、方案设计和最终验收时请你决策。保持可写窗口打开，Advisor 会处理派工、进度查询、收回执、验证和最多[三轮自动修复](docs/workflow.md#resolve-findings)。涉及危险操作、新授权或账号登录时仍会停下。
+
+有独立审查的方案默认在交互式 Gate 2 一并批准[本机检查](docs/workflow.md#trusted-local-checks)。请核对命令和权限。脚本将以你的系统权限运行，包括后续修复产生的新代码。授权限本次可写窗口，旧方案不会自动获得权限。
 
 ## 随时回来继续
 

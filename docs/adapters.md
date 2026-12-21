@@ -39,14 +39,35 @@ Markdown cannot grant tools.
 | Role | Routine work | Optional file rules in agy, Claude Code and Copilot |
 | --- | --- | --- |
 | Advisor | Read supplied paths directly and reuse the current status | Write the three numbered drafts, `plan.json`, the Builder and Reviewer handoffs for slots 1 and 2 |
-| Builder | Read one input per assignment and check the exact dispatched files before editing | Read only its instance's input file through the added rule |
+| Builder | Read the assignment and edit only its reserved files | Read its input and edit eligible files named in the approved assignment |
 | Reviewer | Read one input with the handoff, documents and evidence manifest, then check the raw logs and code | Read its own input and write one submission file per instance |
 
 The coordinator verifies the inputs when dispatching and collecting work.
 An oversized Builder file list keeps the original pre-edit hash check.
-Prewarming grants no extra source writes. A Builder may still need the
-CLI's permission for edits or commands. Handoff slots above 2 use the CLI's
-defaults for their handoff drafts. No role can approve a human gate.
+Prewarming grants no source writes. A managed dispatch refreshes an idle
+native worker when its exact edit rules change. The launcher excludes
+aliases, rule metacharacters, secrets and sensitive configuration from
+automatic edit grants. Managed Claude Code sessions with the corresponding
+rules use `dontAsk` to return other tool requests to the agent. No role
+can approve a human gate.
+
+On macOS and Linux, keep the writable Advisor view open. It handles
+[scoped requests](cli.md#record-decisions-and-dispatch-work) including
+drafts, gate requests, progress, approved dispatch, receipt collection,
+candidate capture and verification. Dispatch follows the approved built-in
+session models and worktree. The view can release one blocked Builder after
+a new plan for that worktree supersedes its assignment. It cannot approve
+gates, operate unrelated terminals or execute shell text from a request.
+
+- Codex gets one additional writable directory for this Advisor instance's
+  requests. The response, managed state and Core stay outside that grant.
+  The `coordinate` client waits on the same request through completion.
+- Claude Code, Copilot and agy get exact write access to the request and
+  read access to the response when their native file rules are available.
+  They use explicit dispatch through those files. Existing strict rules,
+  unsupported paths and CLI trust decisions still apply.
+- Windows, custom adapters and existing processes retain their original
+  command path. A session already running keeps its pinned build.
 
 For agy, the session option [overrides CLI settings](https://antigravity.google/docs/settings/?tab=cli).
 If you already have an allow list, Advisor and Builder keep it and omit
@@ -64,10 +85,11 @@ guidance through `{PROMPT}` and use their own flags.
 | `copilot` | `tool-policy` | Requests `read` for the instance's input and `write` for its submission file without adding a trusted directory. |
 | `custom` | `prompt-only` | Relies on the supplied tool and role instructions. |
 
-New [Codex](https://developers.openai.com/codex/cli/reference/) Builders and Reviewers use `-a never`. They should report a
-sandbox restriction and continue the work they can perform. This grants
-no additional access. A Codex Advisor keeps `-a on-request`. Reusing an
-older process preserves its original policy.
+New [Codex](https://developers.openai.com/codex/cli/reference/) Builders and
+Reviewers use `-a never`. A managed Advisor probes for `--approve-for-me`
+to request automatic review in a workspace-write sandbox. Without that flag
+it uses `-a never` and the scoped view. Launches without a coordination
+channel retain `on-request`. Provider policies still apply.
 
 Claude Code and Copilot Reviewers return a receipt in their own terminal.
 DeltaSquad no longer preauthorizes reading or sending to another terminal
@@ -110,7 +132,12 @@ disposable workspace before relying on it.
 
 The [launcher](../src/session/providers.ts) uses the working directory
 validated by the [registry](../src/adapters/index.ts). Builders work in the
-approved worktree. For a Codex Reviewer both the process directory and
+approved worktree. On macOS and Linux a new managed Codex Builder opens
+an empty private directory under `scratch/<instance>` and receives the
+worktree via `--add-dir`. It reads project guidance from
+`DELTASQUAD_PROJECT_DIR` and runs project commands there. DSQ never
+marks the repository trusted or accepts a CLI prompt on the user's behalf.
+For a Codex Reviewer both the process directory and
 `-C` point to the session's `reports/` directory. `DELTASQUAD_PROJECT_DIR`
 still identifies the worktree to read. Other built-ins start the Reviewer
 in the worktree.

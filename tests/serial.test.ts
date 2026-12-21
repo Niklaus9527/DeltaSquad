@@ -12,6 +12,9 @@ import { deliveryStatus, readAssignments } from '../src/control/evidence.js';
 import { serviceChecks } from '../src/control/verification.js';
 import { initSession, claimSessionWriter, reconcileRole, stopManagedRoles, isSessionWriter, releaseSessionWriter } from '../src/session.js';
 import { repairKey } from '../src/control/repair-key.js';
+import { advisorActions } from '../src/control/advisor.js';
+import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
+import { localBatchConsent } from '../src/control/local-checks.js';
 import { serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
 
 function fixture(t: TestContext) {
@@ -54,6 +57,7 @@ function fixture(t: TestContext) {
   const executable = join(bin, role.cli);
   writeFileSync(executable, `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
+if (process.argv.includes('--help')) { console.log('  --approve-for-me'); process.exit(0); }
 const dir = process.env.DELTASQUAD_SESSION_DIR;
 require('node:readline').createInterface({input: process.stdin, terminal: false}).on('line', text => {
   const {role, slot, assignment_id, report, candidateId, lens, round, handoff} = JSON.parse(text);
@@ -61,7 +65,7 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
   if (role === 'builder') {
     const finding = fs.existsSync(path.join(dir, 'finding'));
     const ok = finding || body.includes('Remove deliberate failure');
-    fs.writeFileSync('sample.test.cjs', "require('node:test')('example', () => {" + (ok ? '' : "throw Error('fixture')") + "})" + (body.includes('Address issue') ? '; // fixed' : ''));
+    fs.writeFileSync(path.join(process.env.DELTASQUAD_PROJECT_DIR, 'sample.test.cjs'), "require('node:test')('example', () => {" + (ok ? '' : "throw Error('fixture')") + "})" + (body.includes('Address issue') ? '; // fixed' : ''));
   } else {
     const findings = fs.existsSync(path.join(dir, 'finding')) ? [{id:'QA-1',category:'test',severity:'Major',
       status: round === 2 && body.includes('QA-1') ? 'resolved' : 'open',summary:'Review the assertion'}] : [];
@@ -77,17 +81,22 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
     const lease = await claimSessionWriter(s, hc);
     const owns = () => isSessionWriter(s.dir, lease.id);
     const view = serialView(s, options, hc, controller.signal, owns);
+    const consent = localBatchConsent();
+    const channel = advisorChannel(s, owns, advisorActions(s, options, hc, controller.signal, owns));
     const request = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, key.publicKey);
+    const grant = request.automaticLocal ? consent.preview(s, plan, request.id) : undefined;
     const start = await view.prepare(request.id);
     confirmApproval(s, request.id);
+    grant?.accept();
     const checks: string[] = [];
     const drive = async (response: Promise<unknown>, choice: 'accept' | 'revise' = 'accept') => {
       let result: unknown;
       const done = response.then(value => { result = value; });
       const end = Date.now() + 30000;
       while (!result && Date.now() < end) {
+        channel.poll();
         await view.poll();
-        await serviceChecks(s, async panel => { checks.push(panel.summary); return choice; }, controller.signal, owns);
+        await serviceChecks(s, async panel => { checks.push(panel.summary); return choice; }, controller.signal, owns, serialTools, consent);
         await delay(50);
       }
       assert.ok(result, JSON.stringify(readAssignments(s)));
@@ -155,7 +164,7 @@ test('real Core serial round trip: failing check, one explicit repair, verified 
   process.env.DELTASQUAD_ROLE = 'advisor';
   const result = await drive(requestRepair(s, first.repairToken, 'Remove deliberate failure'));
   assert.equal(result.status, 'ready', JSON.stringify(result));
-  assert.equal(checks.length, 2);
+  assert.equal(checks.length, 0);
   const tasks = readAssignments(s);
   assert.deepEqual(tasks.map(a => a.role), ['builder', 'builder', 'reviewer']);
   assert.ok(tasks[1].repairOf);
@@ -175,6 +184,23 @@ test('real Core serial refuses an edited design before first send', live, async 
   start();
   assert.match(JSON.stringify(await waitForSerial(s, request.id, key)), /stale/i);
   assert.deepEqual(readAssignments(s), []);
+});
+
+test('real Core gate-authorized batch and signed Advisor repair reach review with no further approval', live, async t => {
+  if (!available(t)) return;
+  const { s, plan, write, launch } = fixture(t);
+  plan.localApproval = 'gate';
+  write('plan.json', JSON.stringify(plan));
+  const { start, key, request, drive, checks } = await launch();
+  start();
+  const first = await drive(waitForSerial(s, request.id, key));
+  assert.equal(first.status, 'diagnose', JSON.stringify(first));
+  const result = await drive(requestRepair(s, first.repairToken, 'Remove deliberate failure',
+    value => sendAdvisorAction(s, { action: 'signed-repair', ...value })));
+  assert.equal(result.status, 'ready', JSON.stringify(result));
+  assert.deepEqual(checks, []);
+  assert.deepEqual(readAssignments(s).map(row => row.role), ['builder', 'builder', 'reviewer']);
+  assert.equal(approvedPlan(s).accepted, undefined);
 });
 
 test('real Core: one finding triggers one repair and a new evidence-bound review', live, async t => {
@@ -200,7 +226,9 @@ test('real Core: one finding triggers one repair and a new evidence-bound review
 
 test('real Core: declining the local batch neither starts review nor grants a repair', live, async t => {
   if (!available(t)) return;
-  const { s, launch } = fixture(t);
+  const { s, launch, plan, write } = fixture(t);
+  plan.localApproval = 'candidate';
+  write('plan.json', JSON.stringify(plan));
   const { start, key, request, checks, drive } = await launch();
   start();
   const result = await drive(waitForSerial(s, request.id, key), 'revise');
