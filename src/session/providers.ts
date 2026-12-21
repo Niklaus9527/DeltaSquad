@@ -88,6 +88,9 @@ function roleCommand(session: Session, role: RoleId, { selected, adapter, worksp
     ...(reportDraft ? [`Submission file: ${reportDraft}`,
       'On each dispatch replace only this file with the complete report. DSQ publishes it to the report path.'] : []),
     handoff ? `Slot: ${slot}\nHandoff path: ${handoff}` : `DeltaSquad command: ${dsqCommand}`, '',
+    ...(role === 'advisor' ? [
+      'Before the first Gate 2, preflight builds and tests as managed checks. Include required local access in that decision.',
+      'Use self reports only for available read-only inspections. Coordinate verification and logs without per-command prompts.'] : []),
     ...(files ? [`Advisor request: ${path.join(session.dir, files.request)}`,
       `Advisor response: ${path.join(session.dir, files.response)}`,
       'Use the writable view for routine coordination. Never seek elevated shell access to poll Core or write session state.',

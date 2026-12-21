@@ -487,7 +487,7 @@ function approvalFixture(f: ReturnType<typeof fixture>, dir: string) {
   const ctx: Context = { ...JSON.parse(readFileSync(path.join(dir, 'session.json'), 'utf8')), dir };
   const planFile = path.join(dir, 'plan.json');
   assert.deepEqual(JSON.parse(readFileSync(planFile, 'utf8')), planTemplate(ctx));
-  const plan: Plan = { ...planTemplate(ctx), files: ['change-1.ts'], checks: [{ id: 'test', command: 'node --version' }] };
+  const plan: Plan = { ...planTemplate(ctx), files: ['change-1.ts'], checks: [{ id: 'test', command: 'node --version', source: 'self' }] };
   writeFileSync(path.join(dir, '01-requirements.md'), '# Approved requirements\n');
   writeFileSync(path.join(dir, '02-design.md'), '# Approved design\n');
   const writePlan = () => writeFileSync(planFile, JSON.stringify(plan));
@@ -1139,7 +1139,7 @@ test('SC-10: stale Gate 3 under valid lightweight approval only needs renewed de
   ensureBaseline(ctx, approval);
   const candidateId = captureCandidate(ctx, approval).id;
   writeFileSync(path.join(dir, 'unit.log'), 'ok');
-  recordChecks(ctx, approval, { candidateId, checks: [{ ...control.plan.checks[0], source: 'independent',
+  recordChecks(ctx, approval, { candidateId, checks: [{ ...control.plan.checks[0], source: 'self',
     cwd: f.workspace, exitCode: 0, output: 'unit.log' }] });
   const id = randomUUID(), report = 'reports/round-1-r1.md';
   const review = { candidateId, round: 1, slot: 1, lens: 'logic' };

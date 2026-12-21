@@ -304,6 +304,7 @@ to change it. With `--wait --json`, inspect `status`.
 | --- | --- |
 | `approved` | The exact decision is still valid. The waiting call succeeds. |
 | `revise` | The user returned to discussion. This ID can no longer be approved. |
+| `unavailable` | The view could not prepare the planned tools. The Advisor runs preflight, resolves the blocker and requests a fresh decision. No approval was granted. |
 | `timeout` or `fallback` | No approval. Resume by ID or use the supplied approval command. |
 | `stale` | Check the current inputs and decisions before requesting another approval. |
 

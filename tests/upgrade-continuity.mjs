@@ -128,7 +128,7 @@ test('updating from A to B preserves the live squad and the pending task on A', 
     const ctx = session(id);
     const plan = json(path.join(ctx.dir, 'plan.json'));
     plan.files = ['sample.txt'];
-    plan.checks = [{ id: 'runtime', command: 'node --version' }];
+    plan.checks = [{ id: 'runtime', command: 'node --version', source: 'self' }];
     writeFileSync(path.join(ctx.dir, '01-requirements.md'), 'Isolated assignment');
     writeFileSync(path.join(ctx.dir, '02-design.md'), 'Exercise scope and receipt handling');
     writeFileSync(path.join(ctx.dir, 'plan.json'), JSON.stringify(plan));

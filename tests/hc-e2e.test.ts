@@ -172,7 +172,7 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
   plan.workspace = canonicalWorkspace(cwd);
   plan.roles.builder.model = changedModel;
   plan.files = ['change.ts'];
-  plan.checks = [{ id: 'fixture', command: 'node --version' }];
+  plan.checks = [{ id: 'fixture', command: 'node --version', source: 'self' }];
   writeFileSync(join(session.dir, '01-requirements.md'), 'Dispatch to the alternate worktree.');
   writeFileSync(join(session.dir, '02-design.md'), 'Reuse the Builder running in the approved directory.');
   writeFileSync(join(session.dir, 'plan.json'), JSON.stringify(plan));
@@ -243,6 +243,31 @@ test('M13 real hc: same-core restart repairs stale providers and preserves a liv
   addresses.delete(advisor.address); addresses.delete(recovered.address);
 });
 
+test('real Core worker screen closes on provider exit without opening the input menu', { timeout: 15000 }, async t => {
+  if (process.platform === 'win32' || !resolveExecutable('hc')) return t.skip('Requires a POSIX Core terminal');
+  attempted = true;
+  const screen = new URL('../src/session/worker-screen.js', import.meta.url).href;
+  const interaction = new URL('../src/control/interaction.js', import.meta.url).href;
+  const script = join(scratch, 'observer-exit.mjs');
+  writeFileSync(script, `import { observeScreen } from ${JSON.stringify(screen)};
+    import { MenuInput } from ${JSON.stringify(interaction)};
+    const result = await observeScreen(new MenuInput(), new AbortController().signal, async () => undefined);
+    console.log('RESULT', result, process.stdin.isRaw);
+    setInterval(() => {}, 1000);`);
+  const terminal = await client.runWorker({ name: 'observer-exit', cwd: scratch, env: {}, labels: {},
+    argv: [process.execPath, script] });
+  addresses.add(terminal.address);
+  const deadline = Date.now() + 8000;
+  let text = '';
+  while (Date.now() < deadline && !text.includes('RESULT')) {
+    await delay(80);
+    text = await client.readScreen(terminal.address, AbortSignal.timeout(3000));
+  }
+  assert.match(text, /RESULT closed false/);
+  await client.killAndRemove(terminal.address);
+  addresses.delete(terminal.address);
+});
+
 test('M1/M3 real hc: Advisor continuity is visible before writable, observer, transferred and restarted attachments',
   { timeout: 120000 }, async t => {
     if (process.platform === 'win32') { t.skip('Windows uses the text brief'); return; }
@@ -266,7 +291,7 @@ test('M1/M3 real hc: Advisor continuity is visible before writable, observer, tr
     addresses.add(advisor.address);
     const plan = planTemplate(session);
     plan.files = ['app.ts'];
-    plan.checks = [{ id: 'unit', command: 'npm test' }];
+    plan.checks = [{ id: 'unit', command: 'npm test', source: 'ci' }];
     const files = ['01-requirements.md', '02-design.md', 'plan.json'];
     for (const [index, body] of ['Restore search', 'Test before release', JSON.stringify(plan)].entries()) {
       writeFileSync(join(session.dir, files[index]), body);

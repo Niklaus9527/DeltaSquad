@@ -10,7 +10,9 @@ import { atomicWriteJson, writeGlobalConfig } from '../src/config.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { sha256 } from '../src/shared/hash.js';
 import { isUuid } from '../src/shared/validation.js';
-import { resolveCommand } from '../src/hc.js';
+import { HcClient, resolveCommand } from '../src/hc.js';
+import { serialView } from '../src/serial.js';
+import { repairKey } from '../src/control/repair-key.js';
 import { newRuntime, persistRuntime } from '../src/session/runtime.js';
 import { writerIdentity } from '../src/session/binding.js';
 import { initSession } from '../src/session/store.js';
@@ -18,7 +20,7 @@ import { approvedPlan, confirmApproval, nodeTest, parsePlan, planTemplate, reque
 import { captureCandidate, deliveryStatus, ensureBaseline, recordChecks, reviewBasis } from '../src/control/evidence.js';
 import { testCounts } from '../src/control/executor.js';
 import { captureAndVerify, hasPendingVerification, requestVerification, serviceChecks } from '../src/control/verification.js';
-import { localStatus } from '../src/control/commands.js';
+import { approvalListener, localStatus, waitOnDecision } from '../src/control/commands.js';
 import { localBatchConsent, localTools } from '../src/control/local-checks.js';
 
 function fixture(t: TestContext, contents = '', checks?: Plan['checks'], other?: string) {
@@ -89,7 +91,7 @@ test('only an effective plan decision suggests a fresh assignment UUID without r
 });
 
 const isolated = { id: 'unit', action: nodeTest.action, command: nodeTest.command };
-const external = { id: 'audit', command: 'manual audit' };
+const external = { id: 'audit', command: 'manual audit', source: 'human' as const };
 for (const checks of [[local('build')], [external], [isolated, external], [isolated, { ...external, optional: true }]]) {
   test('candidate --verify rejects ' + checks.map(row => row.id).join('+') + (checks.length > 1 && 'optional' in checks[1] ? ' optional' : ''), async t => {
     const f = fixture(t, '', checks);
@@ -479,7 +481,7 @@ function reviewInput(f: ReturnType<typeof fixture>, candidate = f.candidate) {
 }
 
 test('Reviewer gets candidate scope and Git drift without importing arbitrary session files or rewriting old evidence', t => {
-  const check = { id: 'reported', command: 'external check' };
+  const check = { id: 'reported', command: 'external check', source: 'ci' as const };
   const f = fixture(t, 'initial', [check]);
   writeFileSync(f.source, 'changed');
   writeFileSync(path.join(f.s.workspace, 'outside.cjs'), 'outside');
@@ -521,7 +523,7 @@ test('local plans bind the tool and literal arguments, count policy and executio
 });
 
 test('a reported-only plan never promises a runnable check', async t => {
-  const f = fixture(t, '', [{ id: 'external', command: 'external check' }]);
+  const f = fixture(t, '', [{ id: 'external', command: 'external check', source: 'ci' }]);
   await requestVerification(f.s);
   await f.run();
   const probe = f.read('control/preflight.json');
@@ -529,7 +531,109 @@ test('a reported-only plan never promises a runnable check', async t => {
   assert.match(probe.details, /record-checks/);
 });
 
+test('direct requests with unavailable tools return to the Advisor before any approval prompt', async t => {
+  const f = fixture(t);
+  confirmApproval(f.s, requestApproval(f.s, 1).id);
+  const missing = 'dsq-unavailable-' + randomUUID();
+  const check = { ...local('unit'), command: missing, argv: [missing] };
+  for (const localApproval of ['gate', 'candidate']) {
+    f.write('plan.json', JSON.stringify({ ...f.plan, checks: [check], localApproval }));
+    const until = Date.now() + 30000;
+    const gate = requestApproval(f.s, 2, undefined, until);
+    let prompts = 0;
+    await approvalListener(f.s, () => true, undefined, localBatchConsent())(async () => { prompts++; return 'cancel'; });
+    assert.equal(prompts, 0);
+    const result = await waitOnDecision(f.s, gate, until, 'dsq');
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.fallback, undefined);
+    assert.equal(localStatus(f.s).approvals.pending, undefined);
+  }
+});
+
 if (process.platform !== 'win32') {
+  test('direct local verification cannot renew or run through a pending decision', async t => {
+    const f = fixture(t, '', [local('unit')]);
+    const gate = requestApproval(f.s, 'lightweight', undefined, Date.now() + 30000);
+    confirmApproval(f.s, gate.id);
+    const candidate = captureCandidate(f.s, approvedPlan(f.s));
+    await requestVerification(f.s, candidate.id);
+    requestApproval(f.s, 'lightweight');
+    await serviceChecks(f.s, async () => assert.fail('Unexpected prompt'), f.observer.signal, () => true, undefined, localBatchConsent());
+    const result = f.read('control/verification.json');
+    assert.equal(result.status, 'blocked');
+    assert.match(result.details, /existing approval/);
+    assert.equal(f.read('evidence/index.json').results.length, 0);
+  });
+
+  test('unavailable serial roles return to the Advisor without a manual fallback', async t => {
+    const f = fixture(t, '', [local('unit')]);
+    f.write('plan.json', JSON.stringify({ ...f.plan, execution: 'serial' }));
+    process.env.DELTASQUAD_ROLE = 'advisor';
+    process.env.DELTASQUAD_SESSION_DIR = f.s.dir;
+    const until = Date.now() + 30000;
+    const gate = requestApproval(f.s, 'lightweight', undefined, until, repairKey(f.s).publicKey);
+    const options = { env: process.env, viewerArgv: () => [], dsqCommand: 'dsq' };
+    // The fixture uses custom roles. These cannot start a serial run.
+    const view = serialView(f.s, options, new HcClient(), f.observer.signal, () => true);
+    await approvalListener(f.s, () => true, view.prepare, localBatchConsent())(async () => assert.fail('Unexpected prompt'));
+    assert.equal((await waitOnDecision(f.s, gate, until, 'dsq')).status, 'unavailable');
+    assert.equal(localStatus(f.s).approvals.pending, undefined);
+  });
+
+  test('a legacy report does not prevent probing managed actions on its original decision', async t => {
+    const f = fixture(t, '', [local('unit'), external]);
+    const file = 'control/request-' + f.approval.id + '.json';
+    const saved = f.read(file);
+    const ledger = f.read('control/approvals.json');
+    const { id, command } = external;
+    saved.inputs['plan.json'] = JSON.stringify({ ...f.plan, checks: [local('unit'), { id, command }] });
+    f.write('plan.json', saved.inputs['plan.json']);
+    const bytes = JSON.stringify(saved, null, 2) + '\n';
+    f.write(file, bytes);
+    ledger.history[0].digest = sha256(bytes);
+    f.write('control/approvals.json', JSON.stringify(ledger));
+    assert.equal(approvedPlan(f.s).id, f.approval.id);
+    await requestVerification(f.s);
+    await f.run();
+    assert.equal(f.read('control/preflight.json').status, 'available');
+    assert.throws(() => requestApproval(f.s, 'lightweight'), /Resolve verification access/);
+  });
+
+  test('one Gate 2 grant runs a writing check alongside five reports across an in-scope repair', async t => {
+    const script = "require('node:fs').mkdirSync('target');console.log(JSON.stringify({passed:3,failed:0,skipped:0}))";
+    const reports = ['diff','dev','test','pre','prod'].map(id => ({ id, command: 'inspect ' + id, source: 'self' as const }));
+    const f = fixture(t, script, [local('unit', true), ...reports]);
+    const { s } = f;
+    confirmApproval(s, requestApproval(s, 1).id);
+    const gate = requestApproval(s, 2, undefined, Date.now() + 30000);
+    assert.equal(gate.automaticLocal, true);
+    const consent = localBatchConsent();
+    const preview = consent.preview(s, f.plan, gate.id)!;
+    preview.validate();
+    confirmApproval(s, gate.id);
+    preview.accept();
+    const approval = approvedPlan(s);
+    for (const attempt of [0, 1]) {
+      if (attempt) writeFileSync(f.source, script + '\n// in-scope fix');
+      const candidateId = captureCandidate(s, approval).id;
+      // The file/coordinate channel sends the writer identity. A direct CLI does not.
+      await requestVerification(s, candidateId, false, undefined, attempt ? undefined : writerIdentity(f.runtime));
+      await serviceChecks(s, async () => assert.fail('Second approval'), f.observer.signal, () => true, undefined, consent);
+      assert.equal(f.read('control/verification.json').status, 'passed');
+      assert.equal(existsSync(path.join(s.workspace, 'target')), false);
+      const checks = reports.map(report => {
+        const output = 'logs/' + randomUUID() + '.log';
+        f.write(output, 'inspected ' + report.id);
+        return { ...report, output, cwd: s.workspace, exitCode: 0 };
+      });
+      assert.throws(() => recordChecks(s, approval, { candidateId, checks: [{ ...checks[0], source: 'ci' }] }), /source/);
+      recordChecks(s, approval, { candidateId, checks });
+      assert.deepEqual(deliveryStatus(s, approval).checks.map(c => c.status), Array(6).fill('passed'));
+      assert.equal((await requestVerification(s, candidateId)).status, 'passed');
+    }
+    assert.equal(f.read('evidence/index.json').results.length, 12);
+  });
+
   test('Gate 2 binds out-of-scope inputs and Git state before the first dispatch baseline', async t => {
     const f = fixture(t, 'console.log("unit")', [local('unit')]);
     const s = initSession(f.s.workspace, 'fresh');
@@ -559,7 +663,7 @@ if (process.platform !== 'win32') {
     assert.throws(() => consent.claim(request.id, 'staged', localTools(plan, s.dir)), /Git state/);
   });
 
-  test('a replacement writer renews the effective plan once and retains earlier runs and the repair limit', async t => {
+  for (const transport of ['managed', 'direct']) test(transport + ' replacement writer renews the effective plan once and retains earlier runs and the repair limit', async t => {
     const f = fixture(t, 'console.log("initial")', [local('unit')]);
     const gate = requestApproval(f.s, 'lightweight', undefined, Date.now() + 30000);
     confirmApproval(f.s, gate.id);
@@ -574,7 +678,7 @@ if (process.platform !== 'win32') {
     assert.equal(hasPendingVerification(f.s), false);
     const verify = async () => {
       const candidate = captureCandidate(f.s, approval);
-      await requestVerification(f.s, candidate.id, false, undefined, writerIdentity(f.runtime));
+      await requestVerification(f.s, candidate.id, false, undefined, transport === 'managed' ? writerIdentity(f.runtime) : undefined);
       await serviceChecks(f.s, async panel => {
         assert.match(panel.summary, /Gate lightweight.*example/);
         assert.match(panel.summary, /Renew local execution/);
@@ -667,7 +771,7 @@ if (process.platform !== 'win32') {
   });
 
   test('local preflight separates batch trust from required external reports without exposing PATH', async t => {
-    const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit' }, { id: 'extra', command: 'sample', optional: true }]);
+    const f = fixture(t, '', [local('build'), { id: 'external', command: 'audit', source: 'self' }, { id: 'extra', command: 'sample', optional: true }]);
     await requestVerification(f.s);
     await f.run();
     const { details } = f.read('control/preflight.json');

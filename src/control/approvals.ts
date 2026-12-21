@@ -20,6 +20,7 @@ export const localCheckScope = 'Trusted local code • runs as your account with
 export interface CheckSpec {
   id: string; command: string; optional?: boolean; counts?: boolean;
   action?: typeof nodeTest.action | 'local'; argv?: string[];
+  source?: 'self' | 'independent' | 'ci' | 'human';
 }
 export interface Plan {
   execution?: 'serial';
@@ -89,7 +90,11 @@ function validatedPlan(raw: string) {
   const ids = new Set<string>();
   let managed: CheckSpec['action'];
   for (const check of plan.checks) {
-    fields(check, ['id', 'command', 'optional', 'counts', 'action', 'argv'], 'check');
+    fields(check, ['id', 'command', 'optional', 'counts', 'action', 'argv', 'source'], 'check');
+    if (check.source !== undefined && (check.action !== undefined ||
+      !['self', 'independent', 'ci', 'human'].some(value => value === check.source))) {
+      throw new Error('Only reports may declare a source: self, independent, ci or human');
+    }
     if (!text(check.id) || ids.has(check.id) || !text(check.command)
       || (check.counts !== undefined && typeof check.counts !== 'boolean')
       || (check.optional !== undefined && typeof check.optional !== 'boolean')) {
@@ -132,6 +137,37 @@ export function planBatch(plan: Plan) {
   return plan.review.required && plan.localApproval !== 'candidate' && plan.checks.some(c => c.action === 'local');
 }
 
+// Flag common runners at command boundaries only. Quoted search patterns and
+// prose are evidence descriptions, never arguments or execution permissions.
+const buildRunner = /^(?:mvnw?|gradlew?|npm|npx|pnpm|yarn|cargo|dotnet|make|cmake|pytest|jest|vitest|tsc|javac)(?:\.(?:cmd|exe|bat))?$/i;
+const testRunner = /^(?:node(?:\.exe)?\s+--test|go\s+(?:build|test|install)|python[0-9.]*\s+-m\s+unittest)\b/i;
+function runsBuild(command: string) {
+  let start = true;
+  for (const match of command.matchAll(/[;&|]|(?:[^\s;"'&|]|"[^"]*"|'[^']*')+/g)) {
+    const word = match[0];
+    if (/^[;&|]$/.test(word)) { start = true; continue; }
+    if (!start || /^(?:\w+=|(?:env|command|exec)$)/.test(word)) continue;
+    const name = word.replace(/["']/g, '').split(/[/\\]/).at(-1)!;
+    if (buildRunner.test(name) || testRunner.test(name + command.slice(match.index + word.length))) return true;
+    start = false;
+  }
+  return false;
+}
+
+// Apply only when proposing a new plan. Reopening an older decision must not
+// reinterpret its reports, invalidate its evidence or authorize any execution.
+export function checkReportAccess(plan: Plan) {
+  const unresolved = plan.checks.filter(check => {
+    if (check.action || check.optional) return false;
+    if (!check.source) return true;
+    return check.source === 'self' && (check.counts || runsBuild(check.command));
+  });
+  if (unresolved.length) throw new Error('Resolve verification access before Gate 2 for ' +
+    unresolved.map(c => c.id).join(', ') + '. Use action "local" with literal argv and counts for builds, tests or writes, ' +
+    'then preflight. For reports declare source "self" only for available read-only checks, or an already authorized ' +
+    '"independent", "ci" or "human" source. Never ask for per-command approval.');
+}
+
 type Reference = { id: string; gate: Gate; digest: string };
 type Pending = Reference & { until?: number; start?: string };
 type Decision = Reference & { approvedAt: string };
@@ -140,7 +176,7 @@ interface Ledger {
   workspace: string;
   sessionId: string;
   pending?: Pending;
-  returned?: Reference;
+  returned?: Reference & { unavailable?: true };
   history: Decision[];
   gate1?: string;
   gate2?: string;
@@ -184,7 +220,8 @@ function read(file: string): string {
   if (!bytes.equals(Buffer.from(value)) || !value.trim()) throw new Error(`Missing UTF-8 content: ${file}`);
   return value;
 }
-export function draftPlan(ctx: Context) {
+export function draftPlan(ctx: Context, ref?: Reference) {
+  if (ref) return parsePlan(snapshot(ctx, ref).inputs[manifest]);
   return parsePlan(read(path.join(realpathSync(ctx.dir), manifest)));
 }
 
@@ -423,7 +460,8 @@ function executionTerms(saved: Snapshot, plan: Plan) {
     : 'Local batch · confirm each candidate separately.', localCheckScope);
   if (action === nodeTest.action) lines.push(`Automatic · macOS · ${nodeTest.command}`, nodeTest.scope);
   const reports = plan.checks.filter(check => !check.action && !check.optional);
-  if (reports.length) lines.push('Required reports · ' + reports.map(check => check.id).join(', '));
+  if (reports.length) lines.push('Required reports · ' + reports.map(check =>
+    check.id + (check.source ? ' (' + check.source + ')' : '')).join(', '));
   return lines;
 }
 function preview(ref: Reference, saved: Snapshot): View {
@@ -471,6 +509,7 @@ export function requestApproval(ctx: Context, gate: Gate, delivery?: Delivery, u
   // Record the exact terms shown by this version. Never reinterpret an
   // older approval or a plan approved outside the interactive view.
   const plan: Plan | undefined = (gate === 2 || gate === 'lightweight') ? JSON.parse(inputs[manifest]) : undefined;
+  if (plan) checkReportAccess(plan);
   const saved: Snapshot = { id, gate, requestedAt: new Date().toISOString(), workspace: ctx.workspace,
     start,
     automaticLocal: plan && planBatch(plan) && (until || plan.localApproval === 'gate') ? true : undefined,
@@ -546,11 +585,11 @@ export function setApprovalWait(ctx: Context, id: string, until?: number) {
   return state.returned?.id === id ? state.returned : state.history.find(item => item.id === id);
 }
 
-export function returnForDiscussion(ctx: Context, id: string, digest: string, delivery?: Delivery) {
+export function returnForDiscussion(ctx: Context, id: string, digest: string, delivery?: Delivery, reason?: 'unavailable') {
   const state = ledger(ctx);
   const request = currentRequest(ctx, state, id, delivery);
   if (request.approved || request.digest !== digest) throw new Error('Approval request changed after preview');
-  state.returned = { id, gate: request.gate, digest };
+  state.returned = { id, gate: request.gate, digest, unavailable: reason === 'unavailable' ? true : undefined };
   delete state.pending;
   atomicWriteJson(indexPath(ctx), state);
 }
@@ -565,7 +604,7 @@ export function approvalOutcome(ctx: Context, ref: Reference, evaluate: () => De
     catch { return 'stale'; }
     return state.pending?.until ? 'timeout' : 'fallback';
   }
-  if (matches(state.returned)) return 'revise';
+  if (matches(state.returned)) return state.returned?.unavailable ? 'unavailable' : 'revise';
   const key = ref.gate === 1 ? 'gate1' : ref.gate === 3 ? 'gate3' : 'gate2';
   if (state[key] !== ref.id || !state.history.some(matches)) return 'stale';
   const status = inspectApprovals(ctx, () => ref.gate === 3 ? evaluate() : undefined).approvals;

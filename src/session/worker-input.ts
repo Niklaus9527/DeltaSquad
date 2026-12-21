@@ -1,9 +1,10 @@
 import { MenuInput, requireHuman, showContinuityPanel, workerInputMenu } from '../control/interaction.js';
-import { getView, renameView, type HcClient } from '../hc.js';
+import { getView, renameView, type HcClient, type ViewerAttach } from '../hc.js';
 import { readRuntime, sameExecution, withSessionState } from './binding.js';
-import { persistRuntime, providerKey, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
+import { matchesProvider, persistRuntime, providerKey, updateRuntime, verifyProvider, workerInputActive } from './runtime.js';
 import { currentView } from './views.js';
-import { appendEvent } from './store.js';
+import { observeGrid, observeScreen } from './worker-screen.js';
+import { appendEvent, isLive } from './store.js';
 import type { Runtime, Session, StoredView } from './types.js';
 
 // A worker can have observers in several frontends. Only the original pane
@@ -69,15 +70,34 @@ export function workerTabHint(session: Session, id: string) {
 }
 
 export async function observeWorker(session: Session, id: string, original: Runtime, hc: HcClient,
-  signal: AbortSignal, observe: (signal: AbortSignal) => Promise<number>) {
+  signal: AbortSignal, observe: ViewerAttach) {
   try { requireHuman(); } catch { return observe(signal); }
   if (process.platform === 'win32') return observe(signal);
   const input = new MenuInput();
   const target = original.views[id];
   const key = providerKey(target.role, target.slot);
   const { instance } = target.provider;
+  const watch = async () => {
+    const verify = () => verifyProvider(session, hc, original, key, target.provider, true);
+    const provider = await verify();
+    if (!isLive(provider)) return 'closed';
+    const code = await observeGrid(provider, signal, observe);
+    if (code !== 'reflow') {
+      if (code || signal.aborted) return code;
+      return isLive(await verify()) ? 0 : 'closed';
+    }
+    return observeScreen(input, signal, async stop => {
+      const text = await hc.readScreen(provider.address, stop);
+      // read has no identity fields. Discard the frame on address reuse.
+      if (stop.aborted) return;
+      const current = await hc.getTerminal(provider.address, stop);
+      if (!matchesProvider(session, original, key, target.provider, current) || !isLive(current)) return;
+      return text;
+    });
+  };
   for (;;) {
-    const code = await observe(signal);
+    const code = await watch();
+    if (code === 'closed') return 0;
     if (code || signal.aborted) return code;
     const snapshot = readRuntime(session);
     const view = snapshot?.views[id];

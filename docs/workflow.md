@@ -79,6 +79,15 @@ the squad will verify each case. Agree on who can run each check and what
 access it needs. The Advisor can [preflight the checks](#record-checks-for-the-current-candidate)
 without running project code. Resolve gaps before approving.
 
+For example, an offline Maven test may still write to `target/`. Include
+that test in the trusted local batch at the first Gate 2. Verify that the
+selected JDK, dependencies and test summary work with the fresh home and
+filtered environment. A project runner can emit the required final JSON
+counts. Keep a diff audit and other accessible read-only checks as reports.
+The Advisor requests the batch through the writable view and collects
+the reports for the same candidate. This works across CLI adapters without
+giving the agent a general shell grant.
+
 | Case | Expected behavior |
 | --- | --- |
 | Keyword and category selected | Only rows matching both appear. |
@@ -238,7 +247,10 @@ or alongside either mode.
 
 1. Keep the writable Advisor view open. Before Gate 2 the Advisor
    checks whether the planned tools are available without running project
-   code. The checks themselves can still fail.
+   code. If a direct CLI request reaches the view with an unavailable tool,
+   the view returns `unavailable` to the Advisor before prompting. The
+   Advisor runs preflight and corrects the plan. The checks themselves
+   can still fail.
 2. After the Builder finishes, the Advisor [captures the revision](cli.md#verify-and-accept-a-candidate)
    **before running checks** and uses its ID for verification.
 3. DeltaSquad records each result and its log digest. Review can begin once
@@ -263,8 +275,9 @@ one run per revision, up to the initial run and three repairs. A different
 tool, changed approval, Git drift or changes to copied inputs outside
 the plan invalidate that permission, even before first dispatch. An explicit
 retry needs a new decision. After reconnecting or approving separately,
-the managed view can reopen the plan's execution terms once for its
-remaining runs. It keeps the approval ID and prior results. To opt into
+the new writable view can reopen the interactive plan's execution terms
+once for its remaining runs, including for direct `dsq verify` requests.
+It keeps the approval ID and prior results. To opt into
 per-candidate approval, specify `"localApproval": "candidate"`. Plans without
 independent review also retain per-candidate confirmation.
 
@@ -303,11 +316,19 @@ to host execution.
 
 ### Reported checks
 
-For a separate authorized executor, omit `action` and `argv` from that check.
-For example, replace the sample batch with
-`{ "id": "unit", "command": "npm test", "counts": true }` in the checks array
-before approving the plan. Verify the source and tested revision yourself.
-DeltaSquad cannot authenticate the author of imported results.
+For a report, omit `action` and `argv`. New plans must declare the evidence
+`source` for every mandatory report.
+Use `self` only for inspections the Advisor can already perform read-only.
+Use `independent`, `ci` or `human` for a separate authorized executor.
+For example, a test run by CI can use
+`{ "id": "unit", "command": "npm test", "counts": true, "source": "ci" }`.
+Before creating a new Gate 2 or lightweight request, DSQ flags mandatory
+counted tests and common build commands without a separate executor.
+Use a managed action for local execution. The command check is a planning
+aid and cannot infer the permissions of arbitrary scripts. DSQ never executes
+reported command strings. It checks a declared source on import but cannot
+authenticate the author. Review the tested revision at Gate 3.
+Existing decisions keep their original terms.
 
 <details>
 <summary>Inspect a candidate, the check manifest and saved logs</summary>
@@ -344,7 +365,7 @@ path with the actual results.
       "id": "unit",
       "command": "npm test",
       "cwd": "/work/shop",
-      "source": "human",
+      "source": "ci",
       "exitCode": 0,
       "passed": 12,
       "failed": 0,

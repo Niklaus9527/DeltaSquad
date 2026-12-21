@@ -195,7 +195,7 @@ function approve(directory) {
   for (const [filename, text] of Object.entries(docs)) writeFileSync(path.join(dest, filename), text);
   const ctx = { ...JSON.parse(readFileSync(path.join(dest, 'session.json'), 'utf8')), dir: dest };
   const plan = { ...approvals.planTemplate(ctx), files: ['slot-1.txt', 'slot-2.txt'],
-    checks: [{ id: 'runtime', command: 'node --version' }] };
+    checks: [{ id: 'runtime', command: 'node --version', source: 'independent' }] };
   if (process.platform === 'darwin') {
     execute('git', ['init', '--quiet', directory]);
     writeFileSync(path.join(directory, 'example.test.cjs'), "require('node:test')('sample', () => {})");
@@ -240,6 +240,7 @@ async function testWorkerInput(target, provider) {
     '--session', 'login', '--role', 'builder', '--slot', '1', '--timeout', '60'],
   { env, shell: false, timeout: 75000 }).catch(error => ({ error }));
   await waitUntil(() => screen().includes('WAITING FOR TEST MARKER'), 'Worker awaiting test input');
+  assert.equal(screen().split('处理构建任务').length, 2, 'One intact CJK status row after repeated repaints');
   assert.match(dsq(directory, ['status', 'login']), /activity blocked.*input options/);
   const tabHas = text => guiRows(target.space).some(row => row.terminal === terminal && row.label.includes(text));
   if (gui) await waitUntil(() => tabHas('Builder 1 · Ctrl+\\ input · Blocked'), 'GUI worker input hint');
@@ -259,9 +260,10 @@ async function testWorkerInput(target, provider) {
   if (gui) {
     const other = Object.values(before.views).find(view => view.frontend.kind === 'tui'
       && view.provider.instance === provider.instance && !view.closed).view;
+    const otherScreen = () => execute('herdr', ['--session', name, 'pane', 'read', other.pane, '--source', 'visible', '--raw']);
+    await waitUntil(() => otherScreen().split('处理构建任务').length === 2, 'Intact CJK in the second observer during takeover');
     tui(['pane', 'send-keys', other.pane, 'ctrl+\\']);
-    await waitUntil(() => execute('herdr', ['--session', name, 'pane', 'read', other.pane, '--source', 'visible', '--raw'])
-      .includes('already has input'), 'Concurrent observer sees the current owner');
+    await waitUntil(() => otherScreen().includes('already has input'), 'Concurrent observer sees the current owner');
     assert.equal(owner().view, key);
     await new Promise(resolve => setTimeout(resolve, 350));
     tui(['pane', 'send-keys', other.pane, 'enter']);
@@ -354,6 +356,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       pending = undefined;
     } else if (task.assignment_id && snapshot(task.handoff).includes('QA_INPUT')) {
       pending = task;
+      for (let paint = 0; paint < 6; paint++) process.stdout.write('\\r\\x1b[2K处理构建任务 ' + paint);
+      console.log();
       console.log('WAITING FOR TEST MARKER');
       status('blocked');
       const timer = setInterval(() => {

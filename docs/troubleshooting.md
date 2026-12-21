@@ -149,6 +149,13 @@ on reattachment, even if the current drafts have invalidated it.
 
 ## A worker is waiting or a slot is busy
 
+On macOS and Linux, a read-only worker pane with a different size from the
+worker terminal shows refreshed plain text. It wraps long lines to the pane,
+keeps the latest rows visible and leaves the worker's dimensions unchanged.
+Colors and scrollback are unavailable in this mode. To inspect history, use
+`hc read --lines 80 <address>` on the same Core. During an assignment,
+`Ctrl+\` still opens the input menu.
+
 Use `dsq worker list --session feature-search` to locate the role and slot.
 Prewarming loads a role contract and waits for the Advisor to dispatch work. Check
 the [handoff requirements](workflow.md) before starting more workers.

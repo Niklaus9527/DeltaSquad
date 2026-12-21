@@ -250,6 +250,7 @@ function validateCheck(item: Check, definition: Plan['checks'][number], workspac
   if (!!definition.action !== managed || (item.source === 'dsq') !== managed) {
     throw new Error('Managed checks can only be recorded by the approved verifier');
   }
+  if (definition.source && definition.source !== item.source) throw new Error('Check source differs from the approved plan');
   if (definition.command !== item.command || !text(item.cwd)
     || (!path.isAbsolute(item.cwd) && !path.win32.isAbsolute(item.cwd))
     || !['self', 'independent', 'ci', 'human', 'dsq'].includes(item.source) || !text(item.output)
@@ -472,7 +473,7 @@ function checkResults(ctx: Context, state: Ledger, plan: Pick<Plan, 'checks' | '
     if (!result) return { id: definition.id, command: definition.command,
       status: state.results.some(check => check.id === definition.id) ? 'stale' : 'missing' };
     const managed = result.source === 'dsq';
-    const status = managed !== !!definition.action ? 'invalid source'
+    const status = managed !== !!definition.action || (definition.source && definition.source !== result.source) ? 'invalid source'
       : managed && (result.run?.revision !== revision || result.run?.logDigest !== result.digest) ? 'invalid execution'
       : definition.action === 'local' && (!batch || result.run?.local?.batch !== batch) ? 'stale'
       : !managed && !external(result) && !localDirectory(plan.workspace, result.cwd) ? 'cwd changed'

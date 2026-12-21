@@ -157,6 +157,20 @@ test('a resumed serial decision can request one fresh start only before any exec
   assert.equal(pendingApproval(s), undefined);
 });
 
+test('serial preparation checks the frozen role selection even if the draft changes', { skip: process.platform === 'win32' }, async t => {
+  const { s, plan, env, write, key } = fixture(t);
+  const original = JSON.stringify(plan);
+  plan.roles.builder.model = 'override';
+  write('plan.json', JSON.stringify(plan));
+  const request = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, key.publicKey);
+  write('plan.json', original);
+  const options = { env, viewerArgv: () => [], dsqCommand: 'dsq' };
+  const view = serialView(s, options, new HcClient(env), new AbortController().signal, () => true);
+  await assert.rejects(view.prepare(request.id), /built-in session role selections/);
+  assert.deepEqual(readAssignments(s), []);
+  assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+});
+
 test('serial launch is pinned outside the worktree and rejects overrides', { skip: process.platform === 'win32' }, t => {
   const { s, plan, env, executable, project } = fixture(t);
   const pin = serialTools(s, plan)!;

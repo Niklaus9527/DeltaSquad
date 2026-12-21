@@ -103,7 +103,7 @@ export async function execSafe(bin: string, args: string[], opts: ProcessOptions
   try {
     return await new Promise(resolve => {
       execFile(command.bin, command.args, {
-        cwd: opts.cwd, env: opts.env, shell: false,
+        cwd: opts.cwd, env: opts.env, shell: false, signal: opts.signal,
         timeout: opts.timeout ?? 20000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8'
       }, (error, stdout, stderr) => {
         // Node builds error.message from the entire command, including argv.
@@ -261,8 +261,8 @@ export class HcClient {
   async checkHc(): Promise<boolean> {
     return (await execSafe('hc', ['--version'], { env: this.env })).ok;
   }
-  private async call(args: string[], address?: string): Promise<unknown> {
-    const result = await execSafe('hc', args, { env: this.env });
+  private async call(args: string[], address?: string, signal?: AbortSignal): Promise<unknown> {
+    const result = await execSafe('hc', args, { env: this.env, signal });
     if (!result.ok) {
       if (address !== undefined) errorKinds([result.stderr, result.stdout], address);
       throw new HcError(args[0], result);
@@ -270,8 +270,8 @@ export class HcClient {
     try { return JSON.parse(result.stdout); }
     catch { throw new HcResponseError(args[0]); }
   }
-  async getTerminal(address: string): Promise<Terminal> {
-    return terminal(await this.call(['get', '--json', address], address), address);
+  async getTerminal(address: string, signal?: AbortSignal): Promise<Terminal> {
+    return terminal(await this.call(['get', '--json', address], address, signal), address);
   }
   async listTerminals(filters: Record<string, string> = {}, includeAll = false,
     options: { confirmAbsence?: boolean; canExclude?: (current: Terminal, listed: Terminal) => boolean } = {}): Promise<Terminal[]> {
@@ -346,8 +346,8 @@ process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
     const started = terminal(raw);
     return this.getTerminal(started.address);
   }
-  async coreIdentity(): Promise<CoreIdentity> {
-    const status = await this.call(['server', 'status', '--json']) as { core?: { id?: string }; pid?: number };
+  async coreIdentity(signal?: AbortSignal): Promise<CoreIdentity> {
+    const status = await this.call(['server', 'status', '--json'], undefined, signal) as { core?: { id?: string }; pid?: number };
     if (typeof status.core?.id !== 'string' || !status.core.id || !Number.isInteger(status.pid) || status.pid! <= 0) throw new Error('Core identity is unavailable');
     return { id: status.core.id, pid: status.pid! };
   }
@@ -367,6 +367,15 @@ process.exit(result.status ?? 1);`, JSON.stringify(childEnv), '--', ...argv]
     const result = await execSafe('hc', ['read', '--lines', '1000', address], { env: this.env });
     if (!result.ok) throw new HcError('read', result);
     return result.stdout;
+  }
+  async readScreen(address: string, signal: AbortSignal): Promise<string> {
+    const result = await execSafe('hc', ['read', '--json', '--lines', '0', address],
+      { env: this.env, signal, timeout: 3000 });
+    if (!result.ok) throw new HcError('read', result);
+    let frame: unknown;
+    try { frame = JSON.parse(result.stdout); } catch { throw new HcResponseError('read'); }
+    if (!isObject(frame) || typeof frame.text !== 'string') throw new HcResponseError('read');
+    return frame.text;
   }
   async attach(address: string, observe = true, signal?: AbortSignal): Promise<number> {
     return spawnInteractive('hc', ['attach', ...(observe ? ['--observe'] : []), address], { env: this.env, signal });
@@ -620,10 +629,12 @@ export async function closeView(view: ViewRecord, env = process.env): Promise<vo
   else if (view.managed) await frontendCall(view.context, ['pane', 'close', view.pane], env);
   else await frontendCall(view.context, ['pane', 'release-agent', view.pane, '--source', view.marker, '--agent', 'dsq'], env);
 }
+export type ViewerAttach = (signal: AbortSignal, onTerminal?: (terminal: Terminal) => void) => Promise<number>;
+
 // One report source spans the recovery panel, attachment and any temporary
 // detach for a human decision. Only the outer viewer releases that source.
 export async function startViewerReporting(target: ViewerTarget, frontend: Frontend | undefined,
-  use: (controller: AbortController, attach: (signal: AbortSignal) => Promise<number>) => Promise<number>,
+  use: (controller: AbortController, attach: ViewerAttach) => Promise<number>,
   observe = true, guiStatus?: (state: string) => void): Promise<number> {
   const controller = new AbortController();
   const hc = new HcClient();
@@ -635,26 +646,30 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
   let previous = '';
   let failed = false;
   let active = true;
-  const verify = async () => {
+  const heartbeat = new AbortController();
+  const verify = async (signal?: AbortSignal) => {
     let terminal: Terminal;
     try {
-      terminal = await hc.getTerminal(target.address);
+      terminal = await hc.getTerminal(target.address, signal);
     } catch (error) {
       // Retry one transport outage against the same Core. Mixed output,
       // malformed replies and identity failures must never trigger a retry.
-      if (!(error instanceof HcError)) throw error;
+      if (signal?.aborted || !(error instanceof HcError)) throw error;
       const { stderr, stdout } = error.result;
       const streams = [stderr, stdout].filter(s => s.trim());
       if (streams.length !== 1 || errorKinds(streams, target.address)[0] !== 'unavailable') throw error;
-      if ((await hc.coreIdentity()).id !== targetCore) throw new Error('Viewer core identity changed');
-      terminal = await hc.getTerminal(target.address);
+      if ((await hc.coreIdentity(signal)).id !== targetCore) throw new Error('Viewer core identity changed');
+      terminal = await hc.getTerminal(target.address, signal);
     }
     if (terminal.labels.ds_instance !== target.instance) throw new Error('Viewer provider instance mismatch');
     return terminal;
   };
+  let onTerminal: ((terminal: Terminal) => void) | undefined;
   const report = async () => {
-    const terminal = await verify();
+    const terminal = await verify(heartbeat.signal);
     if (!active) return;
+    // A second frontend can resize the provider without changing its status.
+    onTerminal?.(terminal);
     const state = needsFolderTrust(terminal) ? 'blocked' : terminal.status || 'unknown';
     if (context?.kind !== 'tui') guiStatus?.(state);
     if (state === previous) return;
@@ -674,10 +689,14 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
   };
   let reporting: Promise<void> | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
-  const attach = async (signal: AbortSignal) => {
+  const attach: ViewerAttach = async (signal, observeTerminal) => {
     if (signal.aborted || controller.signal.aborted) return 0;
-    await verify();
-    return hc.attach(target.address, target.observe ?? observe, AbortSignal.any([signal, controller.signal]));
+    const terminal = await verify();
+    observeTerminal?.(terminal);
+    onTerminal = observeTerminal;
+    try {
+      return await hc.attach(target.address, target.observe ?? observe, AbortSignal.any([signal, controller.signal]));
+    } finally { onTerminal = undefined; }
   };
   try {
     await report();
@@ -695,6 +714,7 @@ export async function startViewerReporting(target: ViewerTarget, frontend: Front
   } finally {
     active = false;
     clearInterval(timer);
+    heartbeat.abort();
     await reporting;
     if (context?.kind === 'gui') process.stdout.write('\x1b]7501;state=clear\x1b\\');
     if (context?.kind === 'tui' && seq) await frontendCall(context, ['pane', 'release-agent', context.caller,

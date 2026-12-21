@@ -9,7 +9,7 @@ import { advisorInput, processExists, readRuntime, writerIdentity } from '../ses
 import { loadSession, recordDiagnostic, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { isUuid } from '../shared/validation.js';
-import { approvedPlan, draftPlan, nodeTest, pendingApproval, planBatch, planSummary, previewApproval } from './approvals.js';
+import { approvedPlan, checkReportAccess, draftPlan, nodeTest, pendingApproval, planBatch, planSummary, previewApproval } from './approvals.js';
 import { localPath } from './candidate.js';
 import { repairLimit } from './decisions.js';
 import { captureCandidate, deliveryStatus, readProgress, verificationTarget, recordManagedCheck, type ManagedCheck } from './evidence.js';
@@ -161,6 +161,9 @@ export async function requestVerification(s: Session, candidate?: string, retry 
 }
 
 export async function checkEnvironment(s: Session, plan: ReturnType<typeof draftPlan>) {
+  // An effective legacy decision still binds the exact drafts. Probing its
+  // managed checks must not require changing previously approved reports.
+  try { approvedPlan(s); } catch { checkReportAccess(plan); }
   if (!plan.checks.some(c => c.action)) throw new Error('No automatic checks. Use record-checks for reported evidence.');
   const tools = plan.checks.some(c => c.action === 'local') ? localTools(plan, s.dir) : undefined;
   const capabilities = tools ? { workspace: tools.workspace, scope: tools.scope, actions: tools.actions,
@@ -196,7 +199,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     const current = read(s, probe);
     return current?.id === id && current.status === 'running' && current.owner === process.pid && current.candidate === candidate;
   };
-  const valid = () => active() && ownsRequest() && (!request.writer || !pendingApproval(s));
+  const awaitingDecision = () => (candidate !== undefined || !!request.writer) && !!pendingApproval(s);
+  const valid = () => active() && ownsRequest() && !awaitingDecision();
   const finish = (status: string, details?: unknown) => {
     if (!ownsRequest()) return;
     atomicWriteJson(file(s, probe), { ...request, status, details });
@@ -204,7 +208,8 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
       durationMs: started === undefined ? undefined : Math.round(performance.now() - started) });
   };
   try {
-    if (!valid()) throw new Error('Verification owner or request changed');
+    if (!active() || !ownsRequest()) throw new Error('Verification owner or request changed');
+    if (awaitingDecision()) throw new Error('Inspect the existing approval before verifying.');
     if (candidate === undefined) {
       const plan = draftPlan(s);
       if (plan.execution && !checkSerial?.(s, plan)) throw new Error('Serial execution unavailable');
@@ -217,12 +222,14 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     }
     const tools = actions[0].action === 'local' ? localTools(approval.plan, s.dir, captured) : undefined;
     const batch = tools && planBatch(approval.plan);
-    const eligible = batch && !request.retry && !approval.accepted && !pendingApproval(s);
-    if (batch && request.writer && !eligible) throw new Error('The plan is no longer active. Inspect the approval before verifying.');
+    if ((tools && approval.accepted) || (batch && request.writer && request.retry)) {
+      throw new Error('The plan is no longer active. Inspect the approval before verifying.');
+    }
+    const eligible = batch && !request.retry;
     let authorized = !!(eligible && tools && consent?.claim(approval.id, captured.revision, tools));
     // A new writer cannot inherit a prior view's grant. Reopen only the
     // execution terms of the effective plan, preserving its ID and run limit.
-    const plan = eligible && request.writer && !authorized ? previewApproval(s, approval.id) : undefined;
+    const plan = eligible && !authorized ? previewApproval(s, approval.id) : undefined;
     const renew = plan?.automaticLocal && consent && !consent.has(approval.id)
       && !localRevisions.includes(captured.revision) && localRevisions.length <= repairLimit
       ? consent.preview(s, approval.plan, approval.id, captured) : undefined;
@@ -267,7 +274,7 @@ export async function serviceChecks(s: Session, ask: Ask, signal: AbortSignal, o
     }
     const recheck = (current: Session) => {
       const fresh = target(current, candidate, request.combined);
-      if (approval.id !== fresh.approval.id || !valid() || (authorized && (fresh.approval.accepted || pendingApproval(current)))) {
+      if (approval.id !== fresh.approval.id || !valid() || (tools && fresh.approval.accepted)) {
         throw new Error('Approval, owner or request changed');
       }
       return fresh;

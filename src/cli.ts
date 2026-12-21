@@ -5,7 +5,7 @@ import * as p from '@clack/prompts';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import { isWorkerRole, roleIds, squadRoles, type RoleConfig, type RoleId, type WorkerRole } from './config.js';
-import { HcClient, HcError, HcResponseError, needsFolderTrust, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerTarget } from './hc.js';
+import { HcClient, HcError, HcResponseError, needsFolderTrust, redactDiagnosticsText, startViewerReporting, type Frontend, type Terminal, type ViewerAttach, type ViewerTarget } from './hc.js';
 import { inspectProvider } from './session/runtime.js';
 import { hasWorkerView, observeWorker, workerTabHint } from './session/worker-input.js';
 import { readRuntime, withinSession, type Binding } from './session/binding.js';
@@ -43,7 +43,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.13.2');
+  .version('0.13.3');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -124,7 +124,7 @@ async function probeLiveRoles(session: Session, inspectViews = false) {
 }
 
 async function attachment(session: Session, id: string, address: string, observe: boolean,
-  run: (signal: AbortSignal) => Promise<number>, controller = new AbortController()): Promise<number> {
+  run: ViewerAttach, controller = new AbortController()): Promise<number> {
   const sessionDir = session.dir;
   const expected = readRuntime(session);
   if (!expected) throw new Error('Missing view session');
