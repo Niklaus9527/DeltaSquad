@@ -1240,7 +1240,7 @@ test('concurrent dead-generation recovery preserves new participants and launche
       child.stdout.on('data', chunk => { stdout += chunk; });
       child.stderr.on('data', chunk => { stderr += chunk; });
       child.on('error', reject);
-      child.on('exit', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(stderr)));
+      child.once('close', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(stderr)));
     })));
     const addresses = results.map(result => {
       if (result.status === 'rejected') throw result.reason;
@@ -1302,7 +1302,7 @@ test('one pending view binding grants exactly one real child process the writer 
       child.stdout.on('data', chunk => { stdout += chunk; });
       child.stderr.on('data', chunk => { stderr += chunk; });
       child.on('error', reject);
-      child.on('exit', code => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
+      child.once('close', code => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(stderr)));
     })));
     assert.deepEqual(results.map(result => result.observe).sort(), [false, true]);
     const stored = JSON.parse(readFileSync(runtimeFile, 'utf8'));
@@ -1329,21 +1329,29 @@ test('explicit writer transfer waits for the old process to release its revoked 
     `;
     const child = spawn(process.execPath, ['--input-type=module', '-e', script, module, f.session.workspace, f.session.sessionId], { env: f.options.env, shell: false });
     let output = '', errors = '';
+    // On Windows, exit can precede the last stdout chunk. Wait for both
+    // pipes to close before checking RELEASED or removing the fixture.
+    const closed = new Promise<number | null>(resolve => child.once('close', resolve));
     const ready = new Promise<void>((resolve, reject) => {
       child.stdout.on('data', chunk => { output += chunk; if (output.includes('READY ')) resolve(); });
       child.stderr.on('data', chunk => { errors += chunk; });
-      child.on('error', reject);
+      child.once('error', reject);
+      child.once('close', code => {
+        if (!output.includes('READY ')) reject(new Error(`Writer closed before READY (${code}): ${errors}`));
+      });
     });
-    const exited = new Promise<number | null>(resolve => child.on('exit', resolve));
     try {
       await ready;
       const lease = await claimSessionWriter(f.session, f.hc, randomUUID(), true);
       assert.equal(lease.observe, false);
-      assert.equal(await exited, 0, errors);
+      assert.equal(await closed, 0, errors);
       assert.match(output, /RELEASED/);
       assert.equal((await listRuntime(f.session, f.hc))?.writer?.id, lease.id);
       await releaseSessionWriter(f.session, lease.id, f.hc);
-    } finally { if (child.exitCode === null) child.kill(); }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+    }
   } finally { f.cleanup(); }
 });
 
