@@ -8,18 +8,21 @@ import { localStatus, type Status } from './status.js';
 import { loadSession, appendEvent, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
 import { serialStarted } from '../serial.js';
+import { remainingFindingSources } from '../core/progress.js';
+import { isModelFingerprint, modelFingerprint } from '../shared/hash.js';
 import { escapeTerminalText as clean, isUuid } from '../shared/validation.js';
 import {
-  approvalOutcome, approvedPlan, confirmApproval, draftPlan, expiredStart, pendingApproval, planSummary,
-  previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type Gate,
+  approvalOutcome, approvedPlan, compactLine, confirmApproval, deliveryExcerpt, draftPlan, expiredStart, pendingApproval, planSummary,
+  previewApproval, requestApproval, returnForDiscussion, setApprovalWait, type Gate, type Plan,
 } from './approvals.js';
 import { requireHuman, type Ask } from './interaction.js';
+import type { Finding } from './decisions.js';
 import { captureAndVerify } from './verification.js';
 import { repairKey } from './repair-key.js';
 import { localTools, type BatchConsent } from './local-checks.js';
 import { preflight } from './node-test.js';
 import { localPath } from './candidate.js';
-import { acknowledgeRetrospective, captureCandidate, deliveryStatus, recordChecks, retrospectiveRequest } from './evidence.js';
+import { acknowledgeRetrospective, captureCandidate, deliveryStatus, readAssignments, recordChecks, retrospectiveRequest } from './evidence.js';
 
 type Target = { session: string; dir?: string };
 const current = (options: Target) => loadSession(path.resolve(options.dir || process.cwd()), options.session);
@@ -29,10 +32,16 @@ const delivery = (s: Session) => deliveryStatus(s, approvedPlan(s));
 function locked<T>(options: Target, action: (s: Session) => T) {
   return withCurrentSession(current(options), action);
 }
-async function consent(summary: string) {
+async function consent(summary: string, details?: string) {
   const prompt = createInterface({ input: process.stdin, output: process.stdout });
   try {
     console.log(clean(summary));
+    if (details) {
+      const choice = (await prompt.question('Type APPROVE to accept or DETAILS to inspect the frozen request: ')).trim();
+      if (choice === 'APPROVE') return;
+      if (choice !== 'DETAILS') throw new Error('Cancelled. No decision recorded.');
+      console.log(clean(details));
+    }
     if ((await prompt.question('Type APPROVE to confirm this exact decision: ')).trim() !== 'APPROVE') {
       throw new Error('Cancelled. No decision recorded.');
     }
@@ -59,24 +68,110 @@ function forGate3(s: Session) {
   return pendingApproval(s)?.gate === 3 ? delivery(s) : undefined;
 }
 
-function deliverySummary(session: Session, evidence: ReturnType<typeof delivery>) {
+function modelNotice(session: Session, plan: Plan, reviews: ReturnType<typeof delivery>['reports']) {
+  const tasks = readAssignments(session);
+  const empty = modelFingerprint('');
+  const recorded = (value?: string) => typeof value === 'string' && isModelFingerprint(value)
+    && value !== empty ? value : undefined;
+  // Candidate capture retains completed Builders across plan approvals in this worktree.
+  const builders = tasks.filter(task => task.role === 'builder' && task.state === 'completed' && task.workspace === plan.workspace)
+    .map(task => recorded(task.provider?.model));
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const reviewers = new Set(reviews.map(row => {
+    const task = byId.get(row.assignmentId);
+    if (task?.role === 'reviewer' && task.state === 'completed' && task.candidateId === row.candidateId) {
+      return recorded(task.provider?.model);
+    }
+  }));
+  if (builders.some(model => model && reviewers.has(model))) {
+    return 'Recorded selections use the same model. Check for shared blind spots.';
+  }
+  if (builders.length && builders.every(Boolean) && !reviewers.has(undefined)) {
+    return 'Recorded Builder and Reviewer model selections differ.';
+  }
+  const { builder, reviewer } = plan.roles;
+  if (!builders.length && builder.model && builder.model === reviewer.model) {
+    return 'Planned same model · check for shared blind spots. Actual models unverified.';
+  }
+  if (reviewers.has(undefined) && reviewer.model && builders.includes(modelFingerprint(reviewer.model))) {
+    return 'Builder and planned Reviewer use the same model. Actual match unverified.';
+  }
+  return 'Builder and Reviewer model selections unverified.';
+}
+
+function deliverySummary(session: Session, preview: ReturnType<typeof previewApproval>, evidence: ReturnType<typeof delivery>,
+  risks: readonly Finding[]) {
   const { checks, reports, changed } = evidence;
+  const { plan, requirements } = approvedPlan(session);
   const reviews = reports.filter(report => report.status === 'verified');
-  const latest = new Map(reviews.flatMap(row => row.findings.map(item => [item.id, item] as const)));
-  const risks = [...latest.values()].filter(item => item.status !== 'resolved');
-  const omitted = checks.filter(check => check.status !== 'passed').map(check => check.id);
-  const automated = checks.filter(check => 'source' in check && check.source === 'dsq').length;
+  const sources = new Set<string>();
+  const omitted: string[] = [];
+  let passed = 0, failed = 0, skipped = 0, unknown = 0;
+  for (const check of checks) {
+    if (!('source' in check)) {
+      omitted.push(check.id);
+      unknown++;
+      continue;
+    }
+    sources.add(check.source !== 'dsq' ? 'reported by ' + check.source
+      : check.run?.local ? 'DSQ local user (no sandbox)' : 'DSQ sandbox copy');
+    if (check.status !== 'passed' || check.skipped) omitted.push(check.id + (check.reason ? ' · ' + check.reason : ''));
+    if (check.passed === undefined || check.failed === undefined || check.skipped === undefined) unknown++;
+    else {
+      passed += check.passed;
+      failed += check.failed;
+      skipped += check.skipped;
+    }
+  }
+  const totals = passed + ' passed, ' + failed + ' failed, ' + skipped + ' skipped';
+  const counts = !checks.length || unknown === checks.length ? 'unknown'
+    : unknown ? totals + ' (known only) · unknown for ' + unknown + ' checks' : totals;
+  const bound = reviews.filter(row => row.evidence).length;
+  const lenses = [...new Set(reviews.map(row => row.lens))];
+  // At 80×24 the writable menu has 16 rows. Allow two rows each for the
+  // excerpt, check sources, counts and risks, and one for each other line.
   return [
-    `Gate 3 · ${session.sessionId} · ${evidence.workspace}`,
-    approvedPlan(session).requirements.replace(/\s+/g, ' ').slice(0, 180),
-    `Changes · ${changed.length} files · ${changed.join(', ').slice(0, 160)}`,
-    `Checks · ${checks.length - omitted.length}/${checks.length} passed · ${automated} run by DSQ · others reported`,
-    `Not covered · ${omitted.join(', ') || 'no listed checks omitted'}`,
-    `Review · ${reviews.map(row => row.lens).join(', ') || 'none'}`,
-    ...(reviews.some(row => !row.evidence) ? ['Earlier reviews do not bind check evidence. Verify coverage separately.'] : []),
-    `Remaining findings · ${risks.length} ${risks.map(item => item.summary).join(' · ').slice(0, 180)}`,
-    'Acceptance excludes Git, PR, release and deployment.',
+    compactLine(`Gate 3 · ${session.sessionId} · ${evidence.workspace}`),
+    deliveryExcerpt(session, preview, requirements),
+    'DSQ evidence',
+    compactLine(`Changes · ${changed.length} files · ${changed.join(', ') || 'none'}`),
+    compactLine(`Checks · ${checks.filter(c => c.status === 'passed').length}/${checks.length} passed · ${[...sources].join(', ') || 'none'}`, 156),
+    compactLine('Test cases · ' + counts, 156),
+    compactLine('Not covered · ' + (omitted.join(', ') || 'no skips recorded')),
+    compactLine('Independent review · ' + (lenses.join(', ') || 'none')),
+    ...(reviews.length ? [
+      compactLine(`Check evidence bound · ${bound}/${reviews.length} reviews` +
+        (bound < reviews.length ? ' · verify earlier coverage separately' : '')),
+      modelNotice(session, plan, reviews),
+    ] : []),
+    compactLine(`Remaining findings · ${risks.length} ` + risks.map(item => item.severity + ' ' + item.id + ' · ' + item.summary).join(' · '), 156),
+    'Accept delivery only. No command, Git, PR, release or deployment authorization.',
   ].join('\n');
+}
+
+function decisionPreview(s: Session, id: string) {
+  const evidence = forGate3(s);
+  const preview = previewApproval(s, id, evidence);
+  if (preview.gate !== 3 || preview.approved || !evidence) {
+    return { preview, summary: undefined, details: preview.summary };
+  }
+  // Use only the reports covered by the digest just verified. The original
+  // frozen summary stays intact, including for requests from earlier releases.
+  const open = remainingFindingSources(evidence.reports);
+  const summary = deliverySummary(s, preview, evidence, open.map(row => row.finding));
+  const details = [preview.summary];
+  if (open.length) details.push('', 'Remaining findings from verified delivery evidence');
+  for (const { finding, source, historical } of open) {
+    const origin = historical ? 'Historical · carried over' : 'Current';
+    const impact = finding.severity === 'Minor' ? 'non-blocking' : 'blocking';
+    details.push(
+      clean(`${origin} · ${impact} · ${finding.severity} ${finding.id} · ${finding.category} · ${finding.status}`),
+      clean(finding.summary),
+      clean(`Round ${source.round} · Candidate ${source.candidateId} · ${source.integrity}`),
+      clean(`Report ${source.report} · Original ${source.original}`),
+    );
+  }
+  return { preview, summary, details: details.join('\n') };
 }
 
 function decide(s: Session, preview: ReturnType<typeof previewApproval>, revise = false, valid?: () => boolean) {
@@ -119,10 +214,9 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
       appendEvent(s, 'verification_unavailable', { id: ref.id, reason: String(error) });
     };
     try {
-      const { preview, summary } = await locked(opts, s => {
-        const evidence = forGate3(s);
-        const preview = previewApproval(s, ref.id, evidence);
-        return { preview, summary: evidence ? deliverySummary(s, evidence) : planSummary(s, preview) };
+      const { preview, summary, details } = await locked(opts, s => {
+        const { preview, summary, details } = decisionPreview(s, ref.id);
+        return { preview, summary: summary ?? planSummary(s, preview), details };
       });
       if (preview.approved || !valid()) return;
       let batch, start;
@@ -134,7 +228,7 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
       } catch (error) { return await locked(opts, s => unavailable(s, error)); }
       const tools = batch ? '\n' + batch.details : '';
       const choice = await ask({ summary: summary + tools + (start ? '\nAccept to start now in this view.' : ''),
-        details: preview.summary + tools, accept: batch ? 'Approve plan and automatic local runs' : undefined }, valid);
+        details: details + tools, accept: batch ? 'Approve plan and automatic local runs' : undefined }, valid);
       await locked(opts, s => {
         if (!valid()) return;
         if (choice === 'cancel') setApprovalWait(s, ref.id);
@@ -188,6 +282,7 @@ export function resumeGate(s: Session, id: string, until?: number) {
   if (prior?.id === id && expiredStart(s, prior)) {
     throw new Error('Automatic start expired. Check status before requesting a fresh --start decision.');
   }
+  if (prior?.id === id && prior.gate === 3) previewApproval(s, id, delivery(s));
   return setApprovalWait(s, id, until);
 }
 
@@ -300,10 +395,11 @@ export function registerControl(program: Command, invocation: string, waitSerial
       if (!opts.request) throw new Error('Use dsq request-approval first, then dsq approve --request <id>. Legacy evidence cannot approve a task.');
       requireHuman();
       const id = opts.request;
-      const preview = await locked(opts, s => previewApproval(s, id, forGate3(s)));
+      const { preview, summary, details } = await locked(opts, s => decisionPreview(s, id));
       if (preview.approved) { console.log(clean(preview.summary)); return; }
       await prepareChecks(current(opts), preview);
-      await consent(preview.summary + (preview.serialStart
+      if (summary) await consent(summary, details);
+      else await consent(preview.summary + (preview.serialStart
         ? '\nThis terminal records the decision only. Automatic execution requires a fresh start in the Advisor view.' : ''));
       await locked(opts, s => decide(s, preview));
       console.log('Approved ' + preview.gate + ' · ' + id);

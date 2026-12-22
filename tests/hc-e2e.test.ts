@@ -196,12 +196,16 @@ test('M13 real hc: isolated labels, model drift and scoped lifecycle', { timeout
     assert.ok(Date.now() < deadline, 'Fixture did not enter the blocked state');
     await delay(50);
   }
-  const waiting = recoverAssignment(session, assignment.id, client, 10000);
+  const waiting = recoverAssignment(session, assignment.id, client, 10000, {
+    notifyBlocked: () => assert.fail('A brief block cannot trigger a sustained-block warning'),
+  });
   await delay(500);
   assert.deepEqual(await saved(), beforeWait);
   // The same wait must collect a wrapped reply, even if Core still reports blocked.
   writeFileSync(join(scratch, 'continue'), '');
   const recovered = await waiting;
+  assert.equal(recovered.id, assignment.id);
+  assert.equal(recovered.provider?.instance, assignment.provider?.instance);
   assert.equal(recovered.cliBlocked, undefined);
   assert.equal(recovered.state, 'completed', await client.readOutput(drifted.address));
   const other = initSession(scratch, 'other', {}, env);

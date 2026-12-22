@@ -128,6 +128,14 @@ Recovery reads up to 1,000 lines of worker
 output when it needs a reply. A receipt saved by DeltaSquad survives scrollback
 loss. An uncaptured reply can scroll out of reach.
 
+**“Remains blocked”** means the same worker kept reporting a block for
+at least ten seconds. DSQ shows one notice for that continuous block and
+keeps waiting. Inspect the actual prompt. On a managed POSIX worker view,
+use Ctrl+\ for input options when offered. Idle or unknown activity cannot
+establish that permission is needed. If a view disappeared or input
+changed hands, check the original UUID and writer before resuming. A
+provider may fold its own prompt or end its wait independently of DSQ.
+
 | Assignment state | What to do |
 | --- | --- |
 | `preparing` | Check whether startup is still in progress. A later check can mark an abandoned preparation as failed if its owner exited before recording a send intent. |
@@ -279,6 +287,20 @@ including any Git HEAD or index changes. Preserve the user's existing work.
    outstanding Blocker or Major findings. If a report shows `evidence changed`,
    ask for a follow-up on the current results. Inspect the diff and original
    outputs before accepting Gate 3.
+4. If `delivery.ready` is true but the Advisor finds an exception to an
+   agreed behavior, investigate it first, even for a Minor. Keep the draft
+   unmarked until the conclusion is supported. Preserve the sealed report.
+5. For a draft error, save `03-review.md` as a regular UTF-8 file in the
+   session directory. Replace the placeholder with the actual outcome and
+   exceptions. Remove old markers and copy `delivery.deliveryMarker` from
+   current status onto the last nonblank line exactly once. Updated reports
+   can change it even when the code stays the same. Request Gate 3 again.
+   A note-only correction needs no new dispatch. A pending request becomes
+   stale after any edit. A later edit leaves an accepted snapshot intact.
+
+If this keeps happening after an upgrade, compare [custom role
+overrides](configuration.md) with the [current Advisor contract](../assets/roles/advisor.md).
+Local overrides continue to take precedence.
 
 If the squad [pauses repairs](workflow.md#resolve-findings), read
 `retrospective.md` before [authorizing further work](cli.md#review-a-pending-decision).

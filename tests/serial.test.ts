@@ -19,7 +19,7 @@ import { advisorActions } from '../src/control/advisor.js';
 import { approvalListener, localStatus, manualDecision, requestGate, resumeGate, waitOnDecision } from '../src/control/commands.js';
 import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
 import { localBatchConsent } from '../src/control/local-checks.js';
-import { serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
+import { reviewRecheck, serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
 
 function fixture(t: TestContext, advisor = 'codex') {
   const original = process.env;
@@ -72,6 +72,9 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
   } else {
     const findings = fs.existsSync(path.join(dir, 'finding')) ? [{id:'QA-1',category:'test',severity:'Major',
       status: round === 2 && body.includes('QA-1') ? 'resolved' : 'open',summary:'Review the assertion'}] : [];
+    if (round === 1 && fs.existsSync(path.join(dir, 'minor'))) {
+      findings.push({id:'N',category:'layout',severity:'Minor',status:'open',summary:'Narrow screens wrap'});
+    }
     fs.writeFileSync(path.join(dir, report), 'DSQ_REVIEW ' + JSON.stringify({assignment_id, candidateId, slot, lens, round, findings}) + '\\n');
   }
   console.log('DSQ_RESULT ' + JSON.stringify({role, slot, assignment_id, status: 'completed'}));
@@ -113,7 +116,7 @@ else setInterval(() => {}, 1000);`, { mode: 0o700 });
       }
       assert.ok(result, JSON.stringify(readAssignments(s)));
       await done;
-      return result as { status: string; repairToken: string };
+      return result as { status: string; repairToken: string; deliveryMarker?: string };
     };
     return { view, start, key, owns, signal: controller.signal, request, checks, drive, lease, hc };
   };
@@ -142,6 +145,24 @@ test('serial is opt-in, visible, and requires managed checks with review', t => 
   assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
 });
 
+test('a repeated request during a visible decision joins the same card without a second prompt', async t => {
+  const { s } = fixture(t);
+  const until = Date.now() + 30_000;
+  const first = requestGate(s, 1, until);
+  const poll = approvalListener(s, () => true);
+  const prompts: string[] = [];
+  await poll(async panel => {
+    prompts.push(panel.summary);
+    assert.equal(requestGate(s, 1, until + 5000).id, first.id);
+    await poll(async () => assert.fail('duplicated the active prompt'));
+    return 'cancel';
+  });
+  assert.equal(prompts.length, 1);
+  assert.equal(pendingApproval(s)?.id, first.id);
+  assert.equal(pendingApproval(s)?.until, undefined);
+  await poll(async () => assert.fail('reopened a dismissed prompt'));
+});
+
 test('joining a Gate wait respects the original deadline and leaves the start key alone', async t => {
   const { s, key } = fixture(t);
   const request = requestApproval(s, 'lightweight', undefined, Date.now() + 100, key.publicKey);
@@ -162,6 +183,10 @@ test('expired and dismissed starts require a fresh decision without repeating Ga
   assert.equal(result.status, 'timeout');
   assert.equal(result.fallback, undefined);
   assert.match(result.next!, /fresh start/);
+  assert.equal(localStatus(s).expiredStart, true);
+  assert.equal(pendingApproval(s)?.id, expired.id);
+  assert.equal(localStatus(s).approvals.gate2, false);
+  await approvalListener(s, () => true)(async () => assert.fail('reopened an expired start'));
   assert.equal(manualDecision(s, localStatus(s), 'dsq'), undefined);
   assert.throws(() => resumeGate(s, expired.id, until), /expired/);
   assert.throws(() => requestGate(s, 2, until), /expired/);
@@ -270,7 +295,8 @@ for (const cli of ['agy', 'claude', 'copilot']) {
       assert.ok(settled, JSON.stringify(readAssignments(s)));
       const result = await reply;
       assert.doesNotMatch(JSON.stringify(result), /repairToken|repairDigest/);
-      return result as { id: string; approved: boolean; execution?: { status: string; repairId: string }; status: string };
+      return result as { id: string; approved: boolean; execution?: { status: string; repairId: string }; status: string;
+        deliveryMarker?: string; delivery?: { deliveryMarker?: string } };
     }
     const start = { action: 'gate', gate: cli === 'copilot' ? 2 : 'lightweight', start: true };
     for (const extra of [{ gate: 1 }, { gate: 3 }, { request: randomUUID() }, { start: false }]) {
@@ -309,11 +335,25 @@ for (const cli of ['agy', 'claude', 'copilot']) {
     }
     const last = await send(repair);
     assert.equal(last.status, 'ready', JSON.stringify(last));
+    assert.ok(last.deliveryMarker);
+    assert.equal((await send({ action: 'status' })).delivery?.deliveryMarker, last.deliveryMarker);
+    assert.equal(localStatus(s).delivery?.deliveryMarker, last.deliveryMarker);
     await assert.rejects(send(repair), /No current serial repair/);
     assert.deepEqual(readAssignments(s).map(a => a.role), ['builder', ...(finding ? ['reviewer'] : []), 'builder', 'reviewer']);
     assert.equal(prompts.length, 1);
     assert.match(prompts[0], /Accept to start/);
     assert.equal(deliveryStatus(s, approvedPlan(s)).ready, true);
+    await assert.rejects(send({ action: 'gate', gate: 3 }), /03-review\.md/);
+    assert.equal(pendingApproval(s), undefined);
+    assert.equal(prompts.length, 1);
+    await send({ action: 'draft', file: '03-review.md', text: 'Fixture passed. Mock worker only.\n' + last.deliveryMarker });
+    const returned = await send({ action: 'gate', gate: 3 }, 'revise');
+    assert.equal(returned.approved, false);
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /DSQ local user \(no sandbox\)/);
+    assert.match(prompts[1], /Test cases · 1 passed, 0 failed, 0 skipped/);
+    assert.match(prompts[1], /Check evidence bound · 1\/1 reviews/);
+    assert.doesNotMatch(prompts[1], /dsq-delivery|Accept to start/);
     assert.equal(approvedPlan(s).accepted, undefined);
   });
 }
@@ -385,15 +425,38 @@ test('real Core gate-authorized batch and signed Advisor repair reach review wit
   const result = await drive(requestRepair(s, first.repairToken, 'Remove deliberate failure',
     value => sendAdvisorAction(s, { action: 'signed-repair', ...value })));
   assert.equal(result.status, 'ready', JSON.stringify(result));
+  assert.ok(result.deliveryMarker);
+  assert.equal(result.deliveryMarker, localStatus(s).delivery?.deliveryMarker);
   assert.deepEqual(checks, []);
   assert.deepEqual(readAssignments(s).map(row => row.role), ['builder', 'builder', 'reviewer']);
   assert.equal(approvedPlan(s).accepted, undefined);
+});
+
+test('serial recheck names the prior sources of findings omitted by the latest review', () => {
+  const minor = { id: 'N', severity: 'Minor', status: 'open', category: 'layout', summary: 'Narrow screen' } as const;
+  const major = { ...minor, id: 'M', severity: 'Major' } as const;
+  const resolved = { ...minor, id: 'P' };
+  const reports = [1, 2, 3].map(round => ({
+    round, assignmentId: randomUUID(), candidateId: 'candidate-' + round, slot: 1, lens: 'behavior',
+    report: 'reports/round-' + round + '-r1.md', original: 'evidence/' + round + '.md',
+    digest: String(round).repeat(64), evidence: undefined, integrity: 'verified', status: round === 3 ? 'verified' : 'stale',
+    findings: round === 1 ? [minor, resolved] : round === 2 ? [major] : [{ ...resolved, status: 'resolved' as const }],
+  }));
+  const [line] = reviewRecheck({ reports, unresolved: [major] });
+  const data = JSON.parse(line.slice('Recheck prior findings: '.length));
+  assert.deepEqual(data.ids, ['M', 'N']);
+  assert.equal(data.report, reports[2].original);
+  for (const [id, source] of [['N', reports[0]], ['M', reports[1]]] as const) {
+    assert.ok(line.includes(source.original), 'Missing original evidence for ' + id);
+    assert.ok(line.includes(source.report), 'Missing source report for ' + id);
+  }
 });
 
 test('real Core: one finding triggers one repair and a new evidence-bound review', live, async t => {
   if (!available(t)) return;
   const { s, write, launch } = fixture(t);
   write('finding', 'major');
+  write('minor', 'recheck');
   const { start, key, request, drive } = await launch();
   start();
   const first = await drive(waitForSerial(s, request.id, key));
@@ -408,6 +471,8 @@ test('real Core: one finding triggers one repair and a new evidence-bound review
   assert.notEqual(reviews[0].candidateId, reviews[1].candidateId);
   assert.notEqual(reviews[0].documents?.evidence, reviews[1].documents?.evidence);
   assert.equal(reviews[0].provider?.instance, reviews[1].provider?.instance);
+  const followup = readFileSync(join(s.dir, 'handoffs/dispatch-' + reviews[1].id + '.md'), 'utf8');
+  assert.match(followup, /Recheck prior findings: .*"ids":\["QA-1","N"\]/);
   assert.deepEqual(deliveryStatus(s, approvedPlan(s)).unresolved, []);
 });
 

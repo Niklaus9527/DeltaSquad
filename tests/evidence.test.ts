@@ -16,6 +16,8 @@ import { localStatus } from '../src/control/commands.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
 import { reportMatches } from '../src/receipts.js';
 import { reviewDecision, type Finding } from '../src/control/decisions.js';
+import { remainingFindings, remainingFindingSources } from '../src/core/progress.js';
+import { reviewRecheck } from '../src/serial.js';
 import {
   assertCanBuild, ensureBaseline, captureCandidate, recordChecks, sealReport, deliveryStatus,
   retrospectiveRequest, acknowledgeRetrospective, reviewBasis,
@@ -69,6 +71,49 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
   };
   return { root, workspace, ctx, plan, approval, file, session, before, candidate, status, check, record, review, runtime, gitCommand };
 }
+
+test('Gate 3 carries historical Minor warnings until verified resolution without authorizing repairs', t => {
+  const f = fixture(t);
+  f.before();
+  const a = f.candidate();
+  f.record(a.id);
+  const minor: Finding = { id: 'N', severity: 'Minor', category: 'layout', status: 'open', summary: 'Narrow screens wrap' };
+  f.review(a.id, [major, minor]).seal();
+  assert.match(reviewRecheck(f.status())[0], /Recheck prior findings: .*"ids":\["F1","N"\]/);
+  writeFileSync(f.file('x.ts'), 'B');
+  const b = f.candidate();
+  f.record(b.id);
+  f.review(b.id, [{ ...major, status: 'resolved' }]).seal();
+  const status = f.status();
+  assert.equal(status.ready, true);
+  assert.equal(status.repair, undefined);
+  assert.deepEqual(status.unresolved, []);
+  assert.equal(status.reports[0].status, 'stale');
+  assert.deepEqual(remainingFindings(status.reports), [minor]);
+  assert.deepEqual(remainingFindingSources(status.reports), [
+    { finding: minor, source: status.reports[0], historical: true },
+  ]);
+  const recheck = JSON.parse(reviewRecheck(status)[0].slice('Recheck prior findings: '.length));
+  assert.deepEqual(recheck.ids, ['N']);
+  assert.equal(recheck.report, status.reports[1].original);
+  assert.deepEqual(recheck.sources, [{ id: 'N', report: status.reports[0].report, original: status.reports[0].original }]);
+  assert.equal(f.status().digest, status.digest);
+  const resolution = f.review(b.id, [{ ...minor, status: 'resolved' }]);
+  resolution.seal();
+  assert.deepEqual(remainingFindings(f.status().reports), []);
+  assert.deepEqual(reviewRecheck(f.status()), []);
+  writeFileSync(resolution.report, 'replaced');
+  assert.deepEqual(remainingFindings(f.status().reports), [minor]);
+  assert.equal(remainingFindingSources(f.status().reports)[0].source.original, status.reports[0].original);
+  writeFileSync(resolution.report, resolution.body);
+  const recurred = { ...minor, status: 'recurred' as const, summary: 'Narrow screens wrap again' };
+  f.review(b.id, [recurred]).seal();
+  const { reports } = f.status();
+  assert.deepEqual(remainingFindings(reports), [recurred]);
+  assert.deepEqual(remainingFindingSources(reports), [
+    { finding: recurred, source: reports.at(-1), historical: false },
+  ]);
+});
 
 test('Builder can repair missing or broken delivery evidence only with a valid baseline', t => {
   const f = fixture(t);
@@ -128,6 +173,12 @@ test('local status preserves accepted evidence and only shows detailed records o
   f.record(id);
   f.review(id).seal();
   const evidence = f.status();
+  const marker = '<!-- dsq-delivery: ' + evidence.digest + ' -->';
+  assert.equal(localStatus(session).delivery?.deliveryMarker, marker);
+  assert.match(localStatus(session).next, /03-review\.md.*deliveryMarker/);
+  writeFileSync(f.session('03-review.md'), 'Ready for offline edits.\n' + marker);
+  assert.match(localStatus(session).next, /request Gate 3/);
+  assert.deepEqual(f.status(), evidence);
   const gate3 = requestApproval(session, 3, evidence);
   confirmApproval(session, gate3.id, evidence);
   const read = () => ['control/approvals.json', 'evidence/index.json'].map(file => readFileSync(f.session(file), 'utf8'));
@@ -145,6 +196,7 @@ test('local status preserves accepted evidence and only shows detailed records o
   assert.deepEqual(read(), before);
   writeFileSync(f.session(f.check.output), 'stale');
   const stale = localStatus(session);
+  assert.equal(stale.delivery?.deliveryMarker, undefined);
   assert.equal(stale.approvals.gate3, false);
   assert.match(renderStatus(stale), /output changed/);
   assert.deepEqual(read(), before);
@@ -287,6 +339,10 @@ test('returning to earlier bytes creates a fresh candidate and reopens that revi
   f.review(restored.id).seal();
   assert.equal(f.status().ready, false);
   assert.deepEqual(f.status().unresolved, [major]);
+  const reopened = f.status();
+  const [prompt] = reviewRecheck(reopened);
+  assert.ok(prompt.includes(reopened.reports[0].original), 'Reopened issue must reference the original review of A');
+  assert.ok(prompt.includes(reopened.reports[0].report));
   f.review(restored.id, [resolved]).seal();
   assert.equal(f.status().rounds, 1);
   assert.equal(f.status().ready, true);
@@ -559,6 +615,25 @@ test('a previously absent file stays covered across scope removal and reapproval
   assert.deepEqual(f.status().unattributed, ['later.ts']);
   assert.equal(f.status().changes[0].kind, 'added');
   assert.equal(f.status().coverageHistory!.length, 1);
+});
+
+test('a new review of unchanged code requires a fresh delivery marker', t => {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  const { id } = f.candidate();
+  f.record(id);
+  f.review(id).seal();
+  const first = f.status();
+  assert.ok(first.deliveryMarker);
+  writeFileSync(f.session('03-review.md'), 'Saved edits persist.\n' + first.deliveryMarker);
+  f.review(id).seal();
+  const next = f.status();
+  assert.equal(next.ready, true);
+  assert.equal(next.candidateId, first.candidateId);
+  assert.notEqual(next.deliveryMarker, first.deliveryMarker);
+  assert.throws(() => requestApproval(f.ctx, 3, next), /stale delivery marker/);
+  assert.equal(f.status().summary, next.summary);
 });
 
 test('in-flight assignments exclude Gate 3 and active writes exclude capture, without blocking disjoint work', t => {

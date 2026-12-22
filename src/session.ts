@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { roleIds, type RoleConfig, type RoleId, type WorkerRole } from './core/ports/agent.js';
 import type { Terminal } from './core/ports/host.js';
+import { observeBlock, type BlockWait } from './core/progress.js';
+import { collectReceipt } from './receipts.js';
 import { createHost, HostError, isTerminalNotFound } from './adapters/host/index.js';
 import { approvedPlan, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
@@ -12,6 +14,7 @@ import { builderTargets } from './adapters/agent/index.js';
 import { isSlotNumber } from './shared/validation.js';
 import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { isLive, recordDiagnostic } from './session/store.js';
+import { readRuntime, writerIdentity } from './session/binding.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider, workerInputActive } from './session/runtime.js';
 import { collectTaskReceipt, reconcileRole, resolveRole, type ReceiptClock, type ReceiptRead } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
@@ -23,7 +26,10 @@ export { listRuntime, matchesProvider } from './session/runtime.js';
 export * from './session/providers.js';
 export * from './session/views.js';
 
+export type BlockNotice = (worker: Pick<DispatchResult, 'role' | 'slot' | 'id'> & { instance: string }, runtime: Runtime) => void;
+
 type DispatchOptions = (AttachOptions | WorkerOptions) & {
+  notifyBlocked?: BlockNotice;
   serial?: { id: string; body: string; guard: (checkEvidence?: boolean) => void };
   guard?: () => void;
   preflight?: (role: WorkerRole, selection: RoleConfig) => Promise<void>;
@@ -101,7 +107,8 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
   // Collect previously sent work even if the next task would require fresh approval.
   const prior = existsSync(runtimePath(session))
     ? existingTask(JSON.parse(readFileSync(runtimePath(session), 'utf8')), handoff) : undefined;
-  if (prior) return recoverAssignment(session, id, hc, timeout);
+  const { notifyBlocked } = options;
+  if (prior) return recoverAssignment(session, id, hc, timeout, { notifyBlocked });
   const approval = approvedPlan(session);
   options.guard?.();
   if (!!approval.plan.execution !== !!serial || (serial && slot !== 1)) {
@@ -154,7 +161,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     return prepared;
   });
   const task = await (role === 'builder' ? reserveWorkspace(session, workspace, reserve) : reserve());
-  if (!task) return recoverAssignment(session, id, hc, timeout);
+  if (!task) return recoverAssignment(session, id, hc, timeout, { notifyBlocked });
 
   // Only the reservation winner records entry, including the time spent acquiring it.
   const event = (type: string, detail: Record<string, unknown>) =>
@@ -236,7 +243,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     if (!result) throw error;
     if (result.state !== 'dispatch_unknown') return result;
     if (options.noWait) throw error;
-    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now(), 'failed-send', clock);
+    const recovered = await recoverAssignment(session, id, hc, deadline - performance.now(), { mode: 'failed-send', clock });
     if (recovered.state === 'dispatch_unknown') {
       if (recovered.cliBlocked || recovered.cliError) {
         const issue = recovered.cliBlocked ? 'is blocked' : 'reports a CLI error';
@@ -246,18 +253,40 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
     }
     return recovered;
   }
-  return recoverAssignment(session, id, hc, deadline - performance.now(), 'recover', clock);
+  return recoverAssignment(session, id, hc, deadline - performance.now(), { clock, notifyBlocked });
 }
+
+// Receipt collection already checks live process identity before and after
+// the terminal read. Recheck mutable ownership and the result file after it.
+async function stillWaiting(session: Session, task: DispatchResult, writer: string) {
+  if (await collectReceipt(session.dir, task, async () => '')) return;
+  const runtime = readRuntime(session);
+  const current = runtime?.assignments[task.id];
+  const provider = task.provider;
+  if (!runtime || runtime.stopping || writerIdentity(runtime) !== writer || runtime.writer?.revoked
+    || !current || current.id !== task.id || current.digest !== task.digest || current.role !== task.role || current.slot !== task.slot
+    || (current.state !== 'intent' && current.state !== 'dispatch_unknown') || !provider?.instance || !provider.address
+    || current.provider?.instance !== provider.instance || current.provider.address !== provider.address) return;
+  const live = runtime.providers[providerKey(task.role, task.slot)];
+  if (live?.phase === 'running' && live.instance === provider.instance && live.address === provider.address) return runtime;
+}
+
+type RecoveryOptions = {
+  mode?: 'recover' | 'failed-send';
+  clock?: ReceiptClock;
+  signal?: AbortSignal;
+  notifyBlocked?: BlockNotice;
+};
 
 // A later --status call has its own monotonic clock, never a duration since another process sent.
 export async function recoverAssignment(session: Session, id: string, hc: AgentHost = createHost(), timeoutMs = 0,
-  mode: 'recover' | 'failed-send' = 'recover',
-  clock: ReceiptClock = { source: 'recovery', started: performance.now() }, signal?: AbortSignal): Promise<DispatchResult> {
+  { mode = 'recover', clock = { source: 'recovery', started: performance.now() }, signal, notifyBlocked }: RecoveryOptions = {}): Promise<DispatchResult> {
   const deadline = performance.now() + timeoutMs;
   let interval = 1000;
   let useSignal = true;
   let earlyRead = true;
   let read: ReceiptRead = 'poll';
+  let block: BlockWait | undefined, writer: string | undefined;
   for (;;) {
     signal?.throwIfAborted();
     const final = performance.now() >= deadline;
@@ -270,9 +299,27 @@ export async function recoverAssignment(session: Session, id: string, hc: AgentH
       // An explicit status wait can still collect a late receipt by UUID.
       if (mode === 'failed-send' && task.cliBlocked) return task;
       if (result.stopWaiting || final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
+      if (notifyBlocked) {
+        writer ??= writerIdentity(result.snapshot);
+        const provider = task.provider;
+        const live = result.snapshot.providers[providerKey(task.role, task.slot)];
+        const worker = task.cliBlocked && !task.folderTrust && provider && live?.phase === 'running'
+          && live.instance === provider.instance && live.address === provider.address
+          ? { id, instance: provider.instance, address: provider.address } : undefined;
+        const next = observeBlock(block, worker, performance.now());
+        block = next.state;
+        if (next.notify && worker && block && !signal?.aborted) {
+          const runtime = await stillWaiting(session, task, writer);
+          if (runtime && !signal?.aborted) {
+            notifyBlocked({ id, role: task.role, slot: task.slot, instance: worker.instance }, runtime);
+            block = { ...block, notified: true };
+          }
+        }
+      }
     } catch (error) {
       if (final || !(error instanceof HostError) || isTerminalNotFound(error)) throw error;
       read = 'poll';
+      block = undefined;
     }
     // No lock spans a wait. An early wakeup may be an unrelated notification
     // or a Core without output matching. Fall back to polling after a fast wakeup.
@@ -298,6 +345,8 @@ async function readAssignment(session: Session, id: string, hc: AgentHost, read:
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');
-  if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true };
-  return collectTaskReceipt(session, snapshot, prior, hc, read, clock);
+  if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true, snapshot };
+  // Older runtime data may contain transient hints. Only the fresh probe can signal a block.
+  const { cliBlocked, cliError, folderTrust, ...assignment }: DispatchResult = prior;
+  return { ...await collectTaskReceipt(session, snapshot, assignment, hc, read, clock), snapshot };
 }

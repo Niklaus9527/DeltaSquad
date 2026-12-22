@@ -11,7 +11,7 @@ the code and evidence. DeltaSquad keeps three facts separate.
 | Signal in `dsq status <session> --json` | What it establishes |
 | --- | --- |
 | An assignment is `completed` | The worker returned a matching completion receipt. A review also needs its assigned report. |
-| `delivery.ready` is true | The current candidate meets the approved delivery criteria, including the required checks and review policy. |
+| `delivery.ready` is true | The candidate satisfies the evidence checks and review policy. The Advisor still needs to validate the outcome and finish the delivery note. |
 | `approvals.gate3` is true | A person accepted this candidate and its evidence, and that decision is still current. |
 
 If a tracked file changes after review, the receipt survives. The Advisor
@@ -211,8 +211,10 @@ sequenceDiagram
             CLI->>State: Record results and log digests for this candidate
         end
     end
-    Advisor->>CLI: Request Gate 3 with current verification and review
-    CLI->>User: Present actual changes, evidence and gaps
+    CLI-->>Advisor: Return the current delivery marker with ready evidence
+    Advisor->>CLI: Save outcome, exceptions and marker, then request Gate 3
+    CLI->>State: Validate and freeze the delivery note and current evidence
+    CLI->>User: Present the excerpt and separate evidence summary
     User->>CLI: Confirm the exact candidate
     CLI->>State: Recompute and record acceptance if still valid
 ```
@@ -221,6 +223,24 @@ For Gates 1 and 2 and lightweight approval, the [approval module](src/control/ap
 checks drafts against the session templates when creating, previewing or
 confirming a pending request. Only this comparison normalizes CRLF and trims
 outer whitespace. Historical decisions retain their original snapshots.
+
+For Gate 3, [evidence](src/control/evidence.ts) computes the same digest
+and summary as before v0.15.0. Only ready results expose a marker derived
+from that digest. The approval module requires a regular UTF-8
+`03-review.md`, a nonempty body beyond the default placeholder and exactly
+one matching final comment. The request binds the original text alongside
+`Candidate and evidence` and `Delivery`. A pending request rechecks these
+inputs. Older requests still compare both original fields. After acceptance,
+status checks the frozen decision and current evidence independently of
+the working note. Editing it cannot rewrite history or grant repair rights.
+
+The [commands](src/control/commands.ts) share one Gate 3 summary across
+GUI, TUI and independent terminals. The bounded excerpt comes from the
+snapshot, with a requirements fallback for older decisions. The actual
+check sources, counts, review bindings and risks come from validated
+records. Details retain the complete snapshot. The [role contracts](assets/roles/)
+govern prose, counterexamples and exceptions to business requirements.
+User overrides continue to replace their bundled counterparts.
 
 With `request-approval --wait`, the [writable view](src/control/interaction.ts)
 on an interactive POSIX terminal pauses its local attach client and waits for
@@ -345,6 +365,12 @@ intent, uncertainty and a block.
   a receipt. The collector checks identity before and after reading the
   terminal and checks disk again for a late reply. The `cliBlocked` hint
   lives only on the response. A worker's own blocked reply is persisted.
+  [Progress rules](src/core/progress.ts) track consecutive ordinary blocks
+  in memory by assignment, instance and address. After at least ten seconds,
+  [the wait loop](src/session.ts) rechecks ownership, pending state and
+  receipt availability before one notice. A break in observations resets
+  the interval. The notice changes neither the deadline nor the original
+  send. Folder trust and confirmed CLI errors keep their own timing.
 - **On receipt**, [the collector](src/receipts.ts) checks the UUID, role,
   numeric slot and status. It prefers a definitive saved reply and otherwise
   inspects recent terminal output. It can remove a two-space continuation

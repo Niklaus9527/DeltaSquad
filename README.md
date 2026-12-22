@@ -36,9 +36,11 @@ product search without having settled every detail of how the filters should wor
 | **γ&nbsp;Reviewer** | Independently checks the diff and test results, including the case where a search returns no matches. |
 
 **What do you get back?** Say you chose to keep the keyword. The Advisor
-shows you the code changes and how the squad verified that clearing the
-category preserves both the keyword and the price sort. If the code changes
-after review, DeltaSquad requires fresh evidence before you can accept it.
+explains whether it survived a category reset, what happened to the sort
+order and which cases remain untested. [Gate 3](docs/workflow.md#accept-delivery)
+shows this conclusion alongside the check sources, separate check and test
+counts, independent review and remaining risks. Open the details to compare
+the frozen delivery note with the evidence. Changed code needs fresh evidence.
 
 ## Try it in your project
 
@@ -84,6 +86,8 @@ Advisor coordinates the fix and recheck without another plan decision.
 Keep the writable view open for [up to three repair rounds](docs/workflow.md#resolve-findings).
 On supported CLIs the view handles dispatch, progress, receipt collection
 and evidence. The CLI can still ask you to trust a new project folder.
+If a worker stays blocked, the view alerts you once and keeps waiting for
+the original reply. Inspect the worker prompt before taking action.
 
 Before the first plan decision, the Advisor identifies which checks need
 write access. With independent review, interactive Gate 2 includes
@@ -107,6 +111,8 @@ or inspect an uncertain connection. If you know the name, use it directly.
 With a global npm installation, [`dsq update`](docs/cli.md#check-or-install-an-update)
 can install a compatible release while the squad works. Active sessions
 keep their original build. New sessions use the update.
+User [role overrides](docs/configuration.md) still replace the bundled
+contracts. Compare them after updating, especially the Gate 3 instructions.
 
 If the scope changes, [check which decisions need renewal](docs/workflow.md#change-an-existing-task).
 If a reply is late, the Advisor can [recover the original assignment](docs/troubleshooting.md#an-assignment-timed-out).

@@ -109,6 +109,13 @@ in-view wait ends. Copy the **whole command** into a separate interactive
 terminal, review the request ID and summary, then type `APPROVE` only if
 you agree. The command uses the matching executable and project path.
 
+At Gate 3, `approve --request <id>` shows the same summary as the writable
+view. The first lines quote the Advisor's conclusion and exceptions. Check
+the separate DSQ figures for check sources and execution permissions, test
+counts, skips, review coverage and open findings. Missing test counts show
+as `unknown`. Type `DETAILS` to read the frozen note and evidence before
+typing `APPROVE`. Acceptance grants no new command or publishing rights.
+
 A pending Gate uses `approve`. A [repair pause](workflow.md#resolve-findings)
 uses `acknowledge-retrospective` once the Advisor has written the analysis.
 Acknowledging it permits another repair attempt. Findings stay open.
@@ -293,7 +300,8 @@ For [continuous execution](workflow.md#continuous-execution), the Advisor
 sets `"execution":"serial"` on the plan. On a **new** Gate 2 or lightweight
 request both JSON routes use `"start":true`. The direct CLI uses
 `--wait --json --start`. `status` describes the decision.
-`execution.status` describes the run. Only `ready` invites a Gate 3 request.
+`execution.status` describes the run. A `ready` result provides the current
+`deliveryMarker` for the [delivery note](workflow.md#accept-delivery).
 For `diagnose`, submit a short diagnosis with the `repair` action. Native
 file tools use the returned `repairId` and the current channel token.
 The coordinate client uses `repairToken`. The direct CLI accepts
@@ -349,6 +357,10 @@ wait continues through a CLI prompt. An immediate status check or expired
 wait can return `cliBlocked: true`. If sending failed while the CLI was
 blocked, check `--status` with the original UUID before deciding how to
 recover. A worker's own `state: "blocked"` carries a separate reply.
+Consecutive blocked observations of the same task and process spanning
+at least ten seconds trigger one notice during the wait. It goes to the
+writable Advisor view or the direct command's stderr. The original deadline
+and stdout JSON stay unchanged. Check the worker CLI for the actual cause.
 An earlier UUID remains recoverable when documents or approvals change.
 See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 
@@ -363,7 +375,14 @@ See [timeout recovery](troubleshooting.md#an-assignment-timed-out).
 | Import [reported results and logs](workflow.md#reported-checks) | `dsq record-checks --session feature-search --file checks.json` |
 | Send a prepared review handoff | `dsq dispatch --session feature-search --role reviewer --slot 1` |
 | Inspect current evidence and outstanding findings | `dsq status feature-search --json` |
-| Request final acceptance when `delivery.ready` is true | `dsq request-approval --session feature-search --gate 3 --wait` |
+| Request acceptance after checking the evidence and completing the delivery note | `dsq request-approval --session feature-search --gate 3 --wait` |
+
+When `delivery.ready` is true, both `status --json` and the Advisor's
+`status` action provide `delivery.deliveryMarker`. Save the outcome and
+exceptions in `03-review.md` with this exact comment on the last nonblank
+line. Both waiting and non-waiting requests check the note. An edit while
+waiting requires a new request. Older frozen requests without the note
+retain their original inputs.
 
 The combined call returns `candidateId`, `changed` and `verification`.
 Inspect the status even on a nonzero exit. A recorded failure needs diagnosis.

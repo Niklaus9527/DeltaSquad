@@ -676,6 +676,34 @@ async function coordinated(t: import('node:test').TestContext) {
 }
 
 const posixView = { skip: process.platform === 'win32' };
+test('Advisor dispatch and collect alert only the current writer and finish the original UUID', posixView, async t => {
+  const f = await coordinated(t);
+  f.approve();
+  const approval = approvedPlan(f.session).id;
+  let now = 0, owner = true;
+  t.mock.method(performance, 'now', () => now);
+  const alerts: string[] = [];
+  const act = advisorActions(f.session, { ...f.options, viewerArgv: () => [] }, f.hc,
+    new AbortController().signal, () => owner && f.owns(), undefined, worker => alerts.push(worker.id));
+  for (const mode of ['dispatch', 'collect', 'transfer']) {
+    now = 0;
+    owner = true;
+    const id = f.handoff();
+    f.hc.readOutput = async address => {
+      f.rows.get(address)!.status = 'blocked';
+      if (mode === 'transfer' && now >= 10_000) owner = false;
+      return now >= 17_000 ? f.output.get(address)! : 'Private prompt';
+    };
+    f.hc.waitForOutput = async (_, ms) => { now += ms; };
+    const wait = mode === 'dispatch';
+    const task = await act({ action: 'dispatch', role: 'builder', slot: 1, approval, wait });
+    const result = wait ? task : await act({ action: 'collect', id });
+    assert.equal((result as { state: string }).state, 'completed');
+    assert.deepEqual(alerts.splice(0), mode === 'transfer' ? [] : [id]);
+  }
+  assert.equal(f.sends.length, 3);
+});
+
 test('a missing verification tool goes back to the Advisor before a Gate can open', posixView, async t => {
   const f = await coordinated(t);
   f.decide(1);
@@ -3173,6 +3201,95 @@ test('a live CLI block keeps the original wait and reservations until a receipt 
   assert.equal(result.state, 'completed');
   assert.equal(result.cliBlocked, undefined);
   assert.equal(f.sends.length, 1);
+});
+
+for (const [kind, completedAt] of [
+  ['truncated', 22_000], ['wrong UUID', 22_000], ['early receipt', 7000],
+  ['threshold receipt', 12_000], ['late receipt', 17_000],
+] as const) {
+  test('sustained blocking with a result file · ' + kind, async t => {
+    const f = await pendingWorker(t);
+    f.row.status = 'blocked';
+    let now = 0;
+    let afterRead = false;
+    t.mock.method(performance, 'now', () => {
+      // Deliver between the empty terminal poll and the pre-notification check.
+      if (afterRead) { afterRead = false; f.save('completed'); }
+      return now;
+    });
+    const notices: number[] = [];
+    const invalid = kind === 'truncated' || kind === 'wrong UUID';
+    writeFileSync(f.receipt, kind === 'truncated' ? '{"assignment_id":' : JSON.stringify({
+      assignment_id: randomUUID(), role: 'builder', slot: 1, status: 'completed',
+    }));
+    f.hc.readOutput = async () => {
+      if (kind === 'threshold receipt' && now === 12_000) f.save('completed');
+      if (kind === 'late receipt' && now === 12_000) afterRead = true;
+      return '';
+    };
+    f.hc.waitForOutput = async (address, ms) => {
+      assert.equal(address, f.address);
+      now += ms;
+      if (kind === 'early receipt' && now === 7000) f.save('completed');
+      if (invalid && now === 17_000) rmSync(f.receipt);
+      if (now === 22_000) f.save('completed');
+    };
+    const result = await recoverAssignment(f.session, f.id, f.hc, 30_000, {
+      notifyBlocked(task) { assert.equal(task.id, f.id); notices.push(now); },
+    });
+    assert.equal(result.id, f.id);
+    assert.equal(result.state, 'completed');
+    assert.equal(f.sends.length, 1);
+    assert.equal(now, completedAt);
+    assert.deepEqual(notices, invalid ? [12_000] : []);
+  });
+}
+
+test('sustained blocking alerts once during the original wait and prioritizes receipts and ownership', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const scenario of ['persistent', 'short', 'receipt', 'completed', 'writer', 'replacement', 'trust', 'unknown', 'stale hint']) {
+    const f = await pendingWorker(t);
+    now = 0;
+    f.row.status = 'blocked';
+    const notices: number[] = [];
+    const runtime = path.join(f.session.dir, 'runtime.json');
+    if (scenario === 'stale hint') {
+      const current = JSON.parse(readFileSync(runtime, 'utf8'));
+      current.assignments[f.id].cliBlocked = true;
+      writeFileSync(runtime, JSON.stringify(current));
+      f.row.status = 'idle';
+    }
+    f.hc.readOutput = async () => {
+      if (now === 12_000) {
+        if (scenario === 'receipt') f.save('completed');
+        if (['writer', 'replacement', 'completed'].includes(scenario)) {
+          const current = JSON.parse(readFileSync(runtime, 'utf8'));
+          if (scenario === 'writer') current.writer = { id: randomUUID(), pid: process.pid, createdAt: Date.now(), generation: 1 };
+          if (scenario === 'replacement') current.providers['builder/1'].instance = randomUUID();
+          if (scenario === 'completed') current.assignments[f.id].state = 'completed';
+          writeFileSync(runtime, JSON.stringify(current));
+        }
+      }
+      return 'Private prompt text';
+    };
+    f.hc.waitForOutput = async (_, ms) => {
+      now += ms;
+      if (scenario === 'short') f.row.status = now === 7000 ? 'idle' : 'blocked';
+      if (scenario === 'unknown') f.row.status = undefined;
+      if (scenario === 'trust') f.row.records = { 'startup/trust': { kind: 'permission', state: 'blocked' } };
+      if (now >= (scenario === 'persistent' ? 22_000 : 17_000)) f.save('completed');
+    };
+    const result = await recoverAssignment(f.session, f.id, f.hc, 30_000, {
+      notifyBlocked(task) {
+        assert.equal(task.id, f.id);
+        notices.push(now);
+      },
+    });
+    assert.equal(result.state, 'completed', scenario);
+    assert.equal(f.sends.length, 1);
+    assert.deepEqual(notices, scenario === 'persistent' ? [12_000] : [], scenario);
+  }
 });
 
 test('a CLI still blocked at the deadline returns a transient hint and permits recovery', async t => {

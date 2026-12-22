@@ -27,6 +27,14 @@ the plan, the Advisor coordinates implementation, verification, review and
 You can step away if the checks run in isolation and your tools need no
 additional permissions.
 
+Use the conversation language and one task title across the three Gate
+documents. Lead with the decision or result and important exceptions.
+Keep routine cases brief. Explain high-risk assumptions and link to prior
+decisions and original logs. The Advisor separates verified facts, agreed
+choices and predictions that need testing. If you use [custom role
+contracts](configuration.md), compare them with the [bundled roles](../assets/roles/)
+after an update. Your files continue to replace the defaults.
+
 ## Continuous execution
 
 All four built-in Advisors can use the same execution path. Look for
@@ -195,6 +203,11 @@ Unresolved Blocker and Major findings still need a disposition.
 ## Dispatch and recover a Builder
 
 The Builder usually implements the change and its regression tests together.
+If the approved design contradicts the code, the Builder pauses with the
+trigger, actual behavior and source locations. Fix implementation errors
+within the approved scope. If the design cannot deliver the agreed behavior,
+keep a valid Gate 1 and reopen Gate 2. A changed business goal goes back
+to Gate 1. Preserve the original assertions and permissions throughout.
 Split the work when the plan requires stages or independent owners.
 DeltaSquad sends each assignment once. If the wait times out, the Advisor can
 [recover the original assignment](troubleshooting.md#an-assignment-timed-out).
@@ -480,6 +493,13 @@ hash alone cannot establish the meaning of an assertion.
 
 ### Resolve findings
 
+The Reviewer starts from the user's criteria and constructs an independent
+counterexample. For example, a category reset might preserve the keyword
+only while the list contains matches. Check whether the plan, code and
+tests all missed the empty list. When Builder and Reviewer use the same
+model, disclose the risk of shared assumptions in the design, review and
+delivery note.
+
 If a mandatory check fails or a verified review leaves a Blocker or Major
 open, the Advisor can send the failure back to the Builder without another
 plan decision. Each repair stays within the approved scope. The Advisor
@@ -514,11 +534,29 @@ verify the fixes.
 
 ## Accept delivery
 
-When `delivery.ready` is true in `dsq status feature-search --json`, the
-Advisor can request **Gate 3**. Check the actual changes, original reports,
-test outputs and limitations before accepting. The Advisor's `03-review.md`
-is a summary. The decision binds the code and evidence. A current acceptance
-sets `approvals.gate3` to true. Further Builder work needs a new plan decision.
+When `delivery.ready` is true, the Advisor compares the original reports and
+test outputs with each agreed behavior. A Minor finding might question
+whether clearing a category preserves the keyword. Pause acceptance and
+investigate even if every check passed. Keep the working draft unmarked,
+preserve the sealed report and seek the appropriate decision. A Minor
+alone grants no automatic repair.
+
+Open `03-review.md` with the user-visible outcome and exceptions. Distinguish
+direct tests, review-only support, partial results, unverified cases and
+failures. Cite the evidence for each conclusion. These are writing guidelines.
+DSQ checks the file and its binding without interpreting the prose.
+
+Copy `delivery.deliveryMarker` from `dsq status feature-search --json` or
+`deliveryMarker` from the serial ready result onto the last nonblank line
+exactly once. Request Gate 3. The short view separates the Advisor's excerpt
+from DSQ's check sources and counts, skipped coverage, review and findings.
+Inspect the frozen draft and evidence in **View details** or type `DETAILS`
+in the [separate terminal](cli.md#review-a-pending-decision).
+
+Edits while waiting require a fresh request. After acceptance, editing the
+working note leaves the decision and its snapshot intact. A current
+acceptance sets `approvals.gate3` to true. Further Builder work needs a new
+plan decision.
 
 If the code changes after review, earlier assignments can still show
 `completed` while their evidence becomes stale. For an in-scope edit, capture

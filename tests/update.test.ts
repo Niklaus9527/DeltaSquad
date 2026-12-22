@@ -80,7 +80,14 @@ function fixture(t: TestContext) {
 
 test('version checks are opt-in, stable-only and never download packages or downgrade', t => {
   const { run } = fixture(t);
-  assert.doesNotMatch(run(['--version']).stdout, /GET/);
+  const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+  assert.equal(lock.version, current);
+  assert.equal(lock.packages[''].version, current);
+  assert.deepEqual(JSON.parse(readFileSync(sessionProtocol, 'utf8')), { version: 1 });
+  const version = run(['--version']);
+  assert.equal(version.status, 0, version.stderr);
+  assert.equal(version.stdout.trim(), current);
+  assert.doesNotMatch(version.stdout, /GET/);
   const check = run(['update', '--check'], { PIPE: '1' });
   assert.equal(check.status, 0, check.stderr);
   assert.match(check.stdout, /update available/);

@@ -7,7 +7,7 @@ import { pending } from '../scope.js';
 import { getAdapter } from '../adapters/agent/index.js';
 import { pinSessionTools, queueRepair, type serialView } from '../serial.js';
 import { dispatchAssignment, recoverAssignment, stopManagedRoles, withCurrentSession,
-  type AttachOptions, type AgentHost, type Session } from '../session.js';
+  type AttachOptions, type AgentHost, type BlockNotice, type Session } from '../session.js';
 import { readRuntime, writerIdentity } from '../session/binding.js';
 import { loadSession, managedWorkers } from '../session/store.js';
 import { workerInputActive } from '../session/runtime.js';
@@ -40,7 +40,10 @@ function draft(s: Session, file: unknown, text: unknown) {
 // Only the view supplies session identity, executables, environment and Core.
 // This interface cannot approve, type into a terminal or evaluate a command.
 export function advisorActions(s: Session, options: AttachOptions, hc: AgentHost, signal: AbortSignal, owns: () => boolean,
-  files?: ReturnType<typeof serialView>['files']) {
+  files?: ReturnType<typeof serialView>['files'], notifyBlocked?: BlockNotice) {
+  const notice: BlockNotice | undefined = notifyBlocked && ((task, runtime) => {
+    if (!signal.aborted && owns()) notifyBlocked(task, runtime);
+  });
   function guard() {
     if (signal.aborted || !owns() || readRuntime(s)?.stopping) throw new Error('Advisor view changed or stopping');
   }
@@ -115,12 +118,14 @@ export function advisorActions(s: Session, options: AttachOptions, hc: AgentHost
           return pin(name);
         }, noWait: true }, hc);
         if (task.state !== 'intent' || input.wait === false) return task;
-        return recoverAssignment(s, task.id, hc, 600_000, 'recover', { source: 'dispatch', started: performance.now() }, signal);
+        return recoverAssignment(s, task.id, hc, 600_000, {
+          clock: { source: 'dispatch', started: performance.now() }, signal, notifyBlocked: notice,
+        });
       }
       case 'collect':
         fields(input, 'id');
         if (!isUuid(input.id)) throw new Error('Expected original assignment ID');
-        return recoverAssignment(s, input.id, hc, 600_000, 'recover', undefined, signal);
+        return recoverAssignment(s, input.id, hc, 600_000, { signal, notifyBlocked: notice });
       case 'release': {
         fields(input, 'id');
         if (!isUuid(input.id)) throw new Error('Expected blocked assignment ID');
