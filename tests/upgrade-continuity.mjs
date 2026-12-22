@@ -156,14 +156,35 @@ test('updating from A to B preserves the live squad and the pending task on A', 
   writeFileSync(path.join(dir('pending'), '01-requirements.md'), 'Pending human decision');
   const gate = request('pending', '1');
   const before = runtime('ongoing');
+  // A pre-pinning Advisor blocks replacement while live. Its unchanged
+  // record must stop blocking once the original Core confirms its exit.
+  const { initSession } = await module('session/store.js');
+  const { newRuntime, persistRuntime, roleLabels } = await module('session/runtime.js');
+  const old = initSession(project, 'legacy', {}, env);
+  const saved = newRuntime(old, core);
+  const provider = { ...roles.advisor, instance: randomUUID(), phase: 'running', cwd: project };
+  const legacy = await hc.runRole({ name: 'legacy', cwd: project, env,
+    labels: roleLabels(old, saved, 'advisor/1', provider),
+    argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'] });
+  saved.providers['advisor/1'] = { ...provider, address: legacy.address };
+  persistRuntime(old, saved);
+  const blocked = await terminal('--import', valid, cli, 'update');
+  await waitFor(blocked, async () => (await hc.getTerminal(blocked.address)).state === 'finished');
+  assert.equal((await hc.getTerminal(blocked.address)).exit_code, 2);
+  assert.match(await hc.readOutput(blocked.address), /Unpinned session/);
+  assert.equal(dsq('--version'), A);
+  await hc.killAndRemove(legacy.address);
   for (const hook of [missing, conflict, valid]) {
     const update = await terminal('--import', hook, cli, 'update');
     await waitFor(update, async () => (await hc.getTerminal(update.address)).state === 'finished');
     const output = await hc.readOutput(update.address);
     assert.equal((await hc.getTerminal(update.address)).exit_code, hook === valid ? 0 : 2, output);
     if (hook !== valid) assert.match(output, /Incompatible session protocol/);
+    else assert.match(output, /Active sessions continuing on their original builds: 2/);
     assert.equal(dsq('--version'), hook === valid ? B : A);
   }
+  assert.deepEqual(runtime('legacy'), saved);
+  t.diagnostic('A live unpinned Advisor deferred installation. Its stale record remained unchanged across the update.');
   assert.deepEqual(await hc.coreIdentity(), core);
   assert.deepEqual(await role('ongoing', 'advisor', A), advisor);
   assert.deepEqual(await role('ongoing', 'builder', A), builder);

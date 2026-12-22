@@ -168,6 +168,11 @@ can select the installed build when the session is idle. All builds share
 worktree reservations, session locks and the same human decision rules.
 
 The updater checks the session protocol marker in the verified archive.
+For a session without a saved build, it uses the same idle check as resume.
+The original Core must confirm that every recorded role finished or left.
+Its identity and process must remain stable across those probes.
+The updater leaves the records intact and rechecks them and outstanding
+work under the installation lock. Only verified builds can keep working.
 If compatibility, installation identity or active state cannot be verified,
 the installation waits for a new explicit request. Old copies are retained.
 One state directory cannot establish that all users of a prefix have
