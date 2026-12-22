@@ -13,7 +13,7 @@ import { checkEnvironment, hasPendingVerification, waitForVerification } from '.
 import { resolveCommand } from './shared/process.js';
 import { redactDiagnosticsText } from './adapters/host/index.js';
 import { pending } from './scope.js';
-import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type BlockNotice, type DispatchResult, type AgentHost, type Session } from './session.js';
+import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type BlockNotice, type DispatchResult, type AgentHost, type Runtime, type Session } from './session.js';
 import { advisorInput, readRuntime, writerIdentity } from './session/binding.js';
 import { isSingleLineText, isUuid } from './shared/validation.js';
 import { canStartSerial, serialFile as file, readSerial as read, type Run, type Repair } from './control/serial-state.js';
@@ -34,6 +34,8 @@ function message({ id, approval, writer }: Run, { digest, note, until }: Repair,
 
 export async function waitForSerial(s: Session, id: string, key: ReturnType<typeof repairKey> | undefined, valid = () => true) {
   const start = Date.now();
+  // Keep the caller joined while the exact writer that owns the one-use
+  // response is live. Only a missing slot needs a short publication window.
   while (valid()) {
     const slot = read(s);
     if (slot?.id === id) {
@@ -45,7 +47,6 @@ export async function waitForSerial(s: Session, id: string, key: ReturnType<type
       }
       if (slot.writer !== writer(s) || (slot.status === 'waiting' && (slot.repair?.until ?? 0) < Date.now())) break;
     } else if (Date.now() - start > 2000) break;
-    if (Date.now() - start > 1_800_000) break;
     await delay(250);
   }
   return { status: 'unknown', next: 'Inspect status and recover original UUIDs. Do not resend.' };
@@ -183,6 +184,7 @@ function summary(state: Delivery) {
 export function serialView(s: Session, options: AttachOptions, hc: AgentHost, signal: AbortSignal, owns: () => boolean,
   notifyTrust?: (role: 'builder' | 'reviewer', workspace: string) => void, notifyBlocked?: BlockNotice) {
   let active = false;
+  let publish: (() => void) | undefined;
   let followup: (Run & { digest: string; pin: Launch; publicKey?: string }) | undefined;
   // A native file request never leaves this view to wait in a CLI client.
   // Bind the approval to this instance and retain the repair only in memory.
@@ -209,6 +211,14 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
     };
   }
 
+  // If the response file is temporarily unavailable, retry only publication
+  // on the next view poll. Keep the run occupied until that write succeeds.
+  function flush() {
+    publish!();
+    publish = undefined;
+    active = false;
+  }
+
   function begin(run: Run, pin: Launch, publicKey?: string, repair?: Diagnosis) {
     if (active || !valid() || writer(s) !== run.writer) throw new Error('Serial writer changed');
     atomicWriteJson(file(s), { ...run, status: 'running' });
@@ -217,12 +227,15 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
     // The view must continue servicing approvals and verification during this wait.
     void execute(run, pin, repair).catch(error => ({ status: 'paused', error: redactDiagnosticsText(String(error)) }))
       .then(result => {
-        if (!valid() || read(s)?.id !== run.id) return;
-        if ('repairDigest' in result && result.repairDigest) {
-          followup = { ...run, digest: result.repairDigest, pin, publicKey };
-        }
-        atomicWriteJson(file(s), { ...run, status: 'finished', result, publicKey });
-      }).catch(error => console.error(redactDiagnosticsText(String(error)))).finally(() => { active = false; });
+        publish = () => {
+          if (!valid() || read(s)?.id !== run.id || writer(s) !== run.writer) return;
+          if ('repairDigest' in result && result.repairDigest) {
+            followup = { ...run, digest: result.repairDigest, pin, publicKey };
+          }
+          atomicWriteJson(file(s), { ...run, status: 'finished', result, publicKey });
+        };
+        flush();
+      }).catch(error => console.error(redactDiagnosticsText(String(error))));
   }
 
   const wait = (id: string) => waitForSerial(s, id, undefined, valid);
@@ -244,6 +257,7 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
   }
 
   async function poll() {
+    if (publish) return flush();
     const expected = followup;
     const publicKey = expected?.publicKey;
     if (!publicKey || !valid() || read(s)?.status !== 'waiting') return;
@@ -287,13 +301,25 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
       const notice: BlockNotice | undefined = notifyBlocked && ((task, runtime) => {
         if (valid() && writerIdentity(runtime) === run.writer && read(s)?.id === run.id) notifyBlocked(task, runtime);
       });
-      const wait = { signal, notifyBlocked: notice };
+      const renew = (task: DispatchResult, runtime: Runtime) => {
+        const worker = runtime.providers[role + '/1'];
+        if (task.approvalId !== run.approval || task.digest !== sent.digest || task.owner !== process.pid
+          || task.role !== role || task.slot !== sent.slot || task.workspace !== plan.workspace
+          || !worker || worker.phase !== 'running' || worker.instance !== sent.provider?.instance
+          || task.provider?.instance !== worker.instance || task.provider.address !== worker.address) {
+          throw new Error('Serial worker changed. Recover the original assignment ' + id);
+        }
+        // A Builder is expected to change its files. A Reviewer must still
+        // see the exact candidate and verification evidence it received.
+        guard(role === 'reviewer');
+      };
+      const wait = { signal, notifyBlocked: notice, renew };
       const result = await recoverAssignment(s, id, hc, 600_000, { ...wait, clock: { source: 'dispatch', started } });
       if (!result.folderTrust || !valid()) return result;
       // Keep the live continuation while the user handles the provider's
       // own trust prompt. Collect the same UUID without dispatching again.
       notifyTrust?.(role, result.provider?.cwd ?? plan.workspace);
-      return recoverAssignment(s, id, hc, Math.max(0, started + 600_000 - performance.now()), wait);
+      return recoverAssignment(s, id, hc, 600_000, wait);
     }
     const paused = ({ id, state, error, cliError, cliBlocked, folderTrust }: DispatchResult) =>
       ({ status: 'paused', assignment: id, state, error: error && redactDiagnosticsText(error), cliError, cliBlocked, folderTrust });

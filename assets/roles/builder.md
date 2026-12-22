@@ -82,5 +82,13 @@ dispatched UUID. Choose `completed`, `failed` or `blocked`. If only a
 development check was unavailable and the assignment is complete, use
 `completed` and list the gap. Use `blocked` when the assignment itself
 cannot proceed. Do not wrap the line or use Markdown.
+
+Only when the design calls for a before/after reproducer, include an
+optional `reproduction` object on the completed receipt. Use three short
+single-line strings (up to 240 characters each). Give the starting revision
+or fixture in `baseline`, the failing assertion and observed diagnostic in
+`before`, then the same assertion and result in `after`. Remove secrets,
+personal data and private paths. Identify simulations and later reruns.
+If you lack a result, report the gap instead of reconstructing it.
 DeltaSquad saves the receipt. Never request additional
 filesystem permissions for it. Await the next explicit dispatch.

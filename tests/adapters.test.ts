@@ -9,6 +9,7 @@ import { roleIds, type DeclarativeAdapterManifest } from '../src/core/ports/agen
 import { canonicalWorkspace, configDir, ROLE_DEFS, writeGlobalConfig } from '../src/config.js';
 import { catalogReader, diagnostics, modelWarnings, roleModelWarning } from '../src/doctor.js';
 import { initSession, resolveRole } from '../src/session.js';
+import { approvalStatus, confirmApproval, planTemplate, requestApproval } from '../src/control/approvals.js';
 import { sha256 } from '../src/shared/hash.js';
 import { tokenizeCommand } from '../src/adapters/agent/custom.js';
 import { tomlQuote } from '../src/adapters/agent/codex.js';
@@ -129,6 +130,49 @@ test('agy builds across all roles create no files in isolated HOME or XDG direct
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('agy uses the model ID from a tabular catalog, including older saved selections', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-agy-tabs-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = isolatedEnv(root);
+  const model = 'example-high\tExample (High)';
+  executable(root, 'agy', 'console.log(' + JSON.stringify(model + '\n' + model) + ')');
+  const selected = { cli: 'agy', model };
+  const config = { version: 1 as const, roles: { advisor: selected, builder: selected, reviewer: selected } };
+  writeGlobalConfig(config, env);
+  const options = await adapters.agy.listModels('advisor', env);
+  assert.deepEqual(options.map(item => item.value), ['example-high']);
+  assert.deepEqual(await modelWarnings(config, env), []);
+  const s = initSession(root, 'tabular', {}, env);
+  for (const role of roleIds) assert.equal(s.roles[role].model, 'example-high');
+  assert.equal(valueAfter(adapters.agy.build(req({ model })).argv, '--model'), 'example-high');
+  assert.deepEqual(JSON.parse(readFileSync(path.join(configDir(env), 'config.json'), 'utf8')), config);
+});
+
+test('resuming a tabular agy Advisor selection keeps the original roles and approved plan', t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsq-agy-resume-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = isolatedEnv(root);
+  const worker = { cli: 'codex', model: 'example' };
+  writeGlobalConfig({ version: 1, roles: { advisor: { cli: 'agy', model: 'example-high' }, builder: worker, reviewer: worker } }, env);
+  const s = initSession(root, 'legacy', {}, env);
+  const metadata = path.join(s.dir, 'session.json');
+  s.roles.advisor.model += '\tExample (High)';
+  writeFileSync(metadata, JSON.stringify({ ...JSON.parse(readFileSync(metadata, 'utf8')), roles: s.roles }));
+  const plan = JSON.stringify({ ...planTemplate(s), files: ['index.js'],
+    checks: [{ id: 'unit', action: 'node-test', command: 'node --test --test-reporter=tap' }] });
+  writeFileSync(path.join(s.dir, 'plan.json'), plan);
+  writeFileSync(path.join(s.dir, '01-requirements.md'), 'Fix the example');
+  writeFileSync(path.join(s.dir, '02-design.md'), 'Only change index.js');
+  const approval = requestApproval(s, 'lightweight');
+  confirmApproval(s, approval.id);
+  const resumed = initSession(root, s.sessionId, {}, env);
+  assert.deepEqual(resumed.roles, s.roles);
+  assert.equal(readFileSync(path.join(s.dir, 'plan.json'), 'utf8'), plan);
+  assert.equal(approvalStatus(resumed).decisions?.gate2, approval.id);
+  assert.equal(valueAfter(adapters.agy.build(req({ model: resumed.roles.advisor.model })).argv, '--model'), 'example-high');
+});
+
 test('agy model discovery deduplicates and pins recommendations, failing gracefully', async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dsq-adapter-'));
   const oldPath = process.env.PATH;

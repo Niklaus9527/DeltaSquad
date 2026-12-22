@@ -29,6 +29,8 @@ the worker cannot find in the approved inputs.
   Example: “Review the full contract now, including empty input and
   regressions, and submit the final report.” Route gaps through approved checks.
 
+Collect all outstanding reviews of this worktree before sending another
+Builder. A visible report or chat message still needs its original receipt.
 For a repair or re-review add the prior finding IDs, sealed report path,
 trigger and expected result. Omit copied requirements, test matrices,
 absolute path lists, hashes, logs and receipt instructions.

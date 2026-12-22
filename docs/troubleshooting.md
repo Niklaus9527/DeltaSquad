@@ -121,6 +121,12 @@ approval, request another lightweight decision or restart at Gate 1.
 
 ## An assignment timed out
 
+For a serial plan, leave the original writable Advisor view open. As long
+as the same run and worker are verified, DSQ continues collecting a late
+reply. A long wait alone needs no new Gate 2. If ownership changed, use
+status to inspect the original task. Reopening a pending Gate cannot
+restart a running plan or transfer its authorization.
+
 **The Advisor checks the original assignment before sending another.**
 If the Advisor exited while a worker was still running, use
 `dsq resume feature-search`. The Advisor can check the

@@ -96,6 +96,8 @@ export interface AgentDriver {
   /** Optional process-local rules. Model selection never grants a tool permission. */
   canUseRoleFiles?(dir: string, env: NodeJS.ProcessEnv, role: RoleId): boolean | Promise<boolean>;
   readonly commandModel?: boolean;
+  /** Recover the exact ID from a previously saved catalog row. */
+  modelId?(selection: string): string;
   validateModel?(model: string): void;
   checkBinary(model?: string, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; path?: string; version?: string; bin?: string }>;
   checkAuth(env?: NodeJS.ProcessEnv): Promise<AuthStatus>;

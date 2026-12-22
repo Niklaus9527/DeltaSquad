@@ -64,6 +64,13 @@ running version. Focus on one question at a time.
 | v0.12.1 | Measure from plan approval to the Gate 3 request. Separate time before each dispatch, worker response, verification and final preparation. Compare first-pass and repair runs separately. |
 | v0.12.2 | Count startup status prompts separately from dispatch prompts. For a worker error, record time to detection, the independently confirmed cause and whether the original assignment recovered without another send. |
 
+For v0.15.2, compare `dispatch_result.observedAt` with the event's `ts`
+and the next candidate's `capturedAt` or next dispatch. Record the worker's
+finish-to-observation delay only if you independently saw it finish. Count
+renewed waits separately from new sends. Distinguish missing evidence,
+provider prompts, quota errors and ordinary waiting. Mark uncertain causes
+as unknown. Note any manual transfer of reproduction details.
+
 For comparisons, use similar tasks with the same acceptance checks, starting
 context, model capabilities and budget. Count time spent clarifying the
 request as well as time saved in review. Keep failed and abandoned tasks

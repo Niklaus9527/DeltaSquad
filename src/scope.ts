@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import path from 'node:path';
 import type { Assignment, Runtime, Session } from './session/types.js';
 import { atomicWriteJson, withStateLock } from './shared/files.js';
-import { isWorkerRole } from './core/ports/agent.js';
+import { isWorkerRole, type WorkerRole } from './core/ports/agent.js';
 import { canonicalWorkspace, hasPreviousRoles, ws6 } from './config.js';
 import { isSlotNumber, isUuid, isWorkspaceHash } from './shared/validation.js';
 
@@ -53,7 +53,7 @@ export function scopedFiles(workspace: string, files: string[]): string[] {
   return paths;
 }
 
-type Claim = { session: string; workspace: string; createdAt: string };
+type Claim = { session: string; workspace: string; createdAt: string; role?: WorkerRole };
 export const pending = (task: {state: string}) => ['preparing', 'intent', 'dispatch_unknown', 'blocked'].includes(task.state);
 
 // Status, evidence and worker input must agree on which assignment a
@@ -71,7 +71,7 @@ export function verifiedAssignments(rows: Runtime['assignments']): Assignment[] 
 }
 
 function holdsWorkspace(task: Assignment): boolean {
-  if (task.role !== 'builder' || ['completed', 'failed', 'interrupted'].includes(task.state)) return false;
+  if (['completed', 'failed', 'interrupted'].includes(task.state)) return false;
   if (task.state === 'preparing' && !task.provider && Number.isSafeInteger(task.owner) && task.owner > 0) {
     try { process.kill(task.owner, 0); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; }
@@ -109,7 +109,7 @@ function liveClaims(root: string, previous: Claim[], targetBucket: string, confl
       const assignments = runtime?.assignments;
       const tasks = assignments && typeof assignments === 'object' ? Object.values(assignments) : undefined;
       let damaged = runtime?.version !== 1 || !tasks || Array.isArray(assignments);
-      const workspaces = new Set<string>();
+      const workspaces = new Map<string, WorkerRole>();
       for (const task of tasks ?? []) {
         if (!task) { damaged = true; continue; }
         // Read old reservations without treating past reviews as writers or dropping active Builders.
@@ -117,17 +117,18 @@ function liveClaims(root: string, previous: Claim[], targetBucket: string, confl
         if (role === 'auditor' && hasPreviousRoles(session?.roles)) continue;
         if (!isWorkerRole(role)) damaged = true;
         else if (!holdsWorkspace(task)) continue;
-        const target = task.workspace ?? session?.workspace;
-        if (absolute(target)) workspaces.add(target);
-        else damaged = true;
-        // Older dispatches recorded an override only on the provider.
-        if (absolute(task.provider?.cwd)) workspaces.add(task.provider.cwd);
+        const target = task.workspace ?? task.provider?.workspace ?? session?.workspace;
+        if (!absolute(target)) damaged = true;
+        else if (workspaces.get(target) !== 'builder') workspaces.set(target, task.role === 'reviewer' ? 'reviewer' : 'builder');
+        // A Reviewer's cwd may be the report directory. Only legacy Builders
+        // used the provider cwd as their sole worktree override.
+        if (role === 'builder' && absolute(task.provider?.cwd)) workspaces.set(task.provider.cwd, 'builder');
       }
       if (damaged || typeof session?.createdAt !== 'string' || !session.createdAt || !absolute(session.workspace)) {
         const plan = readState<{workspace: string}>(path.join(dir, 'plan.json'));
-        const hints = [session?.workspace, plan?.workspace, ...workspaces];
+        const hints = [session?.workspace, plan?.workspace, ...workspaces.keys()];
         for (const [key, provider] of Object.entries(runtime?.providers ?? {})) {
-          if (key.startsWith('builder/')) hints.push(provider?.workspace, provider?.cwd);
+          if (key.startsWith('builder/') || key.startsWith('reviewer/')) hints.push(provider?.workspace, provider?.cwd);
         }
         if (bucket.name === targetBucket || hints.some(hint => absolute(hint) && conflicts(hint))) {
           throw new Error('Cannot verify workspace assignments: ' + dir);
@@ -136,7 +137,7 @@ function liveClaims(root: string, previous: Claim[], targetBucket: string, confl
         continue;
       }
       if (registered.get(dir) === session.createdAt) registered.delete(dir);
-      for (const workspace of workspaces) claims.push({ session: dir, workspace, createdAt: session.createdAt });
+      for (const [workspace, role] of workspaces) claims.push({ session: dir, workspace, role, createdAt: session.createdAt });
     }
   }
   // A missing owner blocks its own tree, not unrelated checkouts. Preserve
@@ -151,7 +152,8 @@ function liveClaims(root: string, previous: Claim[], targetBucket: string, confl
 
 // Fixed lock order: registry then session. Install the pointer first. A crash
 // before preparation leaves no live assignment, so the next check can recover.
-export async function reserveWorkspace<T>(session: {dir: string; createdAt: string}, workspace: string, reserve: () => Promise<T>): Promise<T> {
+export async function reserveWorkspace<T>(session: {dir: string; createdAt: string}, workspace: string,
+  reserve: () => Promise<T>, role: WorkerRole = 'builder'): Promise<T> {
   const dir = realpathSync(session.dir);
   const root = path.dirname(path.dirname(dir));
   const registry = path.join(root, '.worktrees');
@@ -169,12 +171,13 @@ export async function reserveWorkspace<T>(session: {dir: string; createdAt: stri
     const claims = liveClaims(root, previous, ws6(workspace), conflicts);
     for (const claim of claims) {
       if (claim.session === dir && claim.createdAt === session.createdAt) continue;
+      if (role === 'reviewer' && claim.role === 'reviewer') continue;
       if (conflicts(claim.workspace)) {
         throw new Error('Workspace busy in session ' + path.basename(claim.session) + '. Recover its assignment or confirm it has stopped.');
       }
     }
     if (!claims.some(claim => claim.session === dir && claim.workspace === workspace)) {
-      claims.push({ session: dir, workspace, createdAt: session.createdAt });
+      claims.push({ session: dir, workspace, role, createdAt: session.createdAt });
     }
     atomicWriteJson(file, claims);
     return reserve();

@@ -67,6 +67,12 @@ function toolPolicy(req: RolePolicy) {
   return ['--settings', req.settingsFile ?? JSON.stringify({ permissions: { allow } })];
 }
 
+// Newer catalogs print ID<TAB>label. Older setups may have saved the
+// entire row. Preserve plain names (including spaces) and custom IDs.
+function modelId(value: string) {
+  return /^([a-zA-Z0-9][\w./:-]*)\t[^\x00-\x1f\x7f]+$/.exec(value)?.[1] ?? value;
+}
+
 async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<ModelCatalog> {
   const result = await execSafe('agy', ['models'], { env, timeout });
   if (result.ok) {
@@ -75,7 +81,7 @@ async function modelCatalog(env: NodeJS.ProcessEnv, timeout = 5000): Promise<Mod
     // Older versions print a plain list. Never treat a broken JSON object as model IDs.
     const text = result.stdout.replace(/\x1b\[[0-9;]*m/g, '').trim();
     if (text && !/^[\[{]/.test(text)) {
-      const ids = text.split(/\r?\n/).map(line => line.replace(/^\s*[-*]\s*/, '').trim()).filter(Boolean);
+      const ids = text.split(/\r?\n/).map(line => modelId(line.replace(/^\s*[-*]\s*/, '').trim())).filter(Boolean);
       if (ids.length) return { source: 'cli', ids: [...new Set(ids)] };
     }
   }
@@ -94,12 +100,12 @@ export const agy: AgentDriver = {
   advisorHint: 'Use native file tools for drafts. CLI commands may still need confirmation.',
   checkBinary: (_model, env) => binaryCheck('agy', env),
   async checkAuth() { return 'unknown'; },
-  modelCatalog,
+  modelCatalog, modelId,
   async listModels(_role, env = process.env, catalog) {
     return modelOptions(recommended, catalog ?? await modelCatalog(env));
   },
   build(req) {
-    const argv = ['agy', ...(req.model ? ['--model', req.model] : [])];
+    const argv = ['agy', ...(req.model ? ['--model', modelId(req.model)] : [])];
     if (req.writeScope === 'report_dir' || req.writeScope === 'readonly') {
       argv.push('--mode', 'plan');
     }

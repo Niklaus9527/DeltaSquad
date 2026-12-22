@@ -356,7 +356,12 @@ intact. [Edit the named drafts and request again](troubleshooting.md#an-approval
 initial assignment and in-scope repairs. Checks, independent review and
 Gate 3 still apply.
 
-Dispatch requires `builder` or `reviewer` and defaults to slot 1. The default
+Collect every pending review of the worktree before dispatching another
+Builder. DSQ decides whether the next write is a repair from the collected
+evidence. A serial view rechecks ownership and the original assignment
+every 600 seconds and keeps waiting while they remain valid.
+
+Explicit dispatch requires `builder` or `reviewer` and defaults to slot 1. The default
 wait is 600 seconds. Set `DELTASQUAD_DISPATCH_TIMEOUT_MS` in milliseconds or
 use `--timeout <seconds>` with a positive integer for a single call.
 `--no-wait` sends once and returns. Use `--status` with the original UUID

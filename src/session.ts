@@ -160,7 +160,7 @@ export async function dispatchAssignment(session: Session, role: RoleId, slot: n
       owner: process.pid, state: 'preparing' };
     return prepared;
   });
-  const task = await (role === 'builder' ? reserveWorkspace(session, workspace, reserve) : reserve());
+  const task = await reserveWorkspace(session, workspace, reserve, role);
   if (!task) return recoverAssignment(session, id, hc, timeout, { notifyBlocked });
 
   // Only the reservation winner records entry, including the time spent acquiring it.
@@ -276,12 +276,13 @@ type RecoveryOptions = {
   clock?: ReceiptClock;
   signal?: AbortSignal;
   notifyBlocked?: BlockNotice;
+  renew?: (task: DispatchResult, runtime: Runtime) => void;
 };
 
 // A later --status call has its own monotonic clock, never a duration since another process sent.
 export async function recoverAssignment(session: Session, id: string, hc: AgentHost = createHost(), timeoutMs = 0,
-  { mode = 'recover', clock = { source: 'recovery', started: performance.now() }, signal, notifyBlocked }: RecoveryOptions = {}): Promise<DispatchResult> {
-  const deadline = performance.now() + timeoutMs;
+  { mode = 'recover', clock = { source: 'recovery', started: performance.now() }, signal, notifyBlocked, renew }: RecoveryOptions = {}): Promise<DispatchResult> {
+  let deadline = performance.now() + timeoutMs;
   let interval = 1000;
   let useSignal = true;
   let earlyRead = true;
@@ -292,13 +293,23 @@ export async function recoverAssignment(session: Session, id: string, hc: AgentH
     const final = performance.now() >= deadline;
     let task: DispatchResult | undefined;
     try {
-      const result = await readAssignment(session, id, hc, final ? 'final' : read, clock);
+      const result = await readAssignment(session, id, hc, final && !renew ? 'final' : read, clock);
       task = result.task;
       read = task.cliError ? 'confirm-error' : 'poll';
       // Core may have rejected delivery to an already blocked worker.
       // An explicit status wait can still collect a late receipt by UUID.
       if (mode === 'failed-send' && task.cliBlocked) return task;
-      if (result.stopWaiting || final || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
+      if (result.stopWaiting || (task.state !== 'intent' && task.state !== 'dispatch_unknown')) return task;
+      // A live serial owner can renew observation, never the send. An ordinary
+      // caller retains its original deadline and final read.
+      if (renew && result.live === false) return task;
+      if (final) {
+        if (!renew || !result.live || task.error || timeoutMs <= 0) return task;
+        renew(task, result.snapshot);
+        recordDiagnostic(session, 'dispatch_wait', { assignment_id: id, role: task.role, slot: task.slot,
+          elapsedMs: Math.round(performance.now() - clock.started) });
+        deadline = performance.now() + timeoutMs;
+      }
       if (notifyBlocked) {
         writer ??= writerIdentity(result.snapshot);
         const provider = task.provider;
@@ -345,7 +356,7 @@ async function readAssignment(session: Session, id: string, hc: AgentHost, read:
   const snapshot = await updateRuntime(session, hc, async runtime => runtime);
   const prior = snapshot.assignments[id];
   if (!prior || prior.id !== id) throw new Error('Unknown assignment ID');
-  if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true, snapshot };
+  if (prior.state === 'preparing' || !pending(prior)) return { task: prior, stopWaiting: true, snapshot, live: undefined };
   // Older runtime data may contain transient hints. Only the fresh probe can signal a block.
   const { cliBlocked, cliError, folderTrust, ...assignment }: DispatchResult = prior;
   return { ...await collectTaskReceipt(session, snapshot, assignment, hc, read, clock), snapshot };

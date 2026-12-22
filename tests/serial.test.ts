@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, realpathSync, existsSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -420,6 +420,97 @@ test('real Core serial round trip: failing check, one explicit repair, verified 
   assert.equal(deliveryStatus(s, approvedPlan(s)).ready, true);
   assert.equal(approvedPlan(s).accepted, undefined);
   await assert.rejects(requestRepair(s, first.repairToken, 'Do not repeat'), /current serial/);
+});
+
+test('a serial client keeps its original response across the 30 minute boundary', async t => {
+  const { s, write } = fixture(t);
+  const runtime = newRuntime(s, { id: 'core', pid: process.pid });
+  runtime.writer = { id: randomUUID(), pid: process.pid, createdAt: Date.now(), generation: 1 };
+  write('runtime.json', JSON.stringify(runtime));
+  const id = randomUUID(), run = { id, approval: id, writer: writerIdentity(runtime) };
+  mkdirSync(join(s.dir, 'control'), { recursive: true });
+  write('control/serial.json', JSON.stringify({ ...run, status: 'running' }));
+  const now = Date.now();
+  let polls = 0;
+  t.mock.method(Date, 'now', () => now + polls * 1_800_001);
+  const result = await waitForSerial(s, id, undefined, () => {
+    if (++polls === 2) write('control/serial.json', JSON.stringify({ ...run, status: 'finished', result: { status: 'ready' } }));
+    return polls <= 2;
+  });
+  assert.equal(result?.status, 'ready');
+});
+
+test('real Core serial keeps one run through late Builder and Reviewer receipts', live, async t => {
+  if (!available(t)) return;
+  const { s, write, launch } = fixture(t);
+  write('finding', 'pass checks, request review');
+  const { start, key, request, drive, hc } = await launch();
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  t.mock.method(performance, 'now', () => now() + offset);
+  const read = hc.readOutput.bind(hc);
+  const reads = new Map<string, number>();
+  t.mock.method(hc, 'waitForOutput', async () => { offset += 100; });
+  t.mock.method(hc, 'readOutput', async (address: string) => {
+    const count = reads.get(address) ?? 0;
+    reads.set(address, count + 1);
+    // Hold each real worker's output until two observation windows have elapsed.
+    const jump = [599_000, 1_000, 1_000, 1_201_000][count];
+    if (!jump) return read(address);
+    offset += jump;
+    return '';
+  });
+  start();
+  const result = await drive(waitForSerial(s, request.id, key));
+  assert.equal(result.status, 'diagnose', JSON.stringify(result));
+  assert.equal((await drive(waitForSerial(s, request.id, key))).status, 'diagnose');
+  assert.deepEqual(readAssignments(s).map(row => [row.role, row.state]),
+    [['builder', 'completed'], ['reviewer', 'completed']]);
+  assert.equal(reads.size, 2);
+  const events = readFileSync(join(s.dir, 'events.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  assert.equal(events.filter(event => event.type === 'verification_started').length, 1);
+  assert.equal(events.filter(event => event.type === 'dispatch_result' && event.state === 'completed').length, 2);
+  assert.deepEqual(new Set(events.filter(event => event.type === 'dispatch_wait').map(event => event.role)),
+    new Set(['builder', 'reviewer']));
+});
+
+test('real Core serial cannot extend a wait after the approved inputs change', live, async t => {
+  if (!available(t)) return;
+  const { s, write, launch } = fixture(t);
+  const { start, key, request, drive, hc } = await launch();
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  t.mock.method(performance, 'now', () => now() + offset);
+  t.mock.method(hc, 'readOutput', async () => {
+    write('02-design.md', 'Changed during implementation');
+    offset += 601_000;
+    return '';
+  });
+  start();
+  const result = await drive(waitForSerial(s, request.id, key));
+  assert.equal(result.status, 'paused');
+  assert.match(JSON.stringify(result), /stale/i);
+  assert.deepEqual(readAssignments(s).map(row => row.role), ['builder']);
+  assert.ok(!existsSync(join(s.dir, 'control/verification.json')));
+});
+
+test('real Core serial retries a failed final publication without sending work again', live, async t => {
+  if (!available(t)) return;
+  const { s, write, launch } = fixture(t);
+  const { start, view } = await launch();
+  write('02-design.md', 'Changed before first dispatch');
+  const dir = join(s.dir, 'control');
+  const slot = () => JSON.parse(readFileSync(join(dir, 'serial.json'), 'utf8'));
+  start();
+  // The synchronous stale-input rejection will be published on the next microtask.
+  chmodSync(dir, 0o500);
+  try {
+    await delay(25);
+    if (process.getuid?.() !== 0) assert.equal(slot().status, 'running');
+  } finally { chmodSync(dir, 0o700); }
+  await view.poll();
+  assert.match(slot().result.error, /stale/i);
+  assert.deepEqual(readAssignments(s), []);
 });
 
 test('real Core serial refuses an edited design before first send', live, async t => {

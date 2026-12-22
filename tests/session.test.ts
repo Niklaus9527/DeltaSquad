@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { canonicalWorkspace, configDir, stateRoot, resolveAssetsDir, ws6, writeGlobalConfig, readGlobalConfig, type GlobalConfig } from '../src/config.js';
 import { reserveWorkspace } from '../src/scope.js';
+import { builderReproduction } from '../src/receipts.js';
 import { initSession, loadSession, effectiveRoles, roleContract, listSessions, buildRoleCommand, reconcileRole, dispatchAssignment, recoverAssignment, stopManagedRoles, listRuntime, roleDisplayLabel, refreshFrontendNames, attachSession, advisorConnection, claimSessionWriter, releaseSessionWriter, type AgentHost } from '../src/session.js';
 import { approvalStatus, approvedPlan, requestApproval, confirmApproval, planTemplate, type Gate } from '../src/control/approvals.js';
 import { captureCandidate, ensureBaseline, recordChecks } from '../src/control/evidence.js';
@@ -3124,6 +3125,88 @@ async function pendingWorker(t: { after(fn: () => void): void }, timestamps: boo
   };
   return { ...f, task, id, address, row, receipt, save, review, recover, stop, state, remove, report };
 }
+
+test('a narrow terminal can deliver a long Chinese reproduction without joining different replies', async t => {
+  const f = await pendingWorker(t);
+  const reproduction = { baseline: '原始'.repeat(100), before: '失败'.repeat(100), after: '通过'.repeat(100) };
+  const line = 'DSQ_RESULT ' + JSON.stringify({ assignment_id: f.id, role: 'builder', slot: 1, status: 'completed', reproduction });
+  const wrapped = line.match(/.{1,24}/g)!.join('\n');
+  assert.ok(wrapped.split('\n').length > 20);
+  f.output.set(f.address, wrapped.slice(0, -1) + '\n' + line.replace(f.id, randomUUID()));
+  assert.equal((await f.recover()).state, 'dispatch_unknown');
+  f.output.set(f.address, wrapped);
+  assert.deepEqual((await f.recover()).reproduction, reproduction);
+});
+
+test('a second session can review the same tree but cannot write until collection', async t => {
+  const f = await pendingWorker(t, false, true);
+  const other = initSession(f.session.workspace, 'other', {}, f.options.env);
+  await reconcileRole(other, 'advisor', 1, f.options, f.hc);
+  const claim = (role: 'reviewer' | 'builder') => reserveWorkspace(other, other.workspace, async () => true, role);
+  assert.equal(await claim('reviewer'), true);
+  await assert.rejects(claim('builder'), /Workspace busy/);
+  f.review();
+  assert.equal((await f.recover()).state, 'completed');
+  assert.equal(await claim('builder'), true);
+  f.handoff();
+  await dispatchAssignment(f.session, 'builder', 1, { ...f.options, noWait: true }, f.hc);
+  await assert.rejects(claim('reviewer'), /Workspace busy/);
+});
+
+test('malformed reproduction notes do not become review material', () => {
+  for (const before of [undefined, 1, {}, '', 'x'.repeat(241), 'two\nlines', '\u001b[31m', 'hide\u202etext']) {
+    assert.equal(builderReproduction({ baseline: 'v1', before, after: 'green' }), undefined);
+  }
+});
+
+test('only the completed Builder can supply bounded, attributed reproduction notes to its review', async t => {
+  const f = await pendingWorker(t);
+  const reproduction = { baseline: 'fixture v1', before: 'unit: expected 2, got 1', after: 'unit: 2 passed' };
+  const save = (note: object) => writeFileSync(f.receipt, JSON.stringify({
+    assignment_id: f.id, role: 'builder', slot: 1, status: 'completed', summary: 'unrelated text', reproduction: note,
+  }));
+  save({ ...reproduction, command: 'unrelated text' });
+  assert.equal((await f.recover()).state, 'completed');
+  save({ ...reproduction, before: 'replacement' });
+  f.verifyCandidate();
+  f.handoff(1, 'reviewer', { round: '1', lens: 'logic', report: 'reports/round-1-r1.md' });
+  const reviewer = await dispatchAssignment(f.session, 'reviewer', 1, { ...f.options, noWait: true }, f.hc);
+  const manifest = readFileSync(path.join(f.session.dir, 'handoffs/evidence-' + reviewer.documents!.evidence + '.json'), 'utf8');
+  assert.deepEqual(JSON.parse(manifest).builderReproductions, [{ assignmentId: f.id, ...reproduction }]);
+  assert.doesNotMatch(manifest, /unrelated text|replacement/);
+  const events = dispatchEvents(f, f.id);
+  assert.doesNotMatch(JSON.stringify(events), /fixture v1|unrelated text/);
+  const result = events.find(e => e.type === 'dispatch_result')!;
+  assert.ok(Date.parse(String(result.observedAt)) <= Date.parse(String(result.ts)));
+});
+
+test('a pending review protects its candidate until every report has been collected', async t => {
+  const f = await pendingWorker(t, false, true);
+  const { session, hc, options } = f;
+  const second = f.handoff(2, 'reviewer', { round: '1', lens: 'api', report: 'reports/round-1-r2.md' });
+  await dispatchAssignment(session, 'reviewer', 2, { ...options, noWait: true }, hc);
+  writeFileSync(path.join(session.dir, 'reports/round-1-r2.md'), 'DSQ_REVIEW ' + JSON.stringify({
+    assignment_id: second, candidateId: f.task.candidateId, round: 1, slot: 2, lens: 'api', findings: [
+      { id: 'R1', severity: 'Major', category: 'api', summary: 'Wrong result', status: 'open' },
+    ] }));
+  f.review();
+  f.handoff();
+  const build = () => dispatchAssignment(session, 'builder', 1, options, hc);
+  await assert.rejects(build(), /review/i);
+  assert.equal((await f.recover()).state, 'completed');
+  await assert.rejects(build(), /review/i);
+  assert.equal(f.sends.length, 2);
+  assert.equal((await recoverAssignment(session, second, hc)).state, 'completed');
+  const repair = await build();
+  assert.equal(repair.repairOf, f.task.candidateId);
+  mkdirSync(path.join(session.workspace, 'src'), { recursive: true });
+  writeFileSync(path.join(session.workspace, 'src/slot1.ts'), 'fixed');
+  f.verifyCandidate();
+  assert.equal(localStatus(session).delivery?.rounds, 1);
+  await recoverAssignment(session, second, hc);
+  assert.equal(localStatus(session).delivery?.rounds, 1);
+  assert.equal(f.sends.length, 3);
+});
 
 for (const stop of [false, true]) {
   test((stop ? 'stop' : 'recovery') + ' collects a Reviewer result without accepting changed dispatch materials', async t => {
