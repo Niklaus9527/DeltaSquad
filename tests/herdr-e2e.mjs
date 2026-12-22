@@ -604,6 +604,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       passed('verification-after-worker-stops', { request });
     }
     if (gui) appDo('agent.focus', { terminal: writerView.view.terminal });
+    const { delivery } = JSON.parse(dsq(project, ['status', 'login', '--json']));
+    assert.ok(delivery.ready && delivery.deliveryMarker);
+    writeFileSync(path.join(sessionDir(project), '03-review.md'),
+      'The original writer can still show a decision after worker stops. This replay uses scripted roles.\n' + delivery.deliveryMarker + '\n');
     const request = spawn(process.execPath, [cli, 'request-approval', '--session', 'login', '--dir', project,
       '--gate', '3', '--wait', '--timeout', '5', '--json'], {
       env: { ...env, DELTASQUAD_ROLE: 'advisor' }, shell: false, stdio: ['ignore', 'pipe', 'pipe'],
@@ -614,6 +618,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     const closed = once(request, 'close');
     await waitUntil(() => request.exitCode !== null || screen().includes('Approve and continue'), 'Approval panel');
     const visible = request.exitCode === null;
+    if (visible) {
+      assert.match(screen(), /original writer/);
+      assert.doesNotMatch(screen(), /dsq-delivery/);
+    }
     if (gui && visible) execute('herdr-app', ['shot', path.join(evidence, 'after-stops.png')]);
     const [code] = await closed;
     assert.equal(code, 1, error);

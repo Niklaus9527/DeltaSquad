@@ -3,6 +3,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWriteJson } from './shared/files.js';
 import { workerRoleIds } from './core/ports/agent.js';
+import { remainingFindingSources } from './core/progress.js';
 import { getAdapter } from './adapters/agent/index.js';
 import { approvedPlan, draftPlan, pendingApproval, type Plan } from './control/approvals.js';
 import { captureCandidate, deliveryStatus, readAssignments } from './control/evidence.js';
@@ -12,7 +13,7 @@ import { checkEnvironment, hasPendingVerification, waitForVerification } from '.
 import { resolveCommand } from './shared/process.js';
 import { redactDiagnosticsText } from './adapters/host/index.js';
 import { pending } from './scope.js';
-import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type DispatchResult, type AgentHost, type Session } from './session.js';
+import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type BlockNotice, type DispatchResult, type AgentHost, type Session } from './session.js';
 import { advisorInput, readRuntime, writerIdentity } from './session/binding.js';
 import { isSingleLineText, isUuid } from './shared/validation.js';
 import { canStartSerial, serialFile as file, readSerial as read, type Run, type Repair } from './control/serial-state.js';
@@ -149,9 +150,29 @@ export function pinSessionTools(s: Session, plan: Plan, roles: readonly (keyof S
 type Diagnosis = Pick<Repair, 'digest' | 'note'>;
 type Launch = NonNullable<ReturnType<typeof serialTools>>;
 type Delivery = ReturnType<typeof deliveryStatus>;
+
+export function reviewRecheck({ reports, unresolved }: Pick<Delivery, 'reports' | 'unresolved'>) {
+  const open = remainingFindingSources(reports);
+  const minor = open.map(row => row.finding).filter(item => item.severity === 'Minor');
+  const findings = [...unresolved, ...minor];
+  if (!findings.length) return [];
+  const previous = reports.filter(row => row.integrity === 'verified').at(-1);
+  const byId = new Map(open.map(row => [row.finding.id, row.source]));
+  const ids = findings.map(item => item.id);
+  const sources = findings.flatMap(item => {
+    // Returning to an earlier revision can reopen its original severe finding
+    // even after another revision resolved it. The ledger retains that entry.
+    const source = byId.get(item.id) ?? reports.find(row => row.findings.includes(item));
+    if (!source || source === previous) return [];
+    return [{ id: item.id, report: source.report, original: source.original }];
+  });
+  return ['Recheck prior findings: ' + JSON.stringify({ ids, report: previous?.original, ...(sources.length && { sources }) })];
+}
+
 function summary(state: Delivery) {
   const { ready, changed, candidateId, rounds, issues, unresolved, reports, checks, repair } = state;
   return { status: ready ? 'ready' : repair && !repair.prior ? 'diagnose' : 'paused', candidateId, changed, rounds, issues, unresolved,
+    ...(ready && { deliveryMarker: state.deliveryMarker }),
     reports: reports.filter(r => r.candidateId === candidateId).map(r => r.report),
     checks: checks.map(c => ({ id: c.id, status: c.status, ...('output' in c &&
       { output: c.output, passed: c.passed, failed: c.failed, skipped: c.skipped }) })),
@@ -159,7 +180,7 @@ function summary(state: Delivery) {
 }
 
 export function serialView(s: Session, options: AttachOptions, hc: AgentHost, signal: AbortSignal, owns: () => boolean,
-  notifyTrust?: (role: 'builder' | 'reviewer', workspace: string) => void) {
+  notifyTrust?: (role: 'builder' | 'reviewer', workspace: string) => void, notifyBlocked?: BlockNotice) {
   let active = false;
   let followup: (Run & { digest: string; pin: Launch; publicKey?: string }) | undefined;
   // A native file request never leaves this view to wait in a CLI client.
@@ -262,12 +283,16 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
       }, serial: { id, body, guard }, noWait: true }, hc);
       if (sent.state !== 'intent') return sent;
       const started = performance.now();
-      const result = await recoverAssignment(s, id, hc, 600_000, 'recover', { source: 'dispatch', started }, signal);
+      const notice: BlockNotice | undefined = notifyBlocked && ((task, runtime) => {
+        if (valid() && writerIdentity(runtime) === run.writer && read(s)?.id === run.id) notifyBlocked(task, runtime);
+      });
+      const wait = { signal, notifyBlocked: notice };
+      const result = await recoverAssignment(s, id, hc, 600_000, { ...wait, clock: { source: 'dispatch', started } });
       if (!result.folderTrust || !valid()) return result;
       // Keep the live continuation while the user handles the provider's
       // own trust prompt. Collect the same UUID without dispatching again.
       notifyTrust?.(role, result.provider?.cwd ?? plan.workspace);
-      return recoverAssignment(s, id, hc, Math.max(0, started + 600_000 - performance.now()), 'recover', undefined, signal);
+      return recoverAssignment(s, id, hc, Math.max(0, started + 600_000 - performance.now()), wait);
     }
     const paused = ({ id, state, error, cliError, cliBlocked, folderTrust }: DispatchResult) =>
       ({ status: 'paused', assignment: id, state, error: error && redactDiagnosticsText(error), cliError, cliBlocked, folderTrust });
@@ -294,12 +319,10 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
     }
     const rounds = readAssignments(s).map(task => task.round ?? 0);
     const round = Math.max(0, ...rounds) + 1;
-    const ids = checked.unresolved.map(item => item.id);
-    const previous = checked.reports.filter(row => row.integrity === 'verified').at(-1);
     const review = await dispatch('reviewer', [
       'round: ' + round, 'lens: contract', 'report: reports/round-' + round + '-r1.md', '',
       'Review the complete approved contract and regressions. Submit the final report.',
-      ...(!ids.length ? [] : ['Recheck prior findings: ' + JSON.stringify({ ids, report: previous?.original })]),
+      ...reviewRecheck(checked),
     ].join('\n'), checked.digest);
     if (review.state !== 'completed') return paused(review);
     const result = deliveryStatus(s, current());

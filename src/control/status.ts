@@ -7,7 +7,7 @@ import { workerSignal, type Observations } from '../session/observations.js';
 import type { Assignment, Session } from '../session/types.js';
 import { modelFingerprint } from '../shared/hash.js';
 import { isSingleLineText } from '../shared/validation.js';
-import { expiredStart, inspectApprovals, previewApproval, type Plan } from './approvals.js';
+import { deliveryDraftReady, expiredStart, inspectApprovals, previewApproval, type Plan } from './approvals.js';
 import { deliveryStatus, readProgress, workspaceContinuity } from './evidence.js';
 import { serialObservation } from './serial-state.js';
 import { verificationHint } from './verification.js';
@@ -16,7 +16,9 @@ import { verificationHint } from './verification.js';
 export function nextAction(progress: Progress) {
   const { active, approvals, staleRequest, priorLightweight, problem, delivery, missingCheck, serial } = progress;
   const renew = approvals.gate1 ? 'Gate 2' : 'Gate 1 before Gate 2';
-  const replace = approvals.gate2 ? 'Recheck the candidate and evidence, then request Gate 3.' : 'Renew ' + renew + '.';
+  const draft = 'Complete 03-review.md with the outcome and exceptions, then append delivery.deliveryMarker on its own last line.';
+  const replace = !approvals.gate2 ? 'Renew ' + renew + '.' : progress.deliveryDraftReady === false
+    ? draft : 'Recheck the candidate and evidence, then request Gate 3.';
   const followUp = staleRequest ? ' Then replace the stale request. ' + replace : '';
   const reference = active && active.id + (active.error ? ' · ' + active.error : '');
   const worker = active && active.role + '/' + active.slot;
@@ -38,6 +40,7 @@ export function nextAction(progress: Progress) {
     case 'plan': return 'Advisor: request ' + renew + (priorLightweight ? ' or renew lightweight approval' : '');
     case 'problem': return 'Advisor: inspect verification failure: ' + problem;
     case 'accepted': return 'Accepted. Git and release actions require separate permission.';
+    case 'draft': return 'Advisor: ' + draft;
     case 'accept': return 'Advisor: request Gate 3';
     case 'audit': return 'Advisor: revisit the assumptions behind persistent findings before the next dispatch';
     case 'repair': {
@@ -120,6 +123,7 @@ export function localStatus(session: Session, events = recentEvents(session), ob
   // A changed draft invalidates further work, not ownership of the original send.
   const serial = (plan ?? lastPlan)?.execution && serialObservation(session, runtime, decisions.gate2?.id, active?.task);
   const action = nextAction({ stopping: runtimeStopping, invalidRuntime: !!runtimeError, expiredStart: needsStart,
+    deliveryDraftReady: details?.ready && !approvals.gate3 ? deliveryDraftReady(session, details.digest) : undefined,
     active, serial, approvals, staleRequest,
     priorLightweight: decisions.gate2?.gate === 'lightweight', problem, delivery: details, missingCheck: missing?.id });
   const next = typeof action === 'string' ? action : verificationHint(session, action.candidate, action.check, serial);

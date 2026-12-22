@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson, atomicWriteText } from '../shared/files.js';
 import { canonicalWorkspace } from '../config.js';
@@ -36,6 +36,7 @@ export interface Plan {
 
 const req = '01-requirements.md';
 const design = '02-design.md';
+const review = '03-review.md';
 export const sessionDocumentTemplates = Object.freeze({
   [req]: '# Requirements · Gate 1\n\nPending human approval.\n',
   [design]: '# Design & Mandatory Test Matrix · Gate 2\n\nPending human approval.\n',
@@ -217,9 +218,22 @@ const control = (ctx: Context, file: string) => path.join(realpathSync(ctx.dir),
 const indexPath = (ctx: Context) => control(ctx, 'approvals.json');
 export const hasApprovalRecord = (ctx: Context) => !!lstatSync(indexPath(ctx), { throwIfNoEntry: false });
 
-function read(file: string): string {
-  if (!lstatSync(file).isFile() || realpathSync(file) !== file) throw new Error(`Invalid approval file: ${file}`);
-  const bytes = readFileSync(file);
+function read(file: string, singleLink = false): string {
+  const entry = lstatSync(file);
+  if (!entry.isFile() || realpathSync(file) !== file || (singleLink && entry.nlink !== 1)) {
+    throw new Error('Invalid approval file: ' + file);
+  }
+  // Recheck the opened object. A draft can be replaced during a status read.
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let bytes: Buffer;
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.ino !== entry.ino || opened.dev !== entry.dev || (singleLink && opened.nlink !== 1)) {
+      throw new Error('Approval file changed: ' + file);
+    }
+    bytes = readFileSync(fd);
+    if (fstatSync(fd).ctimeMs !== opened.ctimeMs) throw new Error('Approval file changed: ' + file);
+  } finally { closeSync(fd); }
   const value = bytes.toString('utf8');
   if (!bytes.equals(Buffer.from(value)) || !value.trim()) throw new Error(`Missing UTF-8 content: ${file}`);
   return value;
@@ -356,13 +370,45 @@ function isDefaultPlaceholder(name: keyof typeof sessionDocumentTemplates, value
   return normalizeDraft(value) === normalizeDraft(sessionDocumentTemplates[name]);
 }
 
-function capture(ctx: Context, state: Ledger, gate: Gate, delivery?: Delivery) {
+export const deliveryMarker = (digest: string) => '<!-- dsq-delivery: ' + digest + ' -->';
+
+function deliveryDraft(ctx: Context, digest: string) {
+  const fix = 'Edit 03-review.md and put the current deliveryMarker from status --json alone on the last nonblank line.';
+  let value: string;
+  try {
+    value = read(path.join(realpathSync(ctx.dir), review), true);
+  } catch {
+    throw new Error('Expected a readable, nonempty regular UTF-8 file. ' + fix);
+  }
+  const lines = value.split(/\r?\n/);
+  while (lines.length && !lines.at(-1)!.trim()) lines.pop();
+  const last = lines.pop();
+  const body = lines.join('\n');
+  if (last !== deliveryMarker(digest) || /<!--\s*dsq-delivery\s*:/i.test(body)) {
+    throw new Error('Missing, duplicate or stale delivery marker. ' + fix);
+  }
+  // The original v0.6.0 placeholder and the current template are identical.
+  if (!body.trim() || isDefaultPlaceholder(review, body)) {
+    throw new Error('Replace the empty or default draft with the outcome and exceptions. ' + fix);
+  }
+  return value;
+}
+
+export function deliveryDraftReady(ctx: Context, digest: string) {
+  try { deliveryDraft(ctx, digest); return true; }
+  catch { return false; }
+}
+
+function capture(ctx: Context, state: Ledger, gate: Gate, delivery?: Delivery, saved?: Snapshot) {
   if (gate === 3) {
     const { id } = currentPlan(ctx, state);
     if (!delivery?.ready || !text(delivery.digest) || !delivery.summary?.trim()) {
       throw new Error(`Gate 3 delivery is not ready. ${delivery?.summary ?? 'Verify the current candidate first.'}`);
     }
-    return { parent: id, inputs: { 'Candidate and evidence': delivery.digest, Delivery: delivery.summary } as Record<string, string> };
+    const inputs: Record<string, string> = { 'Candidate and evidence': delivery.digest, Delivery: delivery.summary };
+    // Only pre-0.15 requests omit this input. Both original fields still participate in verify().
+    if (!saved || Object.hasOwn(saved.inputs, review)) inputs[review] = deliveryDraft(ctx, delivery.digest);
+    return { parent: id, inputs };
   }
   const prior = gate === 2 ? active(ctx, state, 1) : undefined;
   const inputs = drafts(ctx, gate);
@@ -536,7 +582,7 @@ function currentRequest(ctx: Context, state: Ledger, id: string, delivery?: Deli
   if (!ref || ref.id !== id) throw new Error('Unknown or superseded approval request');
   const saved = snapshot(ctx, ref);
   if (ref.start && ref.start !== saved.start) throw new Error('Unapproved start request');
-  const { parent, inputs } = capture(ctx, state, ref.gate, delivery);
+  const { parent, inputs } = capture(ctx, state, ref.gate, delivery, saved);
   if (parent !== saved.parent) throw new Error('Approval request has a stale parent');
   verify(saved, inputs);
   return preview(ref, saved);
@@ -553,10 +599,69 @@ export function pendingApproval(ctx: Context) {
   return ledger(ctx).pending;
 }
 
-function excerpt(value: string) {
+function excerpt(value: string, limit = 180) {
   const prose = value.split('\n').filter(line => !/^\s*#/.test(line)).join(' ').trim();
-  const text = (prose || value).replace(/\s+/g, ' ');
-  return text.length > 180 ? text.slice(0, 179) + '…' : text;
+  const text = escapeTerminalText((prose || value).replace(/\s+/g, ' '));
+  return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+}
+
+const inline = (value: string) => escapeTerminalText(value.trim().replace(/\s+/g, ' '));
+const charWidth = (char: string) => char.charCodeAt(0) < 128 ? 1 : 2;
+function displayWidth(value: string) {
+  let cells = 0;
+  for (const char of value) cells += charWidth(char);
+  return cells;
+}
+
+// Match the decision menu's conservative display width, including the ellipsis.
+export function compactLine(value: string, cells = 79) {
+  const text = inline(value);
+  let width = 0, end = 0;
+  for (const char of text) {
+    width += charWidth(char);
+    if (width > cells) return text.slice(0, end) + '…';
+    if (width <= cells - 2) end += char.length;
+  }
+  return text;
+}
+
+// Keep consecutive headings with the next body paragraph. A leading #187
+// is ordinary text, and even a document title can contain an exception.
+function deliverySections(body: string) {
+  const heading = /^[ \t]*#{1,6}[ \t]+/;
+  const sections: string[] = [];
+  let lines: string[] = [], hasBody = false;
+  for (const line of body.split(/\r?\n/)) {
+    const title = heading.test(line);
+    if (hasBody && (title || !line.trim())) {
+      sections.push(inline(lines.join(' ')));
+      lines = [];
+      hasBody = false;
+    }
+    const text = line.replace(heading, '').trim();
+    if (!text) continue;
+    lines.push(text);
+    if (!title) hasBody = true;
+  }
+  if (lines.length) sections.push(inline(lines.join(' ')));
+  return sections;
+}
+
+export function deliveryExcerpt(ctx: Context, ref: Reference, requirements: string) {
+  const draft = snapshot(ctx, ref).inputs[review];
+  const prefix = draft === undefined ? 'Original requirements · ' : 'Advisor · ';
+  const sections = deliverySections(draft === undefined ? requirements : draft.slice(0, draft.lastIndexOf('<!-- dsq-delivery:')));
+  const budget = 156 - displayWidth(prefix);
+  const full = sections.join(' ');
+  if (displayWidth(full) <= budget) return prefix + full;
+  if (sections.length < 2) return prefix + compactLine(full, budget);
+
+  // Reserve up to half for the next section. Give unused space to either
+  // side and clip the whole remainder so omitted sections are always marked.
+  const tail = sections.slice(1).join(' ');
+  const available = budget - displayWidth(' · ');
+  const first = compactLine(sections[0], available - Math.min(Math.floor(available / 2), displayWidth(tail)));
+  return prefix + first + ' · ' + compactLine(tail, available - displayWidth(first));
 }
 
 // Build the short view from exactly what was shown for approval. Keep display

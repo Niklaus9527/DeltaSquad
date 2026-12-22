@@ -15,7 +15,7 @@ import { checkUpdate, prepareLaunch, resumeSession } from './session/continuity.
 import { currentInstallation, getInstallation, resolveBuild } from './installation.js';
 import {
   resolveRole, loadSession, loadExistingSession, listStoredSessions,
-  appendEvent, type RoleOverrides, type Session, type SessionSummary,
+  appendEvent, type BlockNotice, type RoleOverrides, type Session, type SessionSummary,
   reconcileRole, dispatchAssignment, recoverAssignment, listSessions, publicSessionSummary, attachSession, listRuntime, readViewerTarget, stopManagedRoles,
   advisorConnection, roleDisplayLabel, verifiedAdvisorAddress,
   claimSessionWriter, releaseViewerTarget, isSessionWriter,
@@ -47,7 +47,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.14.0');
+  .version('0.15.0');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -120,6 +120,13 @@ async function probeLiveRoles(session: Session, inspectViews = false) {
   return { observed, lines: [`Activity: ${activity}`, ...lines], runtime: { ...runtime, providers } };
 }
 
+const notifyBlocked: BlockNotice = ({ role, slot, id, instance }, runtime) => {
+  const help = process.platform !== 'win32' && hasWorkerView(runtime, instance)
+    ? ' Use Ctrl+\\ in the worker view for input options.' : '';
+  console.error(escapeTerminalText(role + '/' + slot + ' remains blocked. Check the worker CLI.' + help
+    + ' Still waiting for ' + id + '. Do not resend.'));
+};
+
 async function attachment(session: Session, id: string, address: string, observe: boolean,
   run: ViewerAttach, controller = new AbortController()): Promise<number> {
   const sessionDir = session.dir;
@@ -157,7 +164,7 @@ async function attachment(session: Session, id: string, address: string, observe
   const options = { dsqCommand: invocation(), viewerArgv, env: process.env };
   const serial = serialView(session, options, hc, controller.signal, ownsInput, (role, workspace) => {
     console.error(escapeTerminalText(`Folder trust required in ${role}/1 for ${workspace}. Open the worker view and check the CLI prompt.`));
-  });
+  }, notifyBlocked);
   const consent = localBatchConsent();
   const serviceGate = approvalListener(session, ownsInput, serial.prepare, consent);
   const warnings = new Set<string>();
@@ -184,7 +191,7 @@ async function attachment(session: Session, id: string, address: string, observe
     let channel: ReturnType<typeof advisorChannel> | undefined;
     return await interactiveAttachment(input, controller, run, verify, async ask => {
       if (expected.providers['advisor/1'].advisorRequests) await poll('advisor', async () => {
-        channel ??= advisorChannel(session, ownsInput, advisorActions(session, options, hc, controller.signal, ownsInput, serial.files));
+        channel ??= advisorChannel(session, ownsInput, advisorActions(session, options, hc, controller.signal, ownsInput, serial.files, notifyBlocked));
         channel.poll();
       });
       await poll('approval', () => serviceGate(ask));
@@ -461,14 +468,15 @@ program.command('dispatch', { hidden: true })
     }
     const timeout = timeoutMs(options.timeout);
     if (options.status !== undefined) {
-      console.log(JSON.stringify(await recoverAssignment(session, String(options.status), hc, timeout), diagnosticField, 2));
+      const result = await recoverAssignment(session, String(options.status), hc, timeout, { notifyBlocked });
+      console.log(JSON.stringify(result, diagnosticField, 2));
       return;
     }
     if (!options.role) throw new Error('Dispatch requires --role builder or --role reviewer');
     const assignment = await dispatchAssignment(session, options.role, slotNumber(options.slot), {
       dsqCommand: invocation(), viewerArgv, cwd: options.cwd as string | undefined,
       cli: options.cli as string | undefined, model: options.model as string | undefined,
-      timeoutMs: timeout, noWait: options.wait === false, preflight: warnWorkerModel,
+      timeoutMs: timeout, noWait: options.wait === false, preflight: warnWorkerModel, notifyBlocked,
     }, hc);
     // Offer a fresh ID for a possible repair without reserving work or changing recovery.
     const nextAssignmentId = assignment.role === 'reviewer' && assignment.state === 'completed' ? randomUUID() : undefined;

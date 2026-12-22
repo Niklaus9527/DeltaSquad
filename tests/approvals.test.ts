@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -8,7 +8,7 @@ import { withStateLock } from '../src/shared/files.js';
 import { canonicalWorkspace } from '../src/config.js';
 import {
   approvalOutcome, approvalStatus, approvedPlan, bindLightweight, inspectApprovals, confirmApproval, nodeTest, parsePlan, planTemplate, planSummary,
-  previewApproval, requestApproval, returnForDiscussion, setApprovalWait,
+  deliveryExcerpt, previewApproval, requestApproval, returnForDiscussion, sessionDocumentTemplates, setApprovalWait,
   type Context, type Delivery, type Gate, type Plan,
 } from '../src/control/approvals.js';
 
@@ -31,6 +31,7 @@ function fixture(t: TestContext) {
   write('02-design.md', 'Save atomically.\n');
   write('plan.json', JSON.stringify(plan));
   const approve = (gate: Gate, delivery?: Delivery) => {
+    if (gate === 3) write(review, draft(delivery!.digest));
     const request = requestApproval(ctx, gate, delivery);
     const preview = previewApproval(ctx, request.id, delivery);
     assert.equal(preview.digest, request.digest);
@@ -43,6 +44,10 @@ function fixture(t: TestContext) {
 const req = '01-requirements.md', design = '02-design.md';
 const defaultReq = '# Requirements · Gate 1\n\nPending human approval.\n';
 const defaultDesign = '# Design & Mandatory Test Matrix · Gate 2\n\nPending human approval.\n';
+const review = '03-review.md';
+const defaultReview = '# Independent Review · Gate 3\n\nPending human approval.\n';
+const marker = (digest: string) => '<!-- dsq-delivery: ' + digest + ' -->';
+const draft = (digest: string) => 'Edits survive restart. Offline recovery remains untested.\n' + marker(digest);
 
 function controlFiles(ctx: Context) {
   const dir = path.join(ctx.dir, 'control');
@@ -182,6 +187,7 @@ test('legacy decisions still support Gate 3 but a new Gate 2 requires fresh Gate
   assert.equal(approvedPlan(ctx).id, second.id);
   assert.equal(approvalStatus(ctx).gate2, true);
   const delivery = { ready: true, digest: 'candidate', summary: 'Verified' };
+  write(review, draft(delivery.digest));
   const pending = requestApproval(ctx, 3, delivery);
   rejectsWithoutWrites(ctx, () => requestApproval(ctx, 1), /01-requirements\.md/);
   rejectsWithoutWrites(ctx, () => requestApproval(ctx, 2), freshGate1);
@@ -327,13 +333,167 @@ test('Gate 2 binds exact plan bytes, roles, design and requirements', t => {
   assert.throws(() => requestApproval(ctx, 2), /Gate 1.*stale/);
 });
 
+test('Gate 3 rejects incomplete or unsafe drafts before publishing a snapshot or a wait', t => {
+  const { ctx, approve, write } = fixture(t);
+  approve('lightweight');
+  const delivery = { ready: true, digest: 'a'.repeat(64), summary: 'Verified' };
+  const end = marker(delivery.digest);
+  const reject = () => {
+    for (const until of [undefined, Date.now() + 30_000]) {
+      rejectsWithoutWrites(ctx, () => requestApproval(ctx, 3, delivery, until), /03-review\.md.*deliveryMarker/);
+    }
+    assert.equal(approvalStatus(ctx).pending, undefined);
+  };
+  reject();
+  for (const invalid of ['', '  \r\n', 'Conclusion only', end, '\n\t\n' + end + '\n',
+    defaultReview + end, sessionDocumentTemplates[review] + end,
+    '\n ' + defaultReview.replaceAll('\n', '\r\n') + ' \r\n' + end,
+    'Text ' + end, 'Text\n' + end + '\nAppendix', draft('b'.repeat(64)),
+    draft(delivery.digest) + '\n' + end, draft('old') + '\n' + end,
+    '<!-- dsq-delivery: bad -->\nText\n' + end, Buffer.concat([Buffer.from([255]), Buffer.from('\n' + end)])]) {
+    write(review, invalid);
+    reject();
+  }
+  const file = path.join(ctx.dir, review);
+  rmSync(file);
+  write('alias.md', draft(delivery.digest));
+  linkSync(path.join(ctx.dir, 'alias.md'), file);
+  reject();
+  rmSync(file);
+  if (process.platform !== 'win32') {
+    symlinkSync('alias.md', file);
+    reject();
+    rmSync(file);
+  }
+  mkdirSync(file);
+  reject();
+});
+
+test('Gate 3 freezes exact draft bytes while pending and preserves the accepted text after edits', t => {
+  const { ctx, approve, write } = fixture(t);
+  approve('lightweight');
+  const delivery = { ready: true, digest: 'a'.repeat(64), summary: 'Verified' };
+  const original = draft(delivery.digest).replaceAll('\n', '\r\n') + '\r\n  \n';
+  write(review, original);
+  const first = requestApproval(ctx, 3, delivery, Date.now() + 30_000);
+  const snapshot = () => JSON.parse(readFileSync(path.join(ctx.dir, 'control/request-' + first.id + '.json'), 'utf8'));
+  assert.equal(snapshot().inputs[review], original);
+  write(review, draft(delivery.digest));
+  rejectsWithoutWrites(ctx, () => confirmApproval(ctx, first.id, delivery), /stale.*03-review/);
+  assert.equal(approvalOutcome(ctx, first, () => delivery), 'stale');
+  const fresh = requestApproval(ctx, 3, delivery);
+  assert.notEqual(fresh.id, first.id);
+  const accepted = confirmApproval(ctx, fresh.id, delivery);
+  write(review, 'Unrelated change');
+  assert.equal(approvalStatus(ctx, delivery).gate3, true);
+  assert.deepEqual(previewApproval(ctx, fresh.id), accepted);
+  assert.equal(snapshot().inputs[review], original);
+});
+
+test('the limited Gate 3 excerpt reserves space for exceptions and reads only the frozen note', t => {
+  const { ctx, approve, write } = fixture(t);
+  approve('lightweight');
+  const delivery = { ready: true, digest: 'c'.repeat(64), summary: 'Verified' };
+  write(review, '# Search\n\nKeyword kept. ' + 'x'.repeat(300) + '\n\nOffline untested.\n' + marker(delivery.digest));
+  const pending = requestApproval(ctx, 3, delivery);
+  write(review, 'No exceptions.');
+  const excerpt = deliveryExcerpt(ctx, pending, 'Original requirements');
+  assert.match(excerpt, /Keyword kept.*Offline untested/);
+  assert.doesNotMatch(excerpt, /dsq-delivery|No exceptions|Original requirements/);
+  assert.ok(excerpt.length <= 200);
+});
+
+function gate3Excerpt(t: TestContext, body: string) {
+  const { ctx, approve, write } = fixture(t);
+  approve('lightweight');
+  const delivery = { ready: true, digest: 'a'.repeat(64), summary: 'Verified' };
+  const draft = body + '\n' + marker(delivery.digest);
+  write(review, draft);
+  const request = requestApproval(ctx, 3, delivery);
+  const text = deliveryExcerpt(ctx, request, 'Original requirements');
+  assert.ok(request.summary.includes(draft.replaceAll('\r', '\\u000d')));
+  assert.doesNotMatch(text, /dsq-delivery|[\n\r]/);
+  assert.ok([...text].reduce((sum, ch) => sum + (ch.charCodeAt(0) < 128 ? 1 : 2), 0) <= 156, text);
+  return text;
+}
+
+for (const newline of ['\n', '\r\n']) {
+  test('Gate 3 keeps all sections of a short draft with ' + (newline === '\n' ? 'LF' : 'CRLF'), t => {
+    const body = ['# 保存结果', '## 结论', '在线保存已通过。', '## 例外', '离线恢复仍会丢失草稿。'].join(newline.repeat(2));
+    const text = gate3Excerpt(t, body);
+    assert.match(text, /保存结果.*结论.*在线保存已通过。.*例外.*离线恢复仍会丢失草稿。/);
+    assert.doesNotMatch(text, /…|#/);
+  });
+}
+
+test('Gate 3 keeps an H1 exception and issue references as business text', t => {
+  const text = gate3Excerpt(t, '# 离线恢复仍会丢失草稿。\n\n#187 复现\n\n  ### 通过\n\n在线保存。');
+  assert.match(text, /Advisor · 离线恢复仍会丢失草稿。.*#187 复现.*通过.*在线保存。/);
+  assert.doesNotMatch(text, /…|# /);
+});
+
+test('Gate 3 groups opening headings with their body and budgets for the next exception', t => {
+  const body = '# 保存结果\n\n## 结论\n\n在线保存已通过。' + 'A中'.repeat(100) +
+    '\n\n## 例外\n\n#187 离线恢复仍会丢失草稿。';
+  assert.match(gate3Excerpt(t, body), /保存结果.*结论.*在线保存已通过。.*….*例外.*#187 离线恢复仍会丢失草稿。/);
+});
+
+test('Gate 3 uses spare space for later sections and marks a clipped tail', t => {
+  const body = 'Online OK.\n\nOffline untested.\n\n## 其他\n\n保留说明 ' + 'ab中'.repeat(100);
+  assert.match(gate3Excerpt(t, body), /Online OK\..*Offline untested\..*其他.*保留说明.*…$/);
+});
+
+test('Gate 3 marks a completely omitted trailing section', t => {
+  const body = 'A'.repeat(70) + '\n\n' + '中'.repeat(35) + '\n\nMore notes';
+  assert.match(gate3Excerpt(t, body), /A.*中.*…$/);
+});
+
+for (const extra of ['', 'x']) {
+  test('Gate 3 mixed-width excerpt at ' + (156 + extra.length) + ' display cells', t => {
+    // The prefix takes 11 cells, and each normalized paragraph break takes one.
+    const body = ['A'.repeat(70), '中'.repeat(35), 'end' + extra];
+    const text = gate3Excerpt(t, body.join('\n\n'));
+    if (extra) assert.match(text, /A.*中.*…/);
+    else assert.equal(text, 'Advisor · ' + body.join(' '));
+  });
+}
+
+for (const warning of ['#187 离线恢复仍会丢失草稿', '## 离线恢复仍会丢失草稿']) {
+  test('Gate 3 keeps the opening exception ' + warning, t => {
+    const text = gate3Excerpt(t, '# 保存结果\n\n' + warning + '\n\n在线保存已通过。');
+    assert.ok(text.includes(warning.replace(/^## /, '')));
+    assert.match(text, /保存结果.*在线保存已通过/);
+    assert.doesNotMatch(text, /## |…/);
+  });
+}
+
+test('legacy Gate 3 still checks both evidence inputs without requiring a working draft', t => {
+  const { ctx, approve, write } = fixture(t);
+  approve('lightweight');
+  const delivery = { ready: true, digest: 'c'.repeat(64), summary: 'Original evidence' };
+  write(review, draft(delivery.digest));
+  const pending = requestApproval(ctx, 3, delivery);
+  rewriteSnapshots(ctx, saved => { delete saved.inputs[review]; });
+  rmSync(path.join(ctx.dir, review));
+  const preview = previewApproval(ctx, pending.id, delivery);
+  assert.match(deliveryExcerpt(ctx, preview, approvedPlan(ctx).requirements), /Original requirements · Keep the result/);
+  for (const change of [{ digest: 'different' }, { summary: 'Replaced' }]) {
+    rejectsWithoutWrites(ctx, () => confirmApproval(ctx, pending.id, { ...delivery, ...change }), /stale/);
+  }
+  const accepted = confirmApproval(ctx, pending.id, delivery);
+  assert.equal(approvalStatus(ctx, delivery).gate3, true);
+  assert.deepEqual(previewApproval(ctx, pending.id), accepted);
+  rejectsWithoutWrites(ctx, () => requestApproval(ctx, 3, delivery), /03-review/);
+});
+
 test('Gate 3 requires fresh candidate evidence when requested, confirmed and subsequently inspected', t => {
-  const { ctx, approve } = fixture(t);
+  const { ctx, approve, write } = fixture(t);
   approve(1);
   approve(2);
   const view = { ready: true, digest: 'current version', summary: 'check and reviewer references' };
   const bad = { ...view, ready: false, summary: 'Missing original report' };
   assert.throws(() => requestApproval(ctx, 3, bad), /Missing original report/);
+  write(review, draft(view.digest));
   const pending = requestApproval(ctx, 3, view);
   assert.match(pending.summary, /check and reviewer references/);
   const modified = { ...view, digest: 'new version' };

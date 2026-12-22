@@ -7,7 +7,7 @@ import { isSingleLineText as text } from '../shared/validation.js';
 import { workerInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending, verifiedAssignments } from '../scope.js';
 import type { Assignment, Runtime } from '../session/types.js';
-import { approvedDocuments, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
+import { approvedDocuments, deliveryMarker, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
 import { baselineAdditions, compareSnapshots, explicitPaths, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
 import { persistentFindings, repairLimit, repairStop, reviewDecision, type Finding, type Review } from './decisions.js';
 
@@ -684,6 +684,7 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
   // Extra historical context is deliberately outside the signed delivery digest.
   const persistent = persistentFindings(history, rules.unresolved, plan.workspace, resumed);
   return { ...delivery, ...details, lastCandidate: candidateReference(state), repair,
+    ...(delivery.ready && { deliveryMarker: deliveryMarker(delivery.digest) }),
     ...(persistent.length ? { persistentFindings: persistent } : {}),
     gitDrift: current?.gitDrift ?? [],
     staleChecks: staleCheckIds(state, checks) };

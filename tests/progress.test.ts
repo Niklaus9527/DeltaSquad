@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { nextStep, type Progress } from '../src/core/progress.js';
+import { nextStep, observeBlock, type Progress } from '../src/core/progress.js';
 import { linkRepair } from '../src/core/review-context.js';
 
 const base: Progress = {
@@ -8,6 +8,25 @@ const base: Progress = {
   approvals: { gate1: true, gate2: true, gate3: false },
   active: { state: 'intent', role: 'builder', slot: 1, id: 'original' },
 };
+
+test('only one continuous block of the same assignment and process reaches the ten-second threshold', () => {
+  const worker = { id: 'task', instance: 'first', address: 'slot' };
+  const initial = observeBlock(undefined, worker, 30_000);
+  assert.equal(initial.notify, false);
+  const before = observeBlock(initial.state, worker, 39_999);
+  assert.equal(before.notify, false);
+  for (const change of [undefined, { id: 'new' }, { instance: 'second' }, { address: 'new' }, { instance: '' }]) {
+    const reset = observeBlock(before.state, change && { ...worker, ...change }, 40_000);
+    assert.equal(reset.notify, false);
+    assert.equal(observeBlock(reset.state, worker, 60_000).notify, false);
+  }
+  const first = observeBlock(before.state, worker, 40_000);
+  assert.equal(first.notify, true);
+  assert.ok(first.state && !first.state.notified, 'a due notice has not yet been delivered');
+  const retry = observeBlock(first.state, worker, 45_000);
+  assert.equal(retry.notify, true, 'a suppressed notice remains eligible');
+  assert.equal(observeBlock({ ...first.state, notified: true }, worker, 90_000).notify, false);
+});
 
 test('coordination separates ownership, CLI hints and original receipt recovery', () => {
   for (const [serial, expected] of [
@@ -19,6 +38,8 @@ test('coordination separates ownership, CLI hints and original receipt recovery'
   assert.equal(nextStep({ ...base, active: { ...base.active!, state: 'blocked' }, serial: 'owned' }), 'resolve');
   const delivery = { ready: true, issues: [] };
   assert.equal(nextStep({ ...base, delivery, active: undefined, serial: 'unknown' }), 'accept');
+  assert.equal(nextStep({ ...base, delivery, active: undefined, deliveryDraftReady: false }), 'draft');
+  assert.equal(nextStep({ ...base, delivery, active: undefined, deliveryDraftReady: true }), 'accept');
 });
 
 test('compare the direct repair only, including unchanged tests, reverted files and deletions', () => {
