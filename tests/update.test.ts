@@ -13,10 +13,11 @@ import { currentInstallation, getInstallation, pinBuild, resolveBuild, sessionPr
 
 import { writeGlobalConfig } from '../src/config.js';
 import { HcClient } from '../src/adapters/host/herdr/client.js';
+import { HcError } from '../src/adapters/host/herdr/protocol.js';
 import { pendingApproval, requestApproval } from '../src/control/approvals.js';
 import { withinSession } from '../src/session/binding.js';
 import { checkUpdate, prepareLaunch, resumeSession } from '../src/session/continuity.js';
-import { newRuntime, persistRuntime, prepareTransition, readRuntime } from '../src/session/runtime.js';
+import { newRuntime, persistRuntime, prepareTransition, readRuntime, roleLabels } from '../src/session/runtime.js';
 import { initSession, withCurrentSession } from '../src/session/store.js';
 import { releaseSessionWriter } from '../src/session/views.js';
 
@@ -356,6 +357,90 @@ test('no delayed control, metadata or runtime write survives a same-build restar
     assert.deepEqual(readRuntime(s), runtime);
     assert.deepEqual(readFileSync(metadata), prior);
   }
+});
+
+const missingTerminal = async (): Promise<never> => {
+  throw new HcError('get', { ok: false, code: 3, stdout: '', stderr: '{"error":{"kind":"not_found"}}' });
+};
+
+function unpinnedSession(t: TestContext) {
+  const f = isolatedSession(t);
+  const { hc, s, state } = f;
+  const provider = state.providers['advisor/1'] = { address: 't1', instance: randomUUID(), phase: 'running',
+    cli: 'custom', model: 'node --version', cwd: s.workspace };
+  const terminal = { address: provider.address, cwd: s.workspace, state: 'finished',
+    labels: roleLabels(s, state, 'advisor/1', provider) };
+  hc.getTerminal = async () => terminal;
+  persistRuntime(s, state);
+  return { ...f, provider, terminal };
+}
+
+test('update ignores a confirmed finished unpinned Advisor without modifying the session', async t => {
+  const { hc, s, state, update } = unpinnedSession(t);
+  const recheck = await update(false);
+  hc.getTerminal = async () => assert.fail('no Core calls under the installation lock');
+  assert.equal(recheck().active, 0);
+  assert.deepEqual(readRuntime(s), state);
+});
+
+test('update requires proof of absence when an unpinned terminal disappears', async t => {
+  const { hc, update, terminal, provider } = unpinnedSession(t);
+  hc.getTerminal = missingTerminal;
+  hc.listTerminals = async (filters, all, options) => {
+    assert.deepEqual(filters, { ds_instance: provider.instance });
+    assert.ok(all && options?.confirmAbsence);
+    return [];
+  };
+  assert.equal((await update())().active, 0);
+  hc.listTerminals = async () => [terminal];
+  await assert.rejects(update(), /Cannot verify/);
+  hc.listTerminals = async () => { throw new Error('Core unavailable'); };
+  await assert.rejects(update(), /Core unavailable/);
+});
+
+test('an absent unpinned role on a replacement Core cannot prove the original session idle', async t => {
+  const { hc, update } = unpinnedSession(t);
+  hc.getTerminal = missingTerminal;
+  hc.listTerminals = async () => {
+    hc.coreIdentity = async () => ({ id: 'replacement', pid: process.pid });
+    return [];
+  };
+  await assert.rejects(update(), /Core changed/);
+});
+
+test('an unpinned session still blocks update on a live role, uncertain ownership or a different Core', async t => {
+  const { hc, terminal, update } = unpinnedSession(t);
+  terminal.state = 'live';
+  await assert.rejects(update(), /Unpinned/);
+  terminal.state = 'finished';
+  terminal.labels.ds_instance = randomUUID();
+  await assert.rejects(update(), /pinned.*Cannot verify/);
+  hc.coreIdentity = async () => ({ id: 'other', pid: process.pid });
+  await assert.rejects(update(), /original Core/);
+});
+
+test('a finished unpinned role cannot hide unfinished work or a change before installation', async t => {
+  const { s, state, update, provider } = unpinnedSession(t);
+  const recheck = await update();
+  persistRuntime(s, { ...state, providers: { 'advisor/1': { ...provider, instance: randomUUID() } } });
+  assert.throws(recheck, /session changed/i);
+  for (const change of [
+    { writer: { pid: process.pid } },
+    { stopping: true },
+    { assignments: { one: { state: 'dispatch_unknown' } } },
+    { providers: { 'advisor/1': { ...provider, phase: 'starting' } } },
+  ]) {
+    persistRuntime(s, { ...state, ...change } as typeof state);
+    await assert.rejects(update(), /Unpinned/);
+    assert.throws(recheck, /Unpinned|session changed/);
+  }
+  persistRuntime(s, { ...state, providers: { 'advisor/1': { ...provider, instance: '' } } });
+  await assert.rejects(update(), /Cannot verify/);
+  persistRuntime(s, state);
+  mkdirSync(path.join(s.dir, 'control'), { recursive: true });
+  writeFileSync(path.join(s.dir, 'control/preflight.json'),
+    JSON.stringify({ id: randomUUID(), status: 'waiting', until: Date.now() + 60000 }));
+  assert.throws(recheck, /Unpinned/);
 });
 
 test('legacy stopped sessions keep the original Gate on adoption, running or malformed records defer updates', async t => {

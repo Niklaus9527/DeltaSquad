@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { pendingApproval } from '../control/approvals.js';
 import { hasPendingVerification } from '../control/verification.js';
 import { createHost } from '../adapters/host/index.js';
 import { pinBuild, resolveBuild, withInstallationLock, type Installation } from '../installation.js';
 import { pending } from '../scope.js';
+import { isSingleLineText, isUuid } from '../shared/validation.js';
 import { readRuntime, sameExecution, withinSession, withSessionState } from './binding.js';
 import { initSession, listStoredSessions, loadExistingSession, withCurrentSession } from './store.js';
 import { inspectProvider, newRuntime, persistRuntime, processExists, writerActive } from './runtime.js';
@@ -37,8 +39,9 @@ async function canSwitch(session: Session, runtime: Runtime, hc: AgentHost) {
   if (hasWork(session, runtime)) return false;
   for (const [key, record] of Object.entries(runtime.providers)) {
     if (record.phase !== 'running') return false;
-    const result = await inspectProvider(session, hc, runtime, key, record);
-    if (result.kind === 'identity_mismatch') throw new Error('Cannot verify ' + key + '. Inspect dsq status --details.');
+    const identified = isSingleLineText(record.address) && (record.legacy ? isSingleLineText(record.proof) : isUuid(record.instance));
+    const result = identified && await inspectProvider(session, hc, runtime, key, record);
+    if (!result || result.kind === 'identity_mismatch') throw new Error('Cannot verify ' + key + '. Inspect dsq status --details.');
     if (result.kind === 'match' && result.live) return false;
   }
   return true;
@@ -93,48 +96,75 @@ export function releaseIfIdle(session: Session, runtime: Runtime) {
   if (runtime.execution && !Object.keys(runtime.providers).length && !hasWork(session, runtime)) delete runtime.execution;
 }
 
-// Compare only the safety-relevant identities. A new receipt, a changed result
-// or a worker starting on a verified build must not delay a compatible update.
+// Probe the original Core before taking the installation lock. A stopped
+// unpinned session may still have provider records from before build pinning.
 export async function checkUpdate(installation: Installation, compatible: boolean, hc: AgentHost = createHost()) {
+  const unpinned = 'Unpinned session. Finish this task in the original installation first.';
+  const sessionError = (s: Session, cause: unknown) =>
+    new Error(`${s.workspace} · ${s.sessionId}: ${cause instanceof Error ? cause.message : cause}`, { cause });
   function scan() {
     const sessions = listStoredSessions(undefined, process.env, { all: true, strict: 'update' });
-    const active = new Map<string, Runtime>();
+    const candidates = new Map<string, { session: Session; runtime: Runtime }>();
     for (const session of sessions) {
       try {
         const runtime = inspectRuntime(session);
-        if (!runtime || !Object.keys(runtime.providers).length && !hasWork(session, runtime)) continue;
-        if (!runtime.execution) throw new Error('Unpinned session. Finish this task in the original installation first.');
-        if (!compatible) throw new Error('Incompatible session protocol. Retry when this task finishes.');
-        active.set(session.dir, runtime);
+        if (!runtime) continue;
+        const hasRoles = Object.keys(runtime.providers).length > 0;
+        if (runtime.execution) {
+          if (!hasRoles && !hasWork(session, runtime)) continue;
+          if (!compatible) throw new Error('Incompatible session protocol. Retry when this task finishes.');
+        } else {
+          if (hasWork(session, runtime)) throw new Error(unpinned);
+          if (!hasRoles) continue;
+        }
+        candidates.set(session.dir, { session, runtime });
       } catch (cause) {
-        throw new Error(`${session.workspace} · ${session.sessionId}: ${cause}`);
+        throw sessionError(session, cause);
       }
     }
-    return active;
+    return candidates;
   }
   const before = scan();
   const checked = new Set<string>();
   let entry: string | undefined;
   if (before.size) {
     const core = await hc.coreIdentity();
-    for (const [dir, runtime] of before) {
+    let probed = false;
+    for (const [dir, { session, runtime }] of before) {
       if (core.id !== runtime.coreId) throw new Error(`${dir}: reconnect to the original Core and retry.`);
-      const build = runtime.execution!;
+      const build = runtime.execution;
+      if (!build) {
+        try {
+          if (!await canSwitch(session, runtime, hc)) throw new Error(unpinned);
+          probed = true;
+        } catch (cause) {
+          throw sessionError(session, cause);
+        }
+        continue;
+      }
       const identity = [build.installation, build.digest, build.version].join('/');
       if (!checked.has(identity)) {
         entry = resolveBuild(installation, build);
         checked.add(identity);
       }
     }
+    // A replacement Core can return an empty list for the original role.
+    if (probed && !isDeepStrictEqual(core, await hc.coreIdentity())) {
+      throw new Error('Core changed during the session check. Reconnect to the original Core and retry.');
+    }
   }
   return () => {
-    const after = scan();
-    for (const [dir, runtime] of after) {
-      const prior = before.get(dir);
-      if (!prior || runtime.coreId !== prior.coreId || !sameExecution(runtime.execution, prior.execution)) {
+    let active = 0;
+    for (const [dir, { runtime }] of scan()) {
+      const prior = before.get(dir)?.runtime;
+      // A verified build can make progress. An unpinned record is safe to
+      // ignore only while it still matches the snapshot proven idle above.
+      if (!prior || runtime.coreId !== prior.coreId || !sameExecution(runtime.execution, prior.execution)
+        || (!runtime.execution && !isDeepStrictEqual(runtime, prior))) {
         throw new Error(`${dir}: session changed. Retry the update.`);
       }
+      if (runtime.execution) active++;
     }
-    return { active: after.size, entry };
+    return { active, entry };
   };
 }

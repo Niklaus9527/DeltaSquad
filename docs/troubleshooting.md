@@ -21,6 +21,12 @@ project with `dsq status feature-search --details`.
 - For an unpinned session or incompatible release, let the task finish
   in its original installation, collect outstanding replies and settle
   pending decisions. [Stop its roles](cli.md#stop-a-task) when done, then retry.
+  Starting with the v0.15.3 updater, an old role record alone no longer
+  blocks installation if the original Core confirms the session is idle.
+  When updating from an older version, check `dsq status feature-search --details`.
+  If the task has ended and only a stale Advisor remains, run
+  `dsq stop feature-search --include-advisor` in that project, then retry
+  `dsq update`. This keeps the task history.
 - If a saved build is missing or damaged, preserve the session and any
   running windows. Restore the exact verified build from a trusted backup
   under the original npm prefix. Another version cannot take over a live task.
