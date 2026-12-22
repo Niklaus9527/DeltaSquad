@@ -10,6 +10,7 @@ export interface Finding {
 }
 
 export interface Review {
+  workspace?: string;
   assignmentId: string;
   revision: string;
   builders: string[];
@@ -28,7 +29,7 @@ function* uniqueReviews<T extends Review>(reviews: readonly T[]) {
   }
 }
 
-type Observation = Review & { workspace?: string; inputError?: string };
+type Observation = Review & { inputError?: string };
 
 /** A hint about observed revisions, independent of who changed the code. */
 export function persistentFindings(history: readonly Observation[], unresolved: readonly Finding[],
@@ -71,22 +72,28 @@ export function persistentFindings(history: readonly Observation[], unresolved: 
 /** Count only an implementation followed by a review, never a poll or a second
  * opinion on the same revision. A human restart opens another repair budget
  * but does not dispose of outstanding findings. */
-export function reviewDecision(reviews: Review[], resumedAfter?: string) {
-  const findings = new Map<string, Finding>();
+export function reviewDecision(reviews: Review[], resumedAfter?: string, workspace?: string) {
+  // Finding IDs and fixes are local to a worktree. Both stop conditions
+  // belong to the session, including when the Advisor switches worktrees.
+  const groups = new Map<string | undefined, {
+    findings: Map<string, Finding>; confirmedFixes: Set<string>; unclassified: Set<string>; previous?: Review;
+  }>();
   const recurrences = new Map<string, number>();
-  const confirmedFixes = new Set<string>();
-  const unclassified = new Set<string>();
-  let previous: Review | undefined;
   let rounds = 0;
   let retrospective = false;
-  const severe = () => [...findings.values()].filter(item => item.severity !== 'Minor' && item.status !== 'resolved');
+  const severe = (findings: Map<string, Finding>) =>
+    [...findings.values()].filter(item => item.severity !== 'Minor' && item.status !== 'resolved');
   for (const review of uniqueReviews(reviews)) {
+    const key = workspace && (review.workspace ?? workspace);
+    if (!groups.has(key)) groups.set(key, { findings: new Map(), confirmedFixes: new Set(), unclassified: new Set() });
+    const group = groups.get(key)!;
+    const { findings, confirmedFixes, unclassified, previous } = group;
     if (review.timely !== false) {
-      if (previous && severe().length && review.revision !== previous.revision &&
-        review.builders.some(id => !previous!.builders.includes(id))) rounds++;
+      if (previous && severe(findings).length && review.revision !== previous.revision &&
+        review.builders.some(id => !previous.builders.includes(id))) rounds++;
       // A failed mandatory check can send a repair back before any review.
       rounds = Math.max(rounds, review.repairRound ?? 0);
-      previous = review;
+      group.previous = review;
     }
     for (const item of review.findings) {
       const prior = findings.get(item.id);
@@ -109,17 +116,18 @@ export function reviewDecision(reviews: Review[], resumedAfter?: string) {
       }
       findings.set(item.id, item);
     }
-    if (rounds >= repairLimit && severe().length) retrospective = true;
+    if (rounds >= repairLimit && [...groups.values()].some(row => severe(row.findings).length)) retrospective = true;
     if (review.assignmentId === resumedAfter) {
       rounds = 0;
       retrospective = false;
       recurrences.clear();
     }
   }
-  const unresolved = severe();
+  const selected = groups.get(workspace);
+  const unresolved = selected ? severe(selected.findings) : [];
   const recurring = [...recurrences].filter(([, count]) => count >= 2).map(([name]) => name);
   const reasons = [];
   if (recurring.length) reasons.push(`Invariant audit required for ${recurring.join(', ')} (second recurrence)`);
   if (retrospective) reasons.push(repairStop);
-  return { rounds, unresolved, unclassified: [...unclassified], blocked: reasons.length ? reasons.join('. ') : undefined };
+  return { rounds, unresolved, unclassified: [...(selected?.unclassified ?? [])], blocked: reasons.length ? reasons.join('. ') : undefined };
 }

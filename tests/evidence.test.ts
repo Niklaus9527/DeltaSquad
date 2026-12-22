@@ -10,7 +10,7 @@ import path from 'node:path';
 import { canonicalWorkspace } from '../src/config.js';
 import { sha256 } from '../src/shared/hash.js';
 import { resolveCommand } from '../src/shared/process.js';
-import { approvedPlan, confirmApproval, requestApproval, type Context, type Plan } from '../src/control/approvals.js';
+import { approvedPlan, confirmApproval, previewApproval, requestApproval, type Context, type Plan } from '../src/control/approvals.js';
 import { renderStatus } from '../src/cli/status.js';
 import { localStatus } from '../src/control/commands.js';
 import { prepareDispatch, readHandoff } from '../src/dispatch.js';
@@ -20,7 +20,7 @@ import { remainingFindings, remainingFindingSources } from '../src/core/progress
 import { reviewRecheck } from '../src/serial.js';
 import {
   assertCanBuild, ensureBaseline, captureCandidate, recordChecks, sealReport, deliveryStatus,
-  retrospectiveRequest, acknowledgeRetrospective, reviewBasis,
+  retrospectiveRequest, acknowledgeRetrospective, reviewBasis, legacyAcceptance,
 } from '../src/control/evidence.js';
 
 const major: Finding = { id: 'F1', category: 'ownership', severity: 'Major', status: 'open', summary: 'Two writers got the lock.' };
@@ -44,6 +44,7 @@ function fixture(t: { after(fn: () => void): void }, git = false) {
     const result = spawnSync(command.bin, command.args, { cwd: workspace, shell: false, encoding: 'utf8',
       env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: file('.empty-gitconfig'), HOME: root, USERPROFILE: root } });
     assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
   };
   if (git) gitCommand('init', '--quiet');
   const runtime = (tasks: Record<string, unknown>[]) => writeFileSync(session('runtime.json'),
@@ -139,6 +140,328 @@ function approve(f: ReturnType<typeof fixture>) {
     f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, gate).id).id;
   }
 }
+
+function nextPlan(f: ReturnType<typeof fixture>, files: string[], workspace = f.workspace) {
+  Object.assign(f.plan, { files, workspace });
+  writeFileSync(f.session('plan.json'), JSON.stringify(f.plan));
+  f.approval.id = confirmApproval(f.ctx, requestApproval(f.ctx, 2).id).id;
+  const current = approvedPlan(f.ctx);
+  ensureBaseline(f.ctx, current);
+  return current;
+}
+
+function accept(f: ReturnType<typeof fixture>) {
+  const plan = approvedPlan(f.ctx);
+  const candidate = captureCandidate(f.ctx, plan);
+  recordChecks(f.ctx, plan, { candidateId: candidate.id, checks: [{ ...f.check, cwd: plan.plan.workspace }] });
+  f.review(candidate.id).seal();
+  const delivery = deliveryStatus(f.ctx, plan);
+  assert.equal(delivery.ready, true, delivery.summary);
+  writeFileSync(f.session('03-review.md'), 'Reviewed.\n' + delivery.deliveryMarker);
+  confirmApproval(f.ctx, requestApproval(f.ctx, 3, delivery).id, delivery);
+  const status = localStatus(continuitySession(f));
+  assert.equal(status.approvals.gate3, true, status.problem ?? status.approvals.reason);
+  assert.equal(status.delivery?.digest, delivery.digest);
+  return candidate;
+}
+
+test('#23: seven uncommitted accepted files do not enlarge the next six-file grant', t => {
+  const f = fixture(t, true);
+  const names = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => prefix + i + '.ts');
+  const first = names('a', 7), second = names('b', 6);
+  f.plan.files = first;
+  approve(f);
+  f.before();
+  for (const file of first) writeFileSync(f.file(file), 'accepted');
+  const a = accept(f);
+  const current = nextPlan(f, second);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, current));
+  for (const file of second) writeFileSync(f.file(file), 'next');
+  const b = captureCandidate(f.ctx, current);
+  assert.notEqual(b.id, a.id);
+  assert.equal(deliveryStatus(f.ctx, current).ready, false);
+  assert.deepEqual(b.changed, second);
+  assert.deepEqual(b.cumulative?.changed, [...first, ...second]);
+  const accepted = accept(f);
+  assert.equal(accepted.id, b.id);
+  const third = nextPlan(f, ['c.ts']);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, third));
+  rmSync(f.file(first[0]));
+  assert.deepEqual(deliveryStatus(f.ctx, third).outside, [first[0]]);
+  assert.throws(() => assertCanBuild(f.ctx, third), /outside approved scope/);
+});
+
+test('#23: earlier dispatch grants and damaged evidence cannot authorize later work', t => {
+  const f = fixture(t, true);
+  approve(f);
+  f.before();
+  f.runtime([{ role: 'builder', state: 'completed', provider: {}, scope: [f.file('x.ts')] }]);
+  writeFileSync(f.file('x.ts'), 'accepted');
+  accept(f);
+  const current = nextPlan(f, ['x.ts', 'y.ts']);
+  writeFileSync(f.file('x.ts'), 'external edit');
+  assert.throws(() => assertCanBuild(f.ctx, current), /unattributed/);
+  writeFileSync(f.file('x.ts'), 'accepted');
+  writeFileSync(f.session(f.check.output), 'damaged');
+  assert.throws(() => assertCanBuild(f.ctx, current), /accept|evidence/i);
+});
+
+for (const extra of ['check', 'review']) {
+  test('#23: appended ' + extra + ' leaves the historical Gate 3 evidence verifiable', t => {
+    const f = fixture(t);
+    approve(f);
+    f.before();
+    writeFileSync(f.file('x.ts'), 'accepted');
+    const first = accept(f);
+    if (extra === 'check') {
+      const output = 'logs/second.log';
+      writeFileSync(f.session(output), 'new run');
+      f.record(first.id, { ...f.check, output, exitCode: 1 });
+    } else f.review(first.id, [major]).seal();
+    const session = continuitySession(f);
+    assert.equal(localStatus(session).approvals.gate3, false);
+    nextPlan(f, ['z.ts'], f.ctx.workspace);
+    assert.equal(localStatus(session).continuity.workspaces[0].acceptance, 'in_progress');
+    const plan = nextPlan(f, ['y.ts']);
+    assert.doesNotThrow(() => assertCanBuild(f.ctx, plan));
+    writeFileSync(f.file('y.ts'), 'follow-up');
+    const second = captureCandidate(f.ctx, plan);
+    assert.equal(second.acceptedCandidate, first.id);
+    assert.deepEqual(second.changed, ['y.ts']);
+    const status = deliveryStatus(f.ctx, plan);
+    assert.equal(status.ready, false);
+    if (extra === 'review') assert.deepEqual(status.unresolved, [major]);
+    writeFileSync(f.session(extra === 'check' ? f.check.output : 'reports/round-1-r1.md'), 'tampered');
+    assert.throws(() => assertCanBuild(f.ctx, plan), /Accepted.*evidence changed/);
+  });
+}
+
+test('#23: acceptance and scope survive A → B → A in one session', t => {
+  const f = fixture(t, true);
+  approve(f);
+  f.before();
+  writeFileSync(f.file('x.ts'), 'first');
+  accept(f);
+  nextPlan(f, ['x.ts'], f.ctx.workspace);
+  writeFileSync(path.join(f.ctx.workspace, 'x.ts'), 'second');
+  accept(f);
+  const current = nextPlan(f, ['next.ts']);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, current));
+  const status = localStatus(continuitySession(f));
+  assert.deepEqual(status.continuity.workspaces.map(v => v.acceptance), ['in_progress', 'accepted']);
+  assert.match(renderStatus(status), /cross-repository/i);
+  writeFileSync(path.join(f.ctx.workspace, 'x.ts'), 'changed');
+  const detailed = localStatus(continuitySession(f), [], undefined, true);
+  assert.equal(detailed.continuity.workspaces[1].acceptance, 'in_progress');
+  assert.equal(detailed.continuity.workspaces[1].incremental, 1);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, current));
+});
+
+test('#23: restoring accepted bytes after a newer candidate does not revive acceptance when switching trees', t => {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  writeFileSync(f.file('x.ts'), 'accepted');
+  accept(f);
+  writeFileSync(f.file('x.ts'), 'changed');
+  const newer = f.candidate();
+  f.record(newer.id);
+  f.review(newer.id, [major]).seal();
+  writeFileSync(f.file('x.ts'), 'accepted');
+  const session = continuitySession(f);
+  assert.equal(localStatus(session).approvals.gate3, false);
+  nextPlan(f, ['z.ts'], f.ctx.workspace);
+  assert.equal(localStatus(session, [], undefined, true).continuity.workspaces[0].acceptance, 'in_progress');
+});
+
+test('#23: a newer plan with the same bytes and open findings supersedes recorded acceptance only in that tree', t => {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  accept(f);
+  const plan = nextPlan(f, ['x.ts']);
+  const a = captureCandidate(f.ctx, plan);
+  f.review(a.id, [major]).seal();
+  nextPlan(f, ['x.ts'], f.ctx.workspace);
+  accept(f);
+  const status = localStatus(continuitySession(f), [], undefined, true);
+  assert.deepEqual(status.continuity.workspaces.map(row => row.acceptance), ['in_progress', 'accepted']);
+  assert.deepEqual(status.delivery?.unresolved, []);
+});
+
+test('#23: repair identities are per tree but the second recurrence stops the entire session', () => {
+  const reviews = ['a', 'b'].flatMap(workspace => (['open', 'resolved', 'recurred'] as const).map(status => ({
+    assignmentId: randomUUID(), workspace, revision: workspace, builders: [workspace], findings: [{ ...major, status }],
+  })));
+  const result = reviewDecision(reviews, undefined, 'a');
+  assert.match(result.blocked!, /Invariant audit/);
+  assert.equal(result.rounds, 0);
+  assert.equal(reviewDecision(reviews.slice(0, 5), undefined, 'a').unresolved.length, 1);
+  assert.equal(reviewDecision(reviews.slice(0, 5), undefined, 'b').unresolved.length, 0);
+});
+
+test('#23: pre-checkpoint Gate 3 digests include stale reports from other trees and still require intact evidence', t => {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  const reports: ReturnType<typeof deliveryStatus>['reports'] = [];
+  for (const workspace of [f.workspace, f.ctx.workspace]) {
+    if (workspace !== f.workspace) nextPlan(f, ['x.ts'], workspace);
+    const plan = approvedPlan(f.ctx);
+    if (workspace !== f.workspace) {
+      const failed = captureCandidate(f.ctx, plan);
+      recordChecks(f.ctx, plan, { candidateId: failed.id, checks: [{ ...f.check, cwd: workspace, exitCode: 1 }] });
+      f.runtime([{ role: 'builder', state: 'completed', workspace, repairOf: failed.id, scope: [path.join(workspace, 'x.ts')] }]);
+      writeFileSync(path.join(workspace, 'x.ts'), 'repaired');
+    }
+    const candidate = captureCandidate(f.ctx, plan);
+    recordChecks(f.ctx, plan, { candidateId: candidate.id, checks: [{ ...f.check, cwd: workspace }] });
+    f.review(candidate.id).seal();
+    const { ready, summary, digest, lastCandidate, repair, baseBranch, checkpoint, deliveryMarker,
+      persistentFindings, gitDrift, staleChecks, ...details } = deliveryStatus(f.ctx, plan);
+    assert.equal(details.rounds, workspace === f.workspace ? 0 : 1);
+    assert.equal(sha256(JSON.stringify(details)), digest);
+    details.reports = [...reports, ...details.reports];
+    reports.push(...details.reports.map(row => ({ ...row, status: 'stale' })));
+    const legacy = { ready, digest: sha256(JSON.stringify(details)), summary };
+    writeFileSync(f.session('03-review.md'), 'Reviewed.\n<!-- dsq-delivery: ' + legacy.digest + ' -->');
+    confirmApproval(f.ctx, requestApproval(f.ctx, 3, legacy).id, legacy);
+  }
+  const session = continuitySession(f);
+  const status = localStatus(session, [], undefined, true);
+  assert.equal(status.approvals.gate3, true, status.approvals.reason);
+  assert.deepEqual(status.continuity.workspaces.map(row => row.acceptance), ['accepted', 'accepted']);
+  const current = approvedPlan(f.ctx);
+  const verify = () => legacyAcceptance(f.ctx, current.plan, current.id, status.delivery!.digest);
+  assert.equal(verify()?.candidateId, status.delivery!.candidateId);
+  writeFileSync(f.session(f.check.output), 'changed');
+  assert.equal(verify(), undefined);
+  assert.equal(localStatus(session).approvals.gate3, false);
+  writeFileSync(f.session(f.check.output), 'fixture\n');
+  const latest = () => deliveryStatus(f.ctx, approvedPlan(f.ctx));
+  writeFileSync(f.session('03-review.md'), 'Clarified summary.\n' + latest().deliveryMarker);
+  const again = requestApproval(f.ctx, 3, latest());
+  confirmApproval(f.ctx, again.id, latest());
+  assert.equal(localStatus(session).approvals.gate3, true);
+  writeFileSync(path.join(f.ctx.workspace, 'x.ts'), 'new revision');
+  accept(f);
+  assert.equal(localStatus(session).delivery?.reports.some(row => row.report.includes('round-1-')), false);
+});
+
+test('#23: legacy Git acceptance still verifies after extending a baseline without coverage batches', t => {
+  const f = fixture(t, true);
+  approve(f);
+  legacyGitBaseline(f);
+  writeFileSync(f.file('x.ts'), 'first');
+  accept(f);
+  const current = nextPlan(f, ['y.ts']);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, current));
+});
+
+test('#25: base updates are distinct from candidate and tracking branch changes', t => {
+  const f = fixture(t, true);
+  const commit = (msg: string) => f.gitCommand('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+    'commit', '--quiet', '--allow-empty', '-m', msg);
+  commit('first');
+  const first = f.gitCommand('rev-parse', 'HEAD');
+  commit('second');
+  f.gitCommand('update-ref', 'refs/remotes/upstream/main', first);
+  f.plan.baseRef = 'upstream/main';
+  approve(f);
+  assert.match(renderStatus(localStatus(continuitySession(f))), /upstream\/main.*remote unverified/);
+  const plan = approvedPlan(f.ctx);
+  ensureBaseline(f.ctx, plan);
+  const a = captureCandidate(f.ctx, plan);
+  const firstStatus = deliveryStatus(f.ctx, plan);
+  assert.equal(firstStatus.baseBranch?.status, 'local_match');
+  f.gitCommand('update-ref', 'refs/remotes/upstream/main', 'HEAD');
+  const current = approvedPlan(f.ctx);
+  assert.doesNotThrow(() => assertCanBuild(f.ctx, current));
+  assert.equal(captureCandidate(f.ctx, current).id, a.id);
+  const observation = deliveryStatus(f.ctx, current).baseBranch!;
+  assert.equal(observation.ref, 'upstream/main');
+  assert.equal(observation.status, 'changed');
+  assert.equal(observation.remoteVerified, false);
+  assert.equal(deliveryStatus(f.ctx, current).digest, firstStatus.digest);
+  assert.equal(f.gitCommand('for-each-ref', '--format=%(upstream)', 'refs/heads'), '');
+  f.gitCommand('update-ref', '-d', 'refs/remotes/upstream/main');
+  assert.equal(deliveryStatus(f.ctx, current).baseBranch?.status, 'unknown');
+});
+
+test('#25: detect a unique default and pause before a conflicting dispatch', t => {
+  const f = fixture(t, true);
+  const commit = (name: string) => {
+    writeFileSync(f.file('x.ts'), name);
+    f.gitCommand('add', 'x.ts');
+    f.gitCommand('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', name);
+  };
+  commit('old');
+  f.gitCommand('update-ref', 'refs/remotes/origin/develop', 'HEAD');
+  f.gitCommand('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop');
+  commit('new');
+  approve(f);
+  const plan = approvedPlan(f.ctx);
+  assert.equal(plan.baseBranch?.ref, 'origin/develop');
+  ensureBaseline(f.ctx, plan);
+  f.gitCommand('update-ref', 'refs/remotes/origin/develop', 'HEAD');
+  const observation = deliveryStatus(f.ctx, plan).baseBranch!;
+  assert.deepEqual(observation.overlap, ['x.ts']);
+  assert.throws(() => assertCanBuild(f.ctx, plan), /Base branch changed/);
+  f.gitCommand('update-ref', 'refs/remotes/fork/main', 'HEAD');
+  f.gitCommand('symbolic-ref', 'refs/remotes/fork/HEAD', 'refs/remotes/fork/main');
+  assert.equal(nextPlan(f, ['x.ts']).baseBranch?.status, 'unknown');
+});
+
+test('#25: a base file can conflict with a planned directory and vice versa', t => {
+  const f = fixture(t, true);
+  const commit = (name: string) => f.gitCommand('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+    'commit', '--allow-empty', '-qm', name);
+  commit('empty');
+  f.gitCommand('update-ref', 'refs/remotes/upstream/main', 'HEAD');
+  mkdirSync(f.file('api'));
+  writeFileSync(f.file('api/x.ts'), 'api');
+  writeFileSync(f.file('lib'), 'lib');
+  f.gitCommand('add', 'api', 'lib');
+  commit('conflicts');
+  f.gitCommand('rm', '-qr', 'api', 'lib');
+  commit('clean');
+  f.plan.files = ['api', 'lib/y.ts'];
+  f.plan.baseRef = 'upstream/main';
+  approve(f);
+  const plan = approvedPlan(f.ctx);
+  ensureBaseline(f.ctx, plan);
+  f.gitCommand('update-ref', 'refs/remotes/upstream/main', 'HEAD~1');
+  assert.deepEqual(deliveryStatus(f.ctx, plan).baseBranch?.overlap, ['api/x.ts', 'lib']);
+  assert.throws(() => assertCanBuild(f.ctx, plan), /Base branch changed/);
+});
+
+test('#25: a revert during Gate 3 must be compared with the displayed base tip', t => {
+  const f = fixture(t, true);
+  for (const name of ['first', 'second', 'third']) {
+    const file = name === 'third' ? 'unrelated' : 'x.ts';
+    writeFileSync(f.file(file), name);
+    f.gitCommand('add', file);
+    f.gitCommand('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', name);
+  }
+  const point = (ref: string) => f.gitCommand('update-ref', 'refs/remotes/upstream/main', ref);
+  point('HEAD~2');
+  f.plan.baseRef = 'upstream/main';
+  approve(f);
+  f.before();
+  const plan = approvedPlan(f.ctx);
+  const id = captureCandidate(f.ctx, plan).id;
+  f.record(id);
+  f.review(id).seal();
+  point('HEAD~1');
+  const delivery = () => deliveryStatus(f.ctx, plan);
+  writeFileSync(f.session('03-review.md'), 'Reviewed.\n' + delivery().deliveryMarker);
+  const gate = requestApproval(f.ctx, 3, delivery());
+  point('HEAD');
+  assert.doesNotThrow(() => previewApproval(f.ctx, gate.id, delivery()));
+  point('HEAD~2');
+  assert.throws(() => confirmApproval(f.ctx, gate.id, delivery()), /Base branch changed/);
+  assert.equal(delivery().candidateId, id);
+});
 
 test('Builder and Reviewer seals recheck drafts after the pre-intent workspace scan', t => {
   for (const role of ['builder', 'reviewer'] as const) {

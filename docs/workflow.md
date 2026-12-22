@@ -200,6 +200,43 @@ and reports as history. For a changed plan or candidate, capture the current
 candidate and repeat required checks and independent review before Gate 3.
 Unresolved Blocker and Major findings still need a disposition.
 
+### Continue after acceptance
+
+Leave accepted work in place. Each new Gate 2 or lightweight request uses
+the last verified Gate 3 candidate for that worktree as its comparison point.
+If seven accepted files remain untouched and the next change needs six more,
+approve only those six. The Reviewer sees six incremental changes and 13
+cumulative changes from the initial baseline. The cumulative count reflects
+the current net difference. Reverting an accepted edit still counts as a new
+change and needs scope. No intermediate commit is required.
+
+Every new plan needs its own candidate, checks and review. An older acceptance
+can be reused only when DSQ can reproduce its delivery digest. Otherwise
+review the full scope against the initial baseline. Missing or altered
+evidence for a bound acceptance stops work. Preserve the original records.
+
+Keep one active plan at a time. Switching repositories preserves each
+worktree's acceptance history. Use `dsq status feature-search --details` to
+recheck the other trees. Ask the Advisor to assess consumers of shared APIs,
+data structures or rules before treating the whole feature as accepted.
+Serial execution still requires the original worktree.
+
+### Check the integration branch
+
+Set optional `baseRef` in `plan.json` to follow project conventions. Use
+`upstream/main` for a remote-tracking branch, `main` for a local branch or
+`refs/heads/release/1` for a local branch containing a slash. Without a
+target, DSQ uses a single available remote HEAD. Ambiguous or unavailable
+targets appear as unknown. The development branch's upstream is independent.
+
+DSQ records the local tip with the plan and compares it before first dispatch
+and at Gate 3. An overlapping update pauses first dispatch for reassessment.
+An overlap while Gate 3 is pending needs a fresh delivery request. Unrelated
+updates leave the candidate and its evidence intact. A local match cannot
+confirm remote freshness. The Advisor assesses dependencies and suggests
+regressions or a sync when needed. DSQ never fetches, merges, rebases or
+changes tracking during these checks.
+
 ## Dispatch and recover a Builder
 
 The Builder usually implements the change and its regression tests together.

@@ -42,6 +42,10 @@ shows this conclusion alongside the check sources, separate check and test
 counts, independent review and remaining risks. Open the details to compare
 the frozen delivery note with the evidence. Changed code needs fresh evidence.
 
+**More changes after acceptance?** [Continue in the same session](docs/workflow.md#continue-after-acceptance).
+Approve only the next edits, even with uncommitted work. Check each worktree's
+acceptance, cumulative changes and local integration branch in `dsq status --details`.
+
 ## Try it in your project
 
 Choose a [supported CLI](docs/adapters.md#built-in-choices) you already use.

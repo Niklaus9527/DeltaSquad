@@ -8,7 +8,7 @@ import type { Assignment, Session } from '../session/types.js';
 import { modelFingerprint } from '../shared/hash.js';
 import { isSingleLineText } from '../shared/validation.js';
 import { deliveryDraftReady, expiredStart, inspectApprovals, previewApproval, type Plan } from './approvals.js';
-import { deliveryStatus, readProgress, workspaceContinuity } from './evidence.js';
+import { deliveryStatus, readProgress, workspaceContinuity, workspaceSummaries } from './evidence.js';
 import { serialObservation } from './serial-state.js';
 import { verificationHint } from './verification.js';
 
@@ -86,7 +86,7 @@ function publicDelivery({ persistentFindings, repair, ...details }: ReturnType<t
   return { ...details, issues: details.issues.map(neutral), summary: neutral(details.summary) };
 }
 
-export function localStatus(session: Session, events = recentEvents(session), observed?: Observations) {
+export function localStatus(session: Session, events = recentEvents(session), observed?: Observations, inspectOthers = false) {
   const { sessionId, workspace, dir } = session;
   let tasks: Assignment[] = [], runtimeStopping = false, runtime: ReturnType<typeof readProgress>['runtime'];
   let runtimeError: string | undefined;
@@ -133,7 +133,8 @@ export function localStatus(session: Session, events = recentEvents(session), ob
       source: role.provider ? 'declared' : 'unknown' };
   }
   function scope(plan: Plan) {
-    return { workspace: plan.workspace, files: plan.files, review: plan.review, ...(plan.execution && { execution: plan.execution }),
+    return { workspace: plan.workspace, files: plan.files, review: plan.review, ...(plan.baseRef && { baseRef: plan.baseRef }),
+      ...(plan.execution && { execution: plan.execution }),
       checks: plan.checks.map(({ id, optional, action, counts }) => ({ id, optional: !!optional, action, counts })),
       roles: { builder: selection(plan.roles.builder), reviewer: selection(plan.roles.reviewer) } };
   }
@@ -142,6 +143,8 @@ export function localStatus(session: Session, events = recentEvents(session), ob
   const approved = plan && scope(plan);
   const count = (state: Assignment['state']) => assignments.filter(task => task.state === state).length;
   const continuity = {
+    timeline: history.timeline,
+    workspaces: workspaceSummaries(session, draftWorkspace ?? lastPlan?.workspace, details, approvals.gate3, inspectOthers),
     confirmed: { decisions, requirementsExcerpt, lastPlan: lastPlan && scope(lastPlan) },
     completed: { completed: count('completed'), failed: count('failed'), interrupted: count('interrupted'),
       pending: assignments.filter(pending).length, lastCandidate,
@@ -156,6 +159,13 @@ export function localStatus(session: Session, events = recentEvents(session), ob
 }
 
 export type Status = ReturnType<typeof localStatus>;
+export function resumableDecision(status: Status) {
+  const request = status.approvals.pending;
+  if (!request || status.invalidRuntime || status.expiredStart || status.staleRequest ||
+    status.continuity.changes.runtimeStopping || status.continuity.completed.pending ||
+    (request.until && request.until > Date.now())) return;
+  return request;
+}
 export function hasContinuityState(status: Status) {
   const { confirmed, changes } = status.continuity;
   return !!(Object.keys(confirmed.decisions).length || status.approvals.pending || status.assignments.length ||

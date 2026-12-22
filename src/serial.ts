@@ -172,6 +172,7 @@ export function reviewRecheck({ reports, unresolved }: Pick<Delivery, 'reports' 
 function summary(state: Delivery) {
   const { ready, changed, candidateId, rounds, issues, unresolved, reports, checks, repair } = state;
   return { status: ready ? 'ready' : repair && !repair.prior ? 'diagnose' : 'paused', candidateId, changed, rounds, issues, unresolved,
+    ...(state.baseBranch && { baseBranch: state.baseBranch }),
     ...(ready && { deliveryMarker: state.deliveryMarker }),
     reports: reports.filter(r => r.candidateId === candidateId).map(r => r.report),
     checks: checks.map(c => ({ id: c.id, status: c.status, ...('output' in c &&

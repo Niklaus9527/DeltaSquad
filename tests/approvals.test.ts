@@ -94,6 +94,47 @@ test('a legacy report stays approved without acquiring any execution rights', t 
   assert.equal(approvedPlan(ctx).id, previous.id);
 });
 
+test('#25: baseRef only accepts literal branch names', t => {
+  const { plan } = fixture(t);
+  for (const baseRef of ['--upload-pack', 'foo..bar', 'HEAD', 'bad^', 'origin/main~1', 'refs/tags/release', 'x:foo', 'origin/HEAD', 'a\nb']) {
+    assert.throws(() => parsePlan(JSON.stringify({ ...plan, baseRef })), /baseRef/);
+  }
+  for (const baseRef of ['upstream/main', 'refs/heads/release/v2', 'develop']) {
+    assert.equal(parsePlan(JSON.stringify({ ...plan, baseRef })).baseRef, baseRef);
+  }
+});
+
+test('#24: lightweight revisions compare design and scope with the same worktree', t => {
+  const { ctx, tree, plan, approve, write } = fixture(t);
+  approve('lightweight');
+  write('plan.json', JSON.stringify({ ...plan, workspace: tree('second'), files: ['second.ts'] }));
+  write(design, 'Second design.');
+  approve('lightweight');
+  write('plan.json', JSON.stringify(plan));
+  write(design, 'First design revised.');
+  const details = requestApproval(ctx, 'lightweight').summary;
+  assert.match(details, /- Save atomically\./);
+  assert.doesNotMatch(details, /Second design|second\.ts|workspace changed/);
+});
+
+test('#24: reopening a revised plan shows the last decision, requested changes and exact differences', t => {
+  const { ctx, approve, write } = fixture(t);
+  approve(1);
+  approve(2);
+  write(design, 'Save the receipt too.');
+  const request = requestApproval(ctx, 2, undefined, Date.now() - 1);
+  assert.equal(approvalOutcome(ctx, request, () => { throw Error('unexpected'); }), 'timeout');
+  returnForDiscussion(ctx, request.id, request.digest);
+  write(design, 'Keep the original receipt.');
+  const next = requestApproval(ctx, 2);
+  const details = previewApproval(ctx, next.id).summary;
+  assert.match(details, /- Save atomically\./);
+  assert.match(details, /\+ Keep the original receipt\./);
+  const timeline = inspectApprovals(ctx, () => undefined).history.timeline;
+  assert.equal(timeline.find(row => row.id === request.id)?.outcome, 'Changes requested');
+  assert.throws(() => confirmApproval(ctx, request.id), /superseded/);
+});
+
 test('Gate 1 needs only requirements and rejected Gate 2 and lightweight requests preserve a valid pending request', t => {
   const { ctx, write } = fixture(t);
   write(design, defaultDesign);

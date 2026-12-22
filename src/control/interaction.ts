@@ -109,20 +109,28 @@ export class DecisionMenu {
   }
 }
 
-// This menu can only dismiss a read-only view. Keep its default selection
-// independent of DecisionMenu, which must always start with no selection.
+// Reopening hands off to a separate DecisionMenu with no selection. This
+// panel never records consent and only a writer may request that handoff.
 export class ContinuityMenu {
   selected = 0;
   details = false;
   page = 0;
-  constructor(private readonly input = new MenuInput()) { input.startMenu(); }
+  reopen = false;
+  constructor(private readonly input = new MenuInput(), readonly canReopen = false) { input.startMenu(); }
 
   key(key: string, now = Date.now()): 'continue' | 'render' | undefined {
     if (this.input.pasted(key, now) || now < this.input.armed) return;
     if (key === '\x1b' || key === '\x03' || (key === '\r' && !this.selected)) return 'continue';
-    if (key === '\x1b[B' || key === '\x1b[A') this.selected = 1 - this.selected;
+    if (key === '\x1b[B' || key === '\x1b[A') {
+      const count = this.canReopen ? 3 : 2;
+      this.selected = (this.selected + (key === '\x1b[B' ? 1 : count - 1)) % count;
+    }
     else if (key === '\x1b[C' || key === '\x1b[D') this.page += key === '\x1b[C' ? 1 : -1;
     else if (key === '\r') {
+      if (this.selected === 2 && this.canReopen) {
+        this.reopen = true;
+        return 'continue';
+      }
       this.details = !this.details;
       this.selected = this.page = 0;
     } else return;
@@ -131,8 +139,10 @@ export class ContinuityMenu {
 }
 
 export async function showContinuityPanel(input: MenuInput, panel: Panel, signal: AbortSignal,
-  valid: () => boolean = () => true): Promise<void> {
-  await showMenu(panel, signal, valid, new ContinuityMenu(input));
+  valid: () => boolean = () => true, canReopen = false) {
+  const menu = new ContinuityMenu(input, canReopen);
+  await showMenu(panel, signal, valid, menu);
+  return menu.reopen && !signal.aborted && valid();
 }
 
 export function workerInputMenu(input: MenuInput, signal: AbortSignal, worker: string, assignment: string, valid: () => boolean) {
@@ -160,8 +170,9 @@ async function showMenu(panel: Panel, signal: AbortSignal, valid: () => boolean,
     const toggle = details ? 'Show summary' : 'View details';
     const options = readOnly ? [panel.accept ?? 'Continue to Advisor', toggle]
       : [panel.accept ?? 'Approve and continue', toggle, panel.decline ?? 'Return to discussion'];
+    if (readOnly && menu.canReopen) options.push('Reopen pending decision');
     const lines = screenLines(details ? panel.details : panel.summary, (output.columns || 80) - 1);
-    const size = Math.max(1, (output.rows || 24) - (readOnly ? 6 : 8));
+    const size = Math.max(1, (output.rows || 24) - (readOnly ? 4 + options.length : 8));
     const pages = Math.ceil(lines.length / size);
     const page = menu.page = Math.max(0, Math.min(menu.page, pages - 1));
     output.write('\x1b[2J\x1b[H' + lines.slice(page * size, (page + 1) * size).join('\r\n') +

@@ -62,6 +62,10 @@ provider configuration or create project workflow directories.
 
 Prefer native file search and reads. If unavailable, use permitted
 read-only tools for known paths.
+When `worktree.acceptedCandidate` is present, review `worktree.changes`
+since that acceptance. Use `worktree.cumulative` to check interactions with
+earlier work. Check shared contracts and regression coverage in the affected
+repositories. Report dependencies you could not verify.
 When present, use the manifest's `worktree` for baseline changes, coverage,
 out-of-scope paths and Git drift. It lists paths and hashes, not line
 diffs. An unchanged index can contain earlier

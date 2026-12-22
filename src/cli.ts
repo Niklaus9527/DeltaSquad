@@ -22,8 +22,8 @@ import {
 } from './session.js';
 import { prependManagedBinPath, setup } from './setup.js';
 import { renderContinuityPanel, renderStatus } from './cli/status.js';
-import { hasContinuityState, localStatus, recentEvents } from './control/status.js';
-import { approvalListener, quoteCliArgument, registerControl, timeoutMs, manualDecision } from './control/commands.js';
+import { hasContinuityState, localStatus, recentEvents, resumableDecision } from './control/status.js';
+import { approvalListener, quoteCliArgument, registerControl, timeoutMs, manualDecision, reopenDecision } from './control/commands.js';
 import { requestRepair, serialTools, serialView, waitForSerial } from './serial.js';
 import { advisorActions } from './control/advisor.js';
 import { advisorChannel, sendAdvisorAction } from './control/advisor-channel.js';
@@ -47,7 +47,7 @@ const program = new Command()
   .name('dsq')
   .description(`${squadRoles} → Δ DeltaSquad\nYou decide. Your squad delivers.\n\nRun dsq to open a session or start a task.`)
   .addHelpText('after', '\nFor recovery or approvals, run dsq status [session] and follow the next step.')
-  .version('0.15.0');
+  .version('0.15.1');
 const entry = fileURLToPath(import.meta.url);
 const installation = () => getInstallation(entry, program.version()!);
 function installedVersion() {
@@ -149,11 +149,13 @@ async function attachment(session: Session, id: string, address: string, observe
     const panel = renderContinuityPanel(status, live.lines);
     let interactive = process.platform !== 'win32';
     try { requireHuman(); } catch { interactive = false; }
-    if (interactive) await showContinuityPanel(input, panel, controller.signal, observe ? undefined : ownsInput);
-    else console.log(panel.summary);
+    const request = !observe && resumableDecision(status);
+    const reopen = interactive && await showContinuityPanel(input, panel, controller.signal, observe ? undefined : ownsInput, !!request);
+    if (!interactive) console.log(panel.summary);
     if (!controller.signal.aborted && await verifiedAdvisorAddress(session, hc) !== address) {
       throw new Error('Advisor changed during continuity panel');
     }
+    if (reopen && request) await reopenDecision(session, request.id, ownsInput);
   }
   if (observe) {
     await showProgress();
@@ -558,7 +560,7 @@ program.command('status [session]')
     const dir = workspace(options);
     const sessions = options.all ? listStoredSessions(dir) : [existing(dir, id)];
     if (options.json) {
-      const statuses = sessions.map(session => localStatus(session));
+      const statuses = sessions.map(session => localStatus(session, undefined, undefined, !!options.details));
       console.log(JSON.stringify(options.all ? statuses : statuses[0], null, 2));
       return;
     }
@@ -569,7 +571,7 @@ program.command('status [session]')
         && (!options.details || runtime?.providers['advisor/1']?.advisorRequests);
       const live = options.local || ownSummary ? undefined : await probeLiveRoles(session, true);
       const events = recentEvents(session);
-      const status = localStatus(session, events, live?.observed);
+      const status = localStatus(session, events, live?.observed, !!options.details);
       console.log(renderStatus(status, Boolean(options.details)));
       const execution = options.all && readRuntime(session)?.execution;
       const source = execution && installation();

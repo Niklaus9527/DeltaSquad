@@ -7,11 +7,15 @@ import { isSingleLineText as text } from '../shared/validation.js';
 import { workerInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending, verifiedAssignments } from '../scope.js';
 import type { Assignment, Runtime } from '../session/types.js';
-import { approvedDocuments, deliveryMarker, observedPlanFiles, type Context, type Delivery, type Plan } from './approvals.js';
+import { approvedDocuments, deliveryMarker, lastAcceptance, observedPlanFiles,
+  type Checkpoint, type Context, type Delivery, type Iteration, type Plan } from './approvals.js';
 import { baselineAdditions, compareSnapshots, explicitPaths, fileHash, localPath, sha256, snapshot, type Snapshot } from './candidate.js';
 import { persistentFindings, repairLimit, repairStop, reviewDecision, type Finding, type Review } from './decisions.js';
+import { observeBase, type BaseBranch } from './base-branch.js';
 
-type Approval = { id: string; plan: Plan; repairs?: true; lightweight?: boolean; assignmentId?: string; accepted?: true };
+type Approval = { id: string; plan: Plan; repairs?: true; lightweight?: boolean; assignmentId?: string; accepted?: true;
+  iteration?: Iteration; baseBranch?: BaseBranch; legacyDigest?: string };
+type Delta = Pick<ReturnType<typeof compareSnapshots>, 'changed' | 'changes'>;
 interface Candidate {
   id: string;
   generation: number;
@@ -21,6 +25,8 @@ interface Candidate {
   revision: string;
   baseline: string;
   changed: string[];
+  cumulative?: Delta;
+  acceptedCandidate?: string;
   changes: ReturnType<typeof compareSnapshots>['changes'];
   inspection?: { baselineAt: string; coverage: string; git?: Snapshot['git']; gitDrift: string[]; outside: string[] };
   checks: Plan['checks'];
@@ -76,7 +82,7 @@ interface Report extends Review {
 interface Baseline {
   capturedAt: string;
   data: Snapshot;
-  coverage?: { capturedAt: string; files: string[] }[];
+  coverage?: { capturedAt: string; files: string[]; seeded?: string[] }[];
 }
 interface Ledger {
   version: 1;
@@ -180,27 +186,97 @@ export function ensureBaseline(ctx: Context, approval: Approval): void {
   } else {
     const { covered, uncovered: added } = coverageOf(ctx, state, base, files);
     if (!added.length) return;
-    base.data.files = { ...base.data.files, ...baselineAdditions(base.data, added) };
+    const additions = baselineAdditions(base.data, added);
+    base.data.files = { ...base.data.files, ...additions };
     base.coverage ??= [{ capturedAt: base.capturedAt, files: covered }];
-    base.coverage.push({ capturedAt, files: added });
+    const seeded = Object.keys(additions);
+    base.coverage.push({ capturedAt, files: added, ...(seeded.length && { seeded }) });
   }
   atomicWriteJson(stateFile(ctx), state);
 }
 
-function inspect(ctx: Context, state: Ledger, { id: approvalId, plan }: Approval) {
+function candidateEvidence(state: Ledger, candidateId: string) {
+  return { results: state.results.filter(row => row.candidateId === candidateId),
+    reports: state.reports.filter(row => row.candidateId === candidateId) };
+}
+
+// The ledgers are append-only. Pin each candidate's evidence at acceptance
+// so later runs cannot replace the original checks or review reports.
+function checkpoint({ results, reports }: ReturnType<typeof candidateEvidence>, candidate: Candidate,
+  checks: ReturnType<typeof checkResults>): Checkpoint {
+  const { workspace, id: candidateId, revision } = candidate;
+  return { workspace, candidateId, revision, resultCount: results.length, reportCount: reports.length,
+    proof: hash([candidate, checks, reports]) };
+}
+
+function acceptedSnapshot(ctx: Context, state: Ledger, base: Baseline, iteration: Iteration, beforePlan?: string) {
+  const { workspace } = base.data;
+  const accepted = lastAcceptance(ctx, workspace, beforePlan);
+  const ref = iteration.checkpoint;
+  const candidate = state.candidates.find(row => row.id === ref.candidateId);
+  if (!accepted || accepted.decision !== iteration.decision || ref.workspace !== workspace ||
+      (accepted.checkpoint && hash(accepted.checkpoint) !== hash(ref)) ||
+      !candidate || candidate.workspace !== workspace || candidate.approvalId !== accepted.approvalId ||
+      candidate.revision !== ref.revision) throw new Error('Invalid accepted candidate binding');
+  const evidence = candidateEvidence(state, candidate.id);
+  const results = evidence.results.slice(0, ref.resultCount);
+  const reports = evidence.reports.slice(0, ref.reportCount);
+  const checks = checkResults(ctx, { ...state, results }, candidate, candidate.id);
+  if (hash(checkpoint({ results, reports }, candidate, checks)) !== hash(ref)) {
+    throw new Error('Accepted candidate or evidence changed');
+  }
+  for (const report of new Map(reports.map(row => [row.lens, row])).values()) {
+    if (!matches(ctx, report.original, report.digest) || !matches(ctx, report.report, report.digest) ||
+      (report.evidence && !basisMatches(ctx, report.evidence, basis(candidate, checks).digest))) {
+      throw new Error('Accepted review evidence changed');
+    }
+  }
+  // Roll back only additions to explicit coverage to check the original hash.
+  // Keep those paths in the comparison below so an ignored file cannot disappear.
+  const coverage = base.coverage?.slice();
+  const files = { ...base.data.files };
+  while (coverage?.length && coverage.flatMap(row => row.files).length > candidate.files.length) {
+    for (const added of coverage.pop()!.seeded ?? []) delete files[added];
+  }
+  const original = { ...base.data, files };
+  const synthesized = original.git && coverage?.length === 1 && coverage[0].capturedAt === base.capturedAt &&
+    hash(coverage[0].files) === hash(candidate.files);
+  if (hash([original, coverage]) !== candidate.baseline &&
+    !(synthesized && hash([original, undefined]) === candidate.baseline)) throw new Error('Accepted baseline changed');
+  const restored = new Map(Object.entries(base.data.files));
+  for (const { file, after } of (candidate.cumulative ?? candidate).changes) {
+    if (after === null) restored.delete(file);
+    else restored.set(file, after);
+  }
+  return { data: { ...base.data, files: Object.fromEntries(restored) }, following: new Set(accepted.following),
+    newerEvidence: evidence.results.length > results.length || evidence.reports.length > reports.length };
+}
+
+function inspect(ctx: Context, state: Ledger, { id: approvalId, plan, iteration }: Approval) {
   const base = state.baselines.find(item => item.data.workspace === plan.workspace);
   if (!base) throw new Error('No workspace baseline. Dispatch a task first.');
   const { covered, uncovered } = coverageOf(ctx, state, base, plan.files);
   const view = snapshot(plan.workspace, covered);
-  const delta = compareSnapshots(base.data, view, plan.files);
+  const prior = iteration && acceptedSnapshot(ctx, state, base, iteration, approvalId);
+  const delta = compareSnapshots(prior?.data ?? base.data, view, plan.files);
+  let cumulative: Delta | undefined;
+  if (prior) {
+    const { changed, changes } = compareSnapshots(base.data, view, plan.files);
+    cumulative = { changed, changes };
+  }
   const baseline = hash([base.data, base.coverage]);
   const revision = hash(view);
-  const fingerprint = hash({ approvalId, baseline, revision, plan });
-  const latest = state.candidates.at(-1);
+  const fingerprint = hash({ approvalId, baseline, revision, plan, iteration });
+  const latest = latestCandidate(state, plan.workspace);
   const saved = latest?.fingerprint === fingerprint ? latest : undefined;
+  if (saved && hash([saved.revision, saved.baseline, saved.changed, saved.changes, saved.cumulative, saved.acceptedCandidate]) !==
+    hash([revision, baseline, delta.changed, delta.changes, cumulative, iteration?.checkpoint.candidateId])) {
+    throw new Error('Captured candidate changed. Verify the original evidence.');
+  }
   const coverage = view.git ? 'Git tracked and non-ignored untracked files plus approved paths. Excludes submodule contents and other ignored or external files.'
     : 'Non-Git workspace. Only explicitly approved files were checked. Other changes require manual review.';
-  return { ...delta, baseline, revision, fingerprint, saved, files: covered, coverage, git: view.git,
+  return { ...delta, baseline, revision, fingerprint, saved, files: covered, coverage, git: view.git, cumulative,
+    following: prior?.following,
     baselineAt: base.capturedAt, coverageHistory: base.coverage, uncovered };
 }
 
@@ -208,7 +284,7 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const state = ledger(ctx);
   const tasks = readAssignments(ctx).filter(task => task.role === 'builder');
   if (tasks.some(pending)) throw new Error('Builder still active. Recover its result first.');
-  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered,
+  const { saved, fingerprint, revision, baseline, changed, changes, files, uncovered, cumulative,
     baselineAt, coverage, git, gitDrift, outside } = inspect(ctx, state, approval);
   if (uncovered.length) throw new Error('Dispatch an approved task to extend the baseline before capturing a candidate');
   if (saved) return saved;
@@ -220,6 +296,7 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   const previous = state.candidates.at(-1);
   const repairOf = previous?.approvalId === approval.id && repairTask(tasks, previous) ? previous.id : undefined;
   const candidate = { id, generation, fingerprint, revision, baseline, changed, changes, files, builders,
+    ...(cumulative && { cumulative, acceptedCandidate: approval.iteration!.checkpoint.candidateId }),
     inspection: { baselineAt, coverage, ...(git && { git }), gitDrift, outside },
     ...(repairOf ? { repairOf } : {}), checks: approval.plan.checks, workspace: approval.plan.workspace,
     approvalId: approval.id, capturedAt: new Date().toISOString() };
@@ -330,11 +407,23 @@ function parseFindings(task: ReviewTask, report: string): Finding[] | undefined 
   });
 }
 
-function reviewHistory(ctx: Context, state: Ledger) {
+// Reproduce the original session-wide digest of a pre-checkpoint acceptance.
+// A later worktree's repairs, reviews and restarts did not exist at that point.
+function throughCandidate(state: Ledger, current: Candidate): Ledger {
+  const candidates = state.candidates.slice(0, state.candidates.indexOf(current) + 1);
+  const ids = new Set(candidates.map(item => item.id));
+  const reports = state.reports.filter(row => ids.has(row.candidateId));
+  return { ...state, candidates, reports, results: state.results.filter(row => ids.has(row.candidateId)),
+    restarts: state.restarts.filter(row => row.candidateId ? ids.has(row.candidateId) :
+      ids.has(row.after) || reports.some(report => report.assignmentId === row.after)) };
+}
+
+function reviewHistory(ctx: Context, state: Ledger, workspace = state.candidates.at(-1)?.workspace, legacyDelivery = false) {
   // A superseded resolution must never become valid merely because another
   // candidate was captured. Re-evaluate it against its own inputs, once per
   // candidate, without scanning unrelated historical logs.
-  const current = state.candidates.at(-1);
+  const current = latestCandidate(state, workspace);
+  if (legacyDelivery && current) state = throughCandidate(state, current);
   const candidates = new Map(state.candidates.map(row => [row.id, row]));
   const restart = state.restarts.at(-1);
   const ack = restart && matches(ctx, restart.original, restart.digest) ? restart : undefined;
@@ -360,7 +449,7 @@ function reviewHistory(ctx: Context, state: Ledger) {
     }
     return result;
   }
-  const history = state.reports.map((row, index) => {
+  const all = state.reports.map((row, index) => {
     const candidate = candidates.get(row.candidateId);
     const relevant = candidate === current || row.findings.some(item => item.status === 'resolved');
     const proof = candidate && relevant && evidenceFor(candidate);
@@ -371,18 +460,26 @@ function reviewHistory(ctx: Context, state: Ledger) {
       : changed ? 'evidence changed' : 'verified';
     return { ...row, repairRound: rounds.get(row.candidateId), workspace: candidate?.workspace, integrity, canResolve: integrity === 'verified' };
   });
-  const rules = reviewDecision(history.filter(row => row.verified), resumed);
-  // Losing proof of an earlier fix must not erase a previously reached audit threshold.
-  if (!rules.blocked && history.some(row => row.verified && !row.canResolve)) {
-    rules.blocked = reviewDecision(history.filter(row => row.verified).map(row => ({ ...row, canResolve: true })), resumed).blocked;
+  // Finding IDs belong to a worktree. Session-wide repair limits and audits
+  // still apply when switching plans. A restart may belong to another tree.
+  // Old Gate 3 digests included stale reports from every worktree. Replay
+  // that exact layout only to verify an existing decision.
+  const scope = legacyDelivery ? undefined : workspace;
+  const history = all.filter(row => !scope || !row.workspace || row.workspace === scope);
+  const verified = all.filter(row => row.verified);
+  const rules = reviewDecision(verified, resumed, scope);
+  if (!rules.blocked && verified.some(row => !row.canResolve)) {
+    rules.blocked = reviewDecision(verified.map(row => ({ ...row, canResolve: true })), resumed, scope).blocked;
   }
-  if (current) rules.rounds = Math.max(rules.rounds, rounds.get(current.id) ?? 0);
+  rules.rounds = Math.max(rules.rounds, used);
   // A later retry or a changed log cannot erase a mandatory failure at the limit.
   const failure = state.results.find(check => (rounds.get(check.candidateId) ?? 0) >= repairLimit
     && candidates.get(check.candidateId)?.checks.some(c => c.id === check.id && !c.optional)
     && failedCheck(check));
   if (failure) rules.blocked ??= repairStop + ' (mandatory check ' + failure.id + ')';
-  return { history, rules, resumed, failure, checks: current && evidenceFor(current).results };
+  const localRestart = resumed && all.slice(0, all.findIndex(row => row.assignmentId === resumed) + 1)
+    .filter(row => !scope || row.workspace === scope).at(-1)?.assignmentId;
+  return { history, rules, resumed: localRestart, failure, checks: current && evidenceFor(current).results };
 }
 
 function stillCurrent(state: Ledger, candidate: Candidate): boolean {
@@ -467,7 +564,8 @@ function checkResults(ctx: Context, state: Ledger, plan: Pick<Plan, 'checks' | '
   return plan.checks.map(definition => {
     const result = latest.get(definition.id);
     if (!result) return { id: definition.id, command: definition.command,
-      status: state.results.some(check => check.id === definition.id) ? 'stale' : 'missing' };
+      status: state.results.some(check => check.id === definition.id &&
+        state.candidates.some(row => row.id === check.candidateId && row.workspace === plan.workspace)) ? 'stale' : 'missing' };
     const managed = result.source === 'dsq';
     const status = managed !== !!definition.action || (definition.source && definition.source !== result.source) ? 'invalid source'
       : managed && (result.run?.revision !== revision || result.run?.logDigest !== result.digest) ? 'invalid execution'
@@ -499,7 +597,8 @@ function basis(candidate: Candidate, results: ReturnType<typeof checkResults>) {
   });
   // Keep old manifests byte-for-byte stable. A later scan cannot describe an earlier candidate.
   const { id: candidateId, workspace, baseline, revision, inspection, changes } = candidate;
-  const worktree = inspection && { baseline, revision, ...inspection, changes };
+  const worktree = inspection && { baseline, revision, ...inspection, changes,
+    acceptedCandidate: candidate.acceptedCandidate, cumulative: candidate.cumulative };
   const contents = JSON.stringify({ candidateId, workspace, checks, worktree }, null, 2) + '\n';
   // A newly recorded mandatory check also supersedes legacy reports without
   // a digest. Preserve older approvals without inferring timestamps.
@@ -559,14 +658,15 @@ function providerConflict(plan: Plan, tasks: Assignment[]): boolean {
 
 // Scope and review stop conditions apply to every write. Missing or stale
 // verification evidence may still require a Builder to repair the candidate.
-function writeState(ctx: Context, approval: Approval, tasks: Assignment[]) {
+function writeState(ctx: Context, approval: Approval, tasks: Assignment[], legacy = false) {
   const state = ledger(ctx);
   const plan = approval.plan;
   const current = state.baselines.some(base => base.data.workspace === plan.workspace) ? inspect(ctx, state, approval) : undefined;
-  const { history, rules, resumed, checks } = reviewHistory(ctx, state);
+  const { history, rules, resumed, checks } = reviewHistory(ctx, state, plan.workspace, legacy);
   // This detects net changes beyond the assignments. It cannot identify who wrote a file.
   const sent = tasks.filter(task => task.workspace === plan.workspace && task.approvalId && task.provider);
-  const dispatched = new Set(sent.filter(task => task.role === 'builder').flatMap(task => task.scope));
+  const dispatched = new Set(sent.filter(task => task.role === 'builder' &&
+    (!current?.following || current.following.has(task.approvalId!))).flatMap(task => task.scope));
   const unattributed = sent.length && current ? current.changed.filter(name =>
     !current.outside.includes(name) && !dispatched.has(path.join(plan.workspace, name))) : [];
   const violations = [...(current?.issues ?? [])];
@@ -591,6 +691,12 @@ export function assertCanBuild(ctx: Context, approval: Approval, id?: string): s
   if (!current || current.uncovered.length) throw new Error('Missing workspace baseline for approved files');
   if (!approval.repairs) return;
   if (approval.accepted) throw new Error('Gate 3 already accepted. Approve a new plan before further work.');
+  if (approval.baseBranch?.observed && !tasks.some(t => t.approvalId === approval.id && t.role === 'builder' && t.provider)) {
+    const base = observeBase(approval.plan, approval.baseBranch);
+    if (base?.status === 'changed' && (!base.overlap || base.overlap.length)) {
+      throw new Error('Base branch changed before implementation. Reassess the design and regression coverage before dispatch.');
+    }
+  }
   // Once a repair starts editing, the old candidate stops matching. The
   // outstanding intent still excludes another Builder until receipt.
   if (tasks.some(task => task.id !== id && pending(task) && (repair || task.repairOf))) {
@@ -637,7 +743,15 @@ function mergeRevisionFindings(history: ReturnType<typeof reviewHistory>['histor
 
 // A local read only. The history of an assignment never changes when its evidence ages.
 export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAssignments(ctx)) {
-  const { state, current, history, rules, resumed, unattributed, blocked, checks, repair } = writeState(ctx, approval, tasks);
+  if (approval.legacyDigest) {
+    const old = evaluateDelivery(ctx, approval, tasks, true);
+    if (old.digest === approval.legacyDigest) return old;
+  }
+  return evaluateDelivery(ctx, approval, tasks);
+}
+
+function evaluateDelivery(ctx: Context, approval: Approval, tasks: Assignment[], legacy = false) {
+  const { state, current, history, rules, resumed, unattributed, blocked, checks, repair } = writeState(ctx, approval, tasks, legacy);
   const plan = approval.plan;
   const candidate = current?.saved;
   mergeRevisionFindings(history, rules, current?.revision);
@@ -666,6 +780,7 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
     generation: candidate?.generation, coverageHistory: current?.coverageHistory, uncovered: current?.uncovered ?? [],
     capturedAt: candidate?.capturedAt, coverage: current?.coverage, git: current?.git,
     changed: current?.changed ?? [], changes: current?.changes ?? [], outside: current?.outside ?? [], unattributed,
+    ...(current?.cumulative && { cumulative: current.cumulative, acceptedCandidate: approval.iteration!.checkpoint.candidateId }),
     checks, reports, ...rules, blocked, issues,
   };
   const delivery: Delivery = {
@@ -675,6 +790,7 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
       current?.coverage,
       ...(current?.coverageHistory ?? []).map(batch => `Scope first checked at ${batch.capturedAt}: ${JSON.stringify(batch.files)}`),
       `Changes from baseline (${current?.baselineAt ?? 'not recorded'}): ${JSON.stringify(details.changes)}`,
+      ...(details.cumulative ? [`Since accepted candidate ${details.acceptedCandidate}: ${details.changed.length} files · Cumulative: ${JSON.stringify(details.cumulative.changed)}`] : []),
       ...checks.map(check => `Check (reported evidence): ${JSON.stringify(check)}`),
       ...reports.filter(row => row.status !== 'stale').map(row => `Review: ${JSON.stringify(row)}`),
       `Fix rounds: ${rules.rounds} · Outstanding findings: ${JSON.stringify(rules.unresolved)}`,
@@ -683,23 +799,71 @@ export function deliveryStatus(ctx: Context, approval: Approval, tasks = readAss
   };
   // Extra historical context is deliberately outside the signed delivery digest.
   const persistent = persistentFindings(history, rules.unresolved, plan.workspace, resumed);
-  return { ...delivery, ...details, lastCandidate: candidateReference(state), repair,
+  return { ...delivery, ...details, lastCandidate: candidateReference(state, plan.workspace), repair,
+    ...(approval.baseBranch && { baseBranch: observeBase(plan, approval.baseBranch) }),
+    ...(delivery.ready && candidate && { checkpoint: checkpoint(candidateEvidence(state, candidate.id), candidate, checks) }),
     ...(delivery.ready && { deliveryMarker: deliveryMarker(delivery.digest) }),
     ...(persistent.length ? { persistentFindings: persistent } : {}),
     gitDrift: current?.gitDrift ?? [],
-    staleChecks: staleCheckIds(state, checks) };
+    staleChecks: staleCheckIds(state, checks, plan.workspace) };
 }
 
-function candidateReference(state: Ledger) {
-  const last = state.candidates.at(-1);
+function latestCandidate(state: Ledger, workspace?: string) {
+  for (let i = state.candidates.length - 1; i >= 0; i--) {
+    if (!workspace || state.candidates[i].workspace === workspace) return state.candidates[i];
+  }
+}
+
+function candidateReference(state: Ledger, tree?: string) {
+  const last = latestCandidate(state, tree);
   if (!last) return;
   const { id, generation, capturedAt, approvalId, workspace } = last;
   return { id, generation, capturedAt, approvalId, workspace };
 }
 
-function staleCheckIds(state: Ledger, checks: ReturnType<typeof checkResults>) {
+function staleCheckIds(state: Ledger, checks: ReturnType<typeof checkResults>, workspace?: string) {
+  const ids = new Set(state.candidates.filter(row => !workspace || row.workspace === workspace).map(row => row.id));
   const current = new Set(checks.filter(check => 'recordedAt' in check && check.status !== 'stale').map(check => check.id));
-  return [...new Set(state.results.map(row => row.id).filter(id => !current.has(id)))];
+  return [...new Set(state.results.filter(row => ids.has(row.candidateId) && !current.has(row.id)).map(row => row.id))];
+}
+
+// Only a byte-for-byte match of the original delivery can upgrade a pre-0.15.1
+// acceptance. Do this before expanding coverage, never by parsing its prose.
+export function legacyAcceptance(ctx: Context, plan: Plan, id: string, digest: string) {
+  const old = evaluateDelivery(ctx, { id, plan }, readAssignments(ctx), true);
+  return old.ready && old.digest === digest ? old.checkpoint : undefined;
+}
+
+export function workspaceSummaries(ctx: Context, active: string | undefined, current: ReturnType<typeof deliveryStatus> | undefined,
+  accepted: boolean, inspectOthers: boolean) {
+  let state: Ledger;
+  try { state = ledger(ctx); } catch { return []; }
+  return state.baselines.map(base => {
+    const { workspace } = base.data;
+    try {
+      const last = lastAcceptance(ctx, workspace);
+      const ref = last && (last.checkpoint ?? (inspectOthers ? legacyAcceptance(ctx, last.plan, last.approvalId, last.digest) : undefined));
+      if (current?.workspace === workspace) return {
+        workspace, acceptance: accepted ? 'accepted' : 'in_progress', verified: true, baseBranch: current.baseBranch,
+        acceptedCandidate: ref?.candidateId, incremental: current.changed.length,
+        cumulative: (current.cumulative ?? current).changed.length,
+      };
+      if (!last) return { workspace, acceptance: 'in_progress' };
+      const candidate = ref && state.candidates.find(item => item.id === ref.candidateId);
+      if (!ref || !candidate || active === workspace) return { workspace, acceptance: 'unverified' };
+      const previous = acceptedSnapshot(ctx, state, base, { decision: last.decision, checkpoint: ref });
+      const view = inspectOthers && snapshot(workspace, coverageOf(ctx, state, base, []).covered);
+      const changed = view && compareSnapshots(previous.data, view, []);
+      const drift = changed && (changed.changed.length || changed.gitDrift.length);
+      const newerWork = last.superseded || previous.newerEvidence || latestCandidate(state, workspace) !== candidate;
+      return { workspace, acceptance: drift || newerWork ? 'in_progress' : 'accepted',
+        baseBranch: inspectOthers && last.baseBranch ? observeBase(last.plan, last.baseBranch) : last.baseBranch,
+        verified: inspectOthers, acceptedCandidate: ref.candidateId, incremental: changed ? changed.changed.length : undefined,
+        cumulative: (view ? compareSnapshots(base.data, view, []) : candidate.cumulative ?? candidate).changed.length };
+    } catch (error) {
+      return { workspace, acceptance: 'unverified', problem: String(error) };
+    }
+  });
 }
 
 interface WorkspaceContinuity {
@@ -732,11 +896,11 @@ export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFil
       if (delivery.persistentFindings) view.persistentFindings = delivery.persistentFindings;
     } else {
       const state = ledger(ctx);
-      view.lastCandidate = candidateReference(state);
-      const { history, rules, resumed } = reviewHistory(ctx, state);
+      view.lastCandidate = candidateReference(state, referencePlan?.workspace);
+      const { history, rules, resumed } = reviewHistory(ctx, state, referencePlan?.workspace);
       view.unresolved = rules.unresolved;
       view.blocked = rules.blocked;
-      view.staleChecks = staleCheckIds(state, []);
+      view.staleChecks = staleCheckIds(state, [], referencePlan?.workspace);
       view.staleReviews = history.map(row => row.assignmentId);
       const workspace = referencePlan?.workspace ?? view.lastCandidate?.workspace ?? state.baselines.at(-1)?.data.workspace;
       const base = state.baselines.find(item => item.data.workspace === workspace);
@@ -749,7 +913,9 @@ export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFil
       mergeRevisionFindings(history, rules, hash(current));
       const persistent = persistentFindings(history, rules.unresolved, base.data.workspace, resumed);
       if (persistent.length) view.persistentFindings = persistent;
-      const { changed, changes, outside, gitDrift, issues } = compareSnapshots(base.data, current, allowed);
+      const last = lastAcceptance(ctx, base.data.workspace);
+      const prior = last?.checkpoint && acceptedSnapshot(ctx, state, base, { decision: last.decision, checkpoint: last.checkpoint });
+      const { changed, changes, outside, gitDrift, issues } = compareSnapshots(prior?.data ?? base.data, current, allowed);
       view.git = current.git;
       view.changed = changed;
       view.changes = changes;
@@ -769,7 +935,7 @@ export function workspaceContinuity(ctx: Context, referencePlan?: Plan, draftFil
 
 export function retrospectiveRequest(ctx: Context, approval: Approval) {
   const state = ledger(ctx);
-  const { rules, failure } = reviewHistory(ctx, state);
+  const { rules, failure } = reviewHistory(ctx, state, approval.plan.workspace);
   if (!rules.blocked) throw new Error('No pending invariant audit or retrospective');
   const after = state.reports.filter(row => row.verified).at(-1)?.assignmentId ?? failure?.candidateId;
   if (!after) throw new Error('Missing retrospective evidence');
