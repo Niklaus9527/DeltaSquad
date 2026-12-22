@@ -17,7 +17,7 @@ import { listRuntime, prepareTransition, providerKey, inspectProvider, terminalP
 import { releaseIfIdle } from './continuity.js';
 import { frontendIdentity, refreshFrontendNames } from './views.js';
 import { pending } from '../scope.js';
-import { collectReceipt, reportMatches } from '../receipts.js';
+import { builderReproduction, collectReceipt, reportMatches } from '../receipts.js';
 import { assignmentInputError, sealReport } from '../control/evidence.js';
 import { escapeTerminalText } from '../shared/validation.js';
 import type { Assignment, DispatchResult, Session, Runtime, AgentHost, WorkerOptions, ProviderRecord } from './types.js';
@@ -167,7 +167,7 @@ function acceptReview(session: Session, task: Assignment): string | undefined {
 }
 export type ReceiptClock = { source: 'dispatch' | 'recovery'; started: number };
 function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnType<typeof collectReceipt>>,
-  absent?: 'gone' | 'reused_address', clock?: ReceiptClock) {
+  absent?: 'gone' | 'reused_address', clock?: ReceiptClock, observedAt?: string) {
   // Restoring a snapshot cannot validate work already done against changed inputs.
   if (task.inputsRejected) return;
   const { id } = task;
@@ -185,6 +185,9 @@ function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnT
     task.error = error;
   } else if (reply) {
     task.state = reply.status;
+    if (task.role === 'builder' && task.state === 'completed') {
+      task.reproduction = builderReproduction(reply.reproduction);
+    }
     if (reply.status !== 'completed' && typeof reply.summary === 'string') {
       task.error = escapeTerminalText(reply.summary.replace(/\s+/g, ' ').trim().slice(0, 400));
     } else delete task.error;
@@ -197,7 +200,7 @@ function applyReceipt(session: Session, task: Assignment, reply: Awaited<ReturnT
   }
   if (previous !== task.state) recordDiagnostic(session, 'dispatch_result', {
     assignment_id: id, role: task.role, slot: task.slot, state: task.state, receiptStatus: reply?.status,
-    source: clock?.source ?? 'stop', elapsedMs: clock && Math.round(performance.now() - clock.started),
+    source: clock?.source ?? 'stop', observedAt, elapsedMs: clock && Math.round(performance.now() - clock.started),
   });
 }
 
@@ -211,6 +214,7 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
   const { id } = prior;
   const key = providerKey(prior.role, prior.slot);
   let hint: ReturnType<typeof workerHint>;
+  let live = false;
   let absent: 'gone' | 'reused_address' | undefined;
   const provider = prior.provider;
   if (!provider) throw new Error('Assignment has no attested provider');
@@ -228,21 +232,23 @@ export async function collectTaskReceipt(session: Session, snapshot: Runtime, pr
       const output = await hc.readOutput(provider.address);
       const after = await inspect();
       if (after.kind !== 'match') throw new Error('Provider ownership changed during receipt collection: ' + key);
-      if (after.live) hint = workerHint(after.terminal);
+      live = after.live;
+      if (live) hint = workerHint(after.terminal);
       return output;
     }));
   // A prompt may clear during the wait. Confirm an error on the next poll
   // before interrupting the wait, without treating activity as a receipt.
   const endOnError = read !== 'poll' && !!hint?.cliError;
   if (!reply && read !== 'final' && !absent && !endOnError) {
-    return { task: hint ? { ...prior, ...hint } : prior, stopWaiting: !!hint?.folderTrust && clock?.source === 'dispatch' };
+    return { task: hint ? { ...prior, ...hint } : prior, live, stopWaiting: !!hint?.folderTrust && clock?.source === 'dispatch' };
   }
+  const observedAt = reply && new Date().toISOString();
   const task = await updateRuntime<DispatchResult>(session, hc, async runtime => {
     const task = runtime.assignments[id];
     if (!task || task.digest !== prior.digest || task.provider?.address !== provider.address
       || task.provider.instance !== provider.instance) throw new Error('Assignment changed during receipt collection');
     if (!pending(task)) return task;
-    applyReceipt(session, task, reply, absent, clock);
+    applyReceipt(session, task, reply, absent, clock, observedAt);
     const current = runtime.providers[key];
     if (hint && (task.state === 'intent' || task.state === 'dispatch_unknown') && runtime.core === snapshot.core
       && current?.phase === 'running' && current.instance === provider.instance && current.address === provider.address) {

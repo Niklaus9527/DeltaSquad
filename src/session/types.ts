@@ -1,5 +1,6 @@
 import type { RoleId, RoleConfig, IsolationLevel, BuiltCommand } from '../core/ports/agent.js';
 import type { Frontend, ViewRecord, ViewerTarget } from '../core/ports/host.js';
+import type { Reproduction } from '../receipts.js';
 export type { AgentHost } from '../core/ports/host.js';
 
 export type RoleOverrides = Partial<Record<RoleId, Partial<RoleConfig>>>;
@@ -63,6 +64,7 @@ export interface Assignment {
   workspace?: string;
   approvalId?: string;
   builderProvider?: string;
+  reproduction?: Reproduction;
   repairOf?: string;
   candidateId?: string;
   lens?: string;

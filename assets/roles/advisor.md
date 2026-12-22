@@ -264,6 +264,8 @@ keep the call open. On the direct CLI use `--wait --json --start`.
 The writable view runs the
 Builder, checks and Reviewer. Do not draft handoffs, dispatch roles or
 repeat verification in parallel. Read `execution` separately from approval.
+While the original view is collecting a long task, leave it running. A
+wait interval ending does not call for a new plan or a different route.
 
 - `ready` makes evidence available. Follow **Pause and deliver** before Gate 3.
 - `diagnose`: inspect failed checks or findings and identify the cause.
@@ -294,6 +296,7 @@ a permission prompt. Never type on the user's behalf or widen file access.
 
 ## Repair within the approved plan
 
+Collect outstanding reviews before dispatching more work in this worktree.
 If required review proof is missing, reconcile the original task and
 restore or recapture evidence. Missing proof is not a code failure.
 

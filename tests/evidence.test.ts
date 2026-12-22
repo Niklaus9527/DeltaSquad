@@ -236,6 +236,22 @@ for (const extra of ['check', 'review']) {
   });
 }
 
+test('capturing another worktree does not age a pending review of unchanged files', t => {
+  const f = fixture(t);
+  approve(f);
+  f.before();
+  const first = f.candidate();
+  f.record(first.id);
+  const pending = f.review(first.id, [major]);
+  const other = nextPlan(f, ['other.ts'], f.ctx.workspace);
+  captureCandidate(f.ctx, other);
+  pending.seal();
+  const current = nextPlan(f, ['x.ts']);
+  const status = deliveryStatus(f.ctx, current);
+  assert.equal(status.reports[0].integrity, 'verified');
+  assert.deepEqual(status.unresolved.map(item => item.id), ['F1']);
+});
+
 test('#23: acceptance and scope survive A → B → A in one session', t => {
   const f = fixture(t, true);
   approve(f);
@@ -1056,6 +1072,19 @@ function repairFixture(t: Parameters<typeof fixture>[0]) {
   const fail = (id: string) => f.record(id, { ...f.check, exitCode: 1 });
   return { ...f, build, implement, fail, tasks };
 }
+
+test('a repair without a reproduction cannot inherit earlier Builder testimony', t => {
+  const f = repairFixture(t);
+  const id = randomUUID();
+  f.tasks.push({ id, role: 'builder', state: 'completed',
+    reproduction: { baseline: 'fixture', before: 'fail', after: 'pass' } });
+  f.runtime(f.tasks);
+  const first = f.candidate();
+  assert.equal(first.builderReproductions?.[0].assignmentId, id);
+  f.fail(first.id);
+  f.implement(first.id);
+  assert.equal(f.candidate().builderReproductions, undefined);
+});
 
 test('failed mandatory checks consume the repair budget even when no review can start', t => {
   const f = repairFixture(t);

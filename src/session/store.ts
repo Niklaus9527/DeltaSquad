@@ -217,6 +217,12 @@ export function initSession(workspace: string, id?: string, overrides: RoleOverr
   if (id === undefined) readBucket(root, canonical);
   const previous = id === undefined ? undefined : loadExistingSession(canonical, id, env);
   const roles = effectiveRoles(readGlobalConfig(env).roles, previous?.roles, overrides, env);
+  // Normalize new plans before freezing their identities. Never rewrite an
+  // existing session's model bindings when loading or resuming it.
+  if (!previous) for (const role of roleIds) {
+    const selection = roles[role];
+    selection.model = getAdapter(selection.cli, env).modelId?.(selection.model) ?? selection.model;
+  }
   const timestamp = new Date().toISOString();
   if (!previous) mkdirSync(root, { recursive: true, mode: 0o700 });
   if (id === undefined) {

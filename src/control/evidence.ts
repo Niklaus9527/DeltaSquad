@@ -6,6 +6,7 @@ import { canonicalWorkspace } from '../config.js';
 import { isSingleLineText as text } from '../shared/validation.js';
 import { workerInputPath, dispatchPath, documentPath, draftPath, evidencePath, isReviewReport } from '../shared/assignment-paths.js';
 import { pending, verifiedAssignments } from '../scope.js';
+import { builderReproduction, type Reproduction } from '../receipts.js';
 import type { Assignment, Runtime } from '../session/types.js';
 import { approvedDocuments, deliveryMarker, lastAcceptance, observedPlanFiles,
   type Checkpoint, type Context, type Delivery, type Iteration, type Plan } from './approvals.js';
@@ -32,6 +33,7 @@ interface Candidate {
   checks: Plan['checks'];
   files: string[];
   builders: string[];
+  builderReproductions?: ({ assignmentId: string } & Reproduction)[];
   repairOf?: string;
   capturedAt: string;
 }
@@ -292,10 +294,17 @@ export function captureCandidate(ctx: Context, approval: Approval): Candidate {
   // cycle. Repeated captures without an intervening candidate stay idempotent.
   const generation = state.candidates.length + 1;
   const id = hash([fingerprint, generation]);
-  const builders = tasks.filter(task => task.state === 'completed' && task.workspace === approval.plan.workspace).map(task => task.id);
+  const completed = tasks.filter(task => task.state === 'completed' && task.workspace === approval.plan.workspace);
+  const builders = completed.map(task => task.id);
+  const previousBuilders = new Set(latestCandidate(state, approval.plan.workspace)?.builders);
+  const notes = completed.flatMap(task => {
+    const note = task.approvalId === approval.id && !previousBuilders.has(task.id) && builderReproduction(task.reproduction);
+    return note ? [{ assignmentId: task.id, ...note }] : [];
+  });
   const previous = state.candidates.at(-1);
   const repairOf = previous?.approvalId === approval.id && repairTask(tasks, previous) ? previous.id : undefined;
   const candidate = { id, generation, fingerprint, revision, baseline, changed, changes, files, builders,
+    ...(notes.length && { builderReproductions: notes }),
     ...(cumulative && { cumulative, acceptedCandidate: approval.iteration!.checkpoint.candidateId }),
     inspection: { baselineAt, coverage, ...(git && { git }), gitDrift, outside },
     ...(repairOf ? { repairOf } : {}), checks: approval.plan.checks, workspace: approval.plan.workspace,
@@ -483,7 +492,7 @@ function reviewHistory(ctx: Context, state: Ledger, workspace = state.candidates
 }
 
 function stillCurrent(state: Ledger, candidate: Candidate): boolean {
-  if (candidate.id !== state.candidates.at(-1)?.id) return false;
+  if (candidate.id !== latestCandidate(state, candidate.workspace)?.id) return false;
   try { return candidate.revision === hash(snapshot(candidate.workspace, candidate.files)); }
   catch { return false; } // Preserve the receipt and findings, never assume a missing worktree is current.
 }
@@ -596,10 +605,10 @@ function basis(candidate: Candidate, results: ReturnType<typeof checkResults>) {
     return facts;
   });
   // Keep old manifests byte-for-byte stable. A later scan cannot describe an earlier candidate.
-  const { id: candidateId, workspace, baseline, revision, inspection, changes } = candidate;
+  const { id: candidateId, workspace, baseline, revision, inspection, changes, builderReproductions } = candidate;
   const worktree = inspection && { baseline, revision, ...inspection, changes,
     acceptedCandidate: candidate.acceptedCandidate, cumulative: candidate.cumulative };
-  const contents = JSON.stringify({ candidateId, workspace, checks, worktree }, null, 2) + '\n';
+  const contents = JSON.stringify({ candidateId, workspace, checks, worktree, builderReproductions }, null, 2) + '\n';
   // A newly recorded mandatory check also supersedes legacy reports without
   // a digest. Preserve older approvals without inferring timestamps.
   const replaced = mandatory.reduce((max, check) => 'afterReviews' in check ? Math.max(max, check.afterReviews ?? 0) : max, 0);
@@ -686,6 +695,11 @@ function writeState(ctx: Context, approval: Approval, tasks: Assignment[], legac
 
 export function assertCanBuild(ctx: Context, approval: Approval, id?: string): string | undefined {
   const tasks = readAssignments(ctx);
+  // A review reads the whole candidate, even though its project write scope is empty.
+  // Until collection, we cannot know whether this write is a counted repair.
+  const review = tasks.find(task => task.role === 'reviewer' && pending(task)
+    && (!task.workspace || task.workspace === approval.plan.workspace));
+  if (review) throw new Error('Collect the outstanding review before changing this worktree: ' + review.id);
   const { current, blocked, repair, rules } = writeState(ctx, approval, tasks);
   if (blocked) throw new Error(blocked);
   if (!current || current.uncovered.length) throw new Error('Missing workspace baseline for approved files');

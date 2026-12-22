@@ -29,7 +29,7 @@ export async function roleModelWarning(role: RoleId, { cli, model }: RoleConfig,
   if (!model) return;
   const adapter = getAdapter(cli, env);
   if (adapter.commandModel) return;
-  return warning(role, model, await read(adapter));
+  return warning(role, adapter.modelId?.(model) ?? model, await read(adapter));
 }
 
 export async function modelWarnings(config: GlobalConfig, env = process.env): Promise<string[]> {
@@ -52,8 +52,9 @@ export async function diagnostics(config: GlobalConfig, env = process.env, read 
   const authentication = new Map<string, string>();
   lines.push(await coreDiagnostic(env));
   for (const role of roleIds) {
-    const { cli, model } = config.roles[role];
+    const { cli, model: selected } = config.roles[role];
     const adapter = getAdapter(cli, env);
+    const model = adapter.modelId?.(selected) ?? selected;
     const check = await adapter.checkBinary(model, env);
     const label = adapter.commandModel ? '(custom command)' : model || '(CLI default)';
     lines.push(`${ROLE_DEFS[role].label.padEnd(10)} ${adapter.displayName.padEnd(14)} ${label.padEnd(26)} ${adapter.isolation} · ${check.ok ? 'available' : 'MISSING'}`);

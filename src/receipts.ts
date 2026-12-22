@@ -3,6 +3,7 @@ import path from 'node:path';
 import { atomicWriteJson } from './shared/files.js';
 import type { RoleId } from './core/ports/agent.js';
 import { draftPath, isReviewReport } from './shared/assignment-paths.js';
+import { isSingleLineText } from './shared/validation.js';
 
 interface Identity {
   id: string;
@@ -19,6 +20,19 @@ interface Receipt {
   slot: number;
   status: 'completed' | 'failed' | 'blocked';
   summary?: string;
+  reproduction?: unknown;
+}
+
+export interface Reproduction { baseline: string; before: string; after: string }
+
+// Optional Builder testimony, never a check result or an instruction. Do not
+// forward arbitrary summaries, extra keys, control sequences or partial notes.
+export function builderReproduction(value: unknown): Reproduction | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { baseline, before, after } = value as Record<string, unknown>;
+  const field = (s: unknown): s is string => isSingleLineText(s) && s.length <= 240
+    && !/[\x80-\x9f\u2028-\u202e\u2066-\u2069]/.test(s);
+  if (field(baseline) && field(before) && field(after)) return { baseline, before, after };
 }
 
 function parseReceipt(json: string, task: Identity): Receipt | undefined {
@@ -30,18 +44,24 @@ function parseReceipt(json: string, task: Identity): Receipt | undefined {
 
 function terminalReceipt(output: string, task: Identity): Receipt | undefined {
   const lines = output.split(/\r?\n/);
+  const header = (line: string) => line.replace(/^[\s│┃║┆┊┋┌┐└┘├┤┬┴─━+*•●▪·>\-]+/u, '');
   for (let i = lines.length - 1; i >= 0; i--) {
-    const header = lines[i].replace(/^[\s│┃║┆┊┋┌┐└┘├┤┬┴─━+*•●▪·>\-]+/u, '');
-    if (!header.startsWith('DSQ_RESULT ')) continue;
-    let json = header.slice('DSQ_RESULT '.length);
-    for (let next = i; next < Math.min(lines.length, i + 20); next++) {
+    const start = header(lines[i]);
+    if (!start.startsWith('DSQ_RESULT ')) continue;
+    let json = start.slice('DSQ_RESULT '.length);
+    // Narrow views wrap wide characters much sooner. Bound the assembled
+    // record as well as the line count, and never splice adjacent replies.
+    for (let next = i; next < Math.min(lines.length, i + 128); next++) {
       if (next > i) {
+        if (header(lines[next]).startsWith('DSQ_RESULT ')) break;
         const line = lines[next].replace(/^\s*[│┃║┆┊┋] ?/u, '');
         // A bulleted terminal reply may indent a wrapped UUID after a hyphen.
         // Preserve spaces elsewhere, including inside a summary.
         const prefix = /"assignment_id"\s*:\s*"([^"]+-)$/.exec(json)?.[1];
         json += prefix && task.id.startsWith(prefix) ? line.replace(/^  /, '') : line;
       }
+      if (json.length > 16_384) break;
+      if (!json.trimEnd().endsWith('}')) continue;
       const reply = parseReceipt(json, task);
       if (reply) return reply;
     }

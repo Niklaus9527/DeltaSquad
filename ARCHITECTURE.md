@@ -136,6 +136,10 @@ saved results and live Core identity.
 Join `dispatch_start`, `dispatch_send_start`, `dispatch_send_end` and
 `dispatch_result` by assignment UUID. Preparation includes worker startup.
 Sending can overlap view updates. A recovery duration covers only that call.
+`dispatch_wait` records a renewed serial wait. On collection, `observedAt`
+records when the collector saw the receipt and `ts` records its disposition.
+Compare that event with the next candidate's `capturedAt` or dispatch start.
+The actual time a worker finished may be unknown.
 Join `verification_queued`, `verification_started` and `verification` by request
 ID. Queue time ends at claim. Execution time starts after authorization and
 includes recording evidence. Missing timing data stays unknown.
@@ -371,6 +375,13 @@ or mismatched report can also move a blocked task to `dispatch_unknown`.
 The slot and declared files remain reserved during preparation, outstanding
 intent, uncertainty and a block.
 
+An outstanding Reviewer protects its whole worktree candidate until
+collection. The Builder checks this both at reservation and before intent.
+The report can then supply the existing repair link without inferring a
+repair from stale findings. Optional before/after notes from completed
+Builders in the approved worktree are frozen with the candidate for review.
+They confer no execution or verification authority.
+
 - **Before intent**, a preparation with no provider and an exited owner can
   be marked failed. A replacement assignment needs a fresh UUID.
 - **After intent**, the coordinator sends once and checks for a receipt.
@@ -378,6 +389,9 @@ intent, uncertainty and a block.
   out. A Core notification or idle terminal cannot establish completion.
   Recovery by UUID skips new dispatch preparation. A repeat dispatch with
   a changed role, slot or handoff digest conflicts with the existing record.
+  A serial wait can renew in the original writable view after checking the
+  live worker, approval and pinned tools. The same collector retains its
+  block history. Renewal neither sends work nor transfers a continuation.
 - **During a wait**, an initial dispatch can surface a structured folder
   trust prompt immediately. Collecting the same UUID keeps waiting.
   A failed send to a blocked CLI surfaces immediately after checking for
@@ -421,11 +435,12 @@ and a unique `ds_instance`. Legacy instances require additional evidence.
 A PID change under the same Core ID triggers revalidation. A different Core
 ID blocks automatic reuse.
 
-**Write ownership.** [Scope checks](src/scope.ts) reject aliases, traversal
+**Worktree ownership.** [Scope checks](src/scope.ts) reject aliases, traversal
 and overlapping files. One session can hold several disjoint Builder scopes.
-A second managed session under the same state root must wait for the worktree.
-The registry in `.worktrees/writers.json` points to the owning session. The
-runtime assignments determine whether it still holds a reservation. The next
+Sessions under the same state root can share a tree for review. A Builder
+requires exclusive access across sessions. The existing registry in
+`.worktrees/writers.json` points to the participating sessions. Their runtime
+assignments determine whether they still hold a reservation. The next
 claim rechecks that state. A timeout alone cannot release an uncertain send.
 
 **State changes.** A reservation takes the worktree registry lock before the
