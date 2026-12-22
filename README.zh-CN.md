@@ -35,6 +35,8 @@
 
 **最后怎么验收？** 假设你决定保留关键词。Advisor 会先说明清空分类后关键词和价格排序是否保留、有哪些例外、哪些情况还没验证。[Gate 3](docs/workflow.md#accept-delivery) 另列检查来源、检查项数、测试用例数、独立审查和遗留风险。你可以打开详情，对照本次请求封存的交付稿和证据。审查后如果代码有变化，需要重新验证。
 
+**验收后还有调整？** [在同一会话中继续](docs/workflow.md#continue-after-acceptance)。即使上轮代码还没提交，也只需审批本轮要改的文件。用 `dsq status --details` 查看各工作区的验收状态、累计变更和本地目标分支记录。
+
 ## 在你的项目里试一次
 
 从你常用的[编程工具](docs/adapters.md#built-in-choices)开始。DeltaSquad 支持 Codex CLI、Claude Code、Antigravity（`agy`）和 GitHub Copilot CLI。

@@ -696,6 +696,7 @@ test('Gate 3 shows the same bounded excerpt, independent facts and frozen detail
   const { ctx, plan } = control;
   plan.roles.reviewer = { ...plan.roles.builder, model: 'same' };
   plan.roles.builder.model = 'same';
+  plan.baseRef = 'upstream/main';
   plan.files.push('x'.repeat(110) + '.ts');
   plan.checks.push({ id: 'cases', command: 'suite', source: 'ci' },
     { id: 'offline', command: 'offline', source: 'human', optional: true });
@@ -792,7 +793,7 @@ test('Gate 3 shows the same bounded excerpt, independent facts and frozen detail
   assert.match(summary, /#187 离线恢复仍会丢失草稿.*小屏显示异常/);
   assert.match(details, /#187 离线恢复仍会丢失草稿\n\n## 小屏显示异常/);
   assert.doesNotMatch(summary, /dsq-delivery|end of draft|\x1b/);
-  assert.match(summary, /\nDSQ evidence\n[\s\S]*Checks · 2\/3 passed .*reported by self.*reported by ci.*reported by human/);
+  assert.match(summary, /\nDSQ evidence · Base unknown · remote unverified\n[\s\S]*Checks · 2\/3 passed .*reported by self.*reported by ci.*reported by human/);
   assert.match(summary, /Test cases · 18 passed, 0 failed, 0 skipped .*unknown for 2/);
   assert.match(summary, /Not covered · offline · No device/);
   assert.match(summary, /Independent review · behavior/);
@@ -1248,6 +1249,19 @@ test('M1/M4/M5: only existing progress gets the offline and live Advisor brief o
     assert.doesNotMatch(output, /Continue to Advisor|Decision IDs|node --version/);
   }
   assert.deepEqual(saved(), before);
+});
+
+test('#24: reconnect requires explicit selection and cannot preselect approval', () => {
+  const stream = new MenuInput(), now = Date.now() + 500;
+  const menu = new ContinuityMenu(stream, true);
+  assert.equal(menu.key('\x1b[A', now), 'render');
+  assert.equal(menu.key('\r', now), 'continue');
+  assert.equal(menu.reopen, true);
+  assert.notEqual(new DecisionMenu(stream).key('\r', now), 'accept');
+  const observer = new ContinuityMenu();
+  observer.key('\x1b[A', now);
+  observer.key('\r', now);
+  assert.equal(observer.reopen, false);
 });
 
 test('M1: read-only recovery guards queued input and split paste, pages, toggles and continues', () => {

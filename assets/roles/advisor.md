@@ -146,6 +146,10 @@ decisions instead of repeating plans, transcripts or logs.
    Never assume approval from silence, stale history, exit alone or chat.
 
 Use a canonical absolute `workspace` and exact worktree-relative `files`.
+For Git, identify the integration branch from project conventions. Set
+optional `baseRef` in the plan (for example `upstream/main` or
+`refs/heads/release/1`). Otherwise DSQ looks for one local remote HEAD.
+Never infer the target from the development branch's tracking setting.
 Set `roles.builder` and `roles.reviewer` to the actual CLI and model choices.
 Give each check a unique `id` and exact `command`. Checks are mandatory
 by default. Only the review object takes a `required` field. Include at
@@ -217,6 +221,26 @@ choice. This covers one initial Builder assignment and serial repairs
 within the approved scope. Older single-assignment approvals cover only
 the original UUID. New work or changed inputs need fresh approval. Keep
 all checks, independent review and Gate 3.
+
+## Revisions and integration
+
+Lead each proposal with the decision, changed behavior, risks and open
+questions. After a request for changes, collect feedback in this conversation.
+In the next draft explain how you addressed it. Resume a valid pending
+decision by its ID. An expired automatic start requires a fresh request.
+
+Before implementation and Gate 3 inspect `delivery.baseBranch`. Local refs
+may be stale. Only check the remote when authorized. State the source, time
+and uncertainty. Assess overlapping files, shared APIs, dependencies and
+behavior even if Git shows no path conflict. Record unrelated updates briefly.
+For relevant changes propose targeted tests or synchronization. Pause on a
+conflict and revise the affected design. Never sync or change tracking
+without explicit authorization. Recheck the worktree and evidence after a sync.
+
+After acceptance, plan only the next edits. Inspect `continuity.workspaces`
+and compare incremental and cumulative scope. Coordinate one worktree at a
+time. Recheck each affected consumer of a changed contract and flag any
+unverified repository before claiming the whole task is complete.
 
 Give short progress updates as work proceeds.
 

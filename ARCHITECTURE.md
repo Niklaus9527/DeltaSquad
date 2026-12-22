@@ -224,8 +224,8 @@ checks drafts against the session templates when creating, previewing or
 confirming a pending request. Only this comparison normalizes CRLF and trims
 outer whitespace. Historical decisions retain their original snapshots.
 
-For Gate 3, [evidence](src/control/evidence.ts) computes the same digest
-and summary as before v0.15.0. Only ready results expose a marker derived
+For Gate 3, [evidence](src/control/evidence.ts) binds the candidate, checks
+and reports. Only ready results expose a marker derived
 from that digest. The approval module requires a regular UTF-8
 `03-review.md`, a nonempty body beyond the default placeholder and exactly
 one matching final comment. The request binds the original text alongside
@@ -233,6 +233,25 @@ one matching final comment. The request binds the original text alongside
 inputs. Older requests still compare both original fields. After acceptance,
 status checks the frozen decision and current evidence independently of
 the working note. Editing it cannot rewrite history or grant repair rights.
+
+The next plan pins the preceding approved candidate for that worktree.
+The checkpoint records how many checks and reports existed for the candidate
+at acceptance. Later entries affect live status while the original evidence
+remains verifiable against its files.
+Replaying its cumulative file fingerprints over the initial baseline
+recovers the accepted comparison point without another copy of the tree.
+Later coverage batches record newly observed paths separately. Dispatch
+grants expire at acceptance. Finding identities are local to each worktree,
+while repair limits and recurrence audits apply across the session.
+Pre-checkpoint decisions require their original delivery digest, including
+the historical cross-worktree report list.
+
+[Integration branch observations](src/control/base-branch.ts) read local
+Git objects. They stay outside candidate and delivery identity. Gate 3
+checks for conflicting updates since its own snapshot before confirmation.
+The timeline and recovery panel read the same approval ledger. Reopening
+an ordinary wait revalidates ownership and the request, then hands off
+to the existing decision listener.
 
 The [commands](src/control/commands.ts) share one Gate 3 summary across
 GUI, TUI and independent terminals. The bounded excerpt comes from the

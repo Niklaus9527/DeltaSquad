@@ -16,7 +16,7 @@ import { serviceChecks } from '../src/control/verification.js';
 import { initSession, claimSessionWriter, reconcileRole, stopManagedRoles, isSessionWriter, releaseSessionWriter } from '../src/session.js';
 import { repairKey } from '../src/control/repair-key.js';
 import { advisorActions } from '../src/control/advisor.js';
-import { approvalListener, localStatus, manualDecision, requestGate, resumeGate, waitOnDecision } from '../src/control/commands.js';
+import { approvalListener, localStatus, manualDecision, reopenDecision, requestGate, resumeGate, waitOnDecision } from '../src/control/commands.js';
 import { advisorChannel, sendAdvisorAction } from '../src/control/advisor-channel.js';
 import { localBatchConsent } from '../src/control/local-checks.js';
 import { reviewRecheck, serialTools, serialView, requestRepair, waitForSerial } from '../src/serial.js';
@@ -163,6 +163,24 @@ test('a repeated request during a visible decision joins the same card without a
   await poll(async () => assert.fail('reopened a dismissed prompt'));
 });
 
+test('#24: reconnect explicitly reopens only the original, still-valid ordinary decision', async t => {
+  const { s, write } = fixture(t);
+  const expired = () => requestApproval(s, 1, undefined, Date.now() - 1);
+  const original = expired();
+  assert.equal(await reopenDecision(s, original.id, () => false), undefined);
+  write('01-requirements.md', 'New goal');
+  assert.equal(await reopenDecision(s, original.id, () => true), undefined);
+  const current = expired();
+  assert.equal(await reopenDecision(s, original.id, () => true), undefined);
+  assert.equal((await reopenDecision(s, current.id, () => true))?.id, current.id);
+  assert.equal(await reopenDecision(s, current.id, () => true), undefined);
+  const wait = pendingApproval(s)!;
+  assert.ok(wait.until! > Date.now());
+  assert.equal(wait.start, undefined);
+  assert.equal(localStatus(s).approvals.gate1, false);
+  assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+});
+
 test('joining a Gate wait respects the original deadline and leaves the start key alone', async t => {
   const { s, key } = fixture(t);
   const request = requestApproval(s, 'lightweight', undefined, Date.now() + 100, key.publicKey);
@@ -188,6 +206,7 @@ test('expired and dismissed starts require a fresh decision without repeating Ga
   assert.equal(localStatus(s).approvals.gate2, false);
   await approvalListener(s, () => true)(async () => assert.fail('reopened an expired start'));
   assert.equal(manualDecision(s, localStatus(s), 'dsq'), undefined);
+  assert.equal(await reopenDecision(s, expired.id, () => true), undefined);
   assert.throws(() => resumeGate(s, expired.id, until), /expired/);
   assert.throws(() => requestGate(s, 2, until), /expired/);
 

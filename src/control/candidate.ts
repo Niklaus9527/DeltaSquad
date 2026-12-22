@@ -23,9 +23,7 @@ export function explicitPaths(files: string[]) {
   return files.map(fileKey).sort();
 }
 
-// Both the worktree and the index may already be dirty before the first assignment.
-// Hash the logical index, not the index file (its timestamp cache changes on read).
-function scanWorkspace(workspace: string, visible: (name: string) => void): Snapshot['git'] {
+export function gitReader(workspace: string) {
   if (canonicalWorkspace(workspace) !== workspace || !lstatSync(workspace).isDirectory()) {
     throw new Error('The approved workspace has changed');
   }
@@ -34,7 +32,7 @@ function scanWorkspace(workspace: string, visible: (name: string) => void): Snap
   if (root !== workspace) throw new Error('Capture requires the full Git worktree root: ' + root);
   // A caller's GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE must not redirect our reads.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
-  const read = (args: string[], missing = false) => {
+  return (args: string[], missing = false) => {
     const command = resolveCommand('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args], { cwd: workspace, env });
     const result = spawnSync(command.bin, command.args, {
       cwd: workspace, env: { ...env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' },
@@ -45,6 +43,13 @@ function scanWorkspace(workspace: string, visible: (name: string) => void): Snap
     if (result.status !== 0) throw new Error(`Cannot inspect Git ${args[0]} in ${workspace}`);
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout);
   };
+}
+
+// Both the worktree and the index may already be dirty before the first assignment.
+// Hash the logical index, not the index file (its timestamp cache changes on read).
+function scanWorkspace(workspace: string, visible: (name: string) => void): Snapshot['git'] {
+  const read = gitReader(workspace);
+  if (!read) return;
   const head = read(['rev-parse', '--quiet', '--verify', 'HEAD'], true).trim();
   const branch = read(['symbolic-ref', '--quiet', 'HEAD'], true).trim();
   if (!head && !branch) throw new Error('Cannot identify Git HEAD');

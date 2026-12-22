@@ -64,7 +64,9 @@ Reopening a task shows existing progress before opening the Advisor
 terminal. On interactive POSIX terminals, press Enter to continue.
 Esc also continues, but can pause the next [decision](troubleshooting.md#an-approval-is-missing-or-stale)
 if the terminal input is ambiguous. Choose **View details** with ↑ or ↓ and Enter.
-Use ← and → for pages. The panel cannot approve a request or run a check.
+Use ← and → for pages. After an ordinary wait expires, the writable view
+can offer **Reopen pending decision**. This opens the original request for
+review in a separate prompt. The panel cannot approve it or run a check.
 Windows and non-TTY callers receive a text brief. Empty sessions skip it.
 
 `status` separates **Persisted (offline)** from **Live (Core)**. The latter
@@ -75,6 +77,8 @@ The JSON `continuity` object contains the following fields.
 | Field | What to inspect |
 | --- | --- |
 | `confirmed` | Last decisions with timestamps and active flags, requirements excerpt and previous scope |
+| `timeline` | Approval IDs, times, outcomes and active flags, including requests returned for changes |
+| `workspaces` | Per-worktree acceptance, incremental and cumulative counts, and available base branch observations |
 | `completed` | Assignment counts, last candidate, checks and reviews |
 | `changes` | Changed inputs, plan differences, required gates, workspace and Git drift, stale evidence, findings, incomplete stops and recent Core restarts |
 | `next` | Immediate action and who should take it |
@@ -94,6 +98,12 @@ action. When `delivery` is available, inspect `delivery.issues` before requestin
 Gate 3. If it is null, check `approvals.reason` and `problem`. With `--all`,
 `status --json` returns an array.
 
+Use `--details` to inspect other worktrees. The short status labels historical
+acceptance as last recorded until those worktrees are checked. For the active
+plan, `delivery.baseBranch` distinguishes a local observation from a verified
+remote. In a follow-up iteration, `delivery.changes` is relative to
+`delivery.acceptedCandidate` and `delivery.cumulative` covers the whole task.
+
 An automatic execution message means the original writer still appears
 to own the work. It does not establish that the model is responding.
 If status asks for an ownership check, inspect the original role and
@@ -108,6 +118,11 @@ the current request. You can also run `dsq status feature-search` after the
 in-view wait ends. Copy the **whole command** into a separate interactive
 terminal, review the request ID and summary, then type `APPROVE` only if
 you agree. The command uses the matching executable and project path.
+
+Use `DETAILS` for the comparison and decision history or `REVISE` to return
+the request to discussion. Explain the needed changes to the Advisor. To
+inspect a previous approval, use the same command with an approved request
+ID from the timeline. It shows the frozen inputs and records no new decision.
 
 At Gate 3, `approve --request <id>` shows the same summary as the writable
 view. The first lines quote the Advisor's conclusion and exceptions. Check

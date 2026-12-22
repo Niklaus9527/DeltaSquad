@@ -90,7 +90,9 @@ screen, press Ctrl+C, run `dsq attach feature-search --write` with your
 session name and press Enter on **Continue to Advisor**. Ask the Advisor
 to reopen the pending request or retry the interrupted check batch.
 
-After a timeout or disconnection, check `dsq status feature-search --json`
+After a timeout, select **Reopen pending decision** in the writable
+reconnect panel when available. Review the decision in the next prompt.
+After a disconnection, check `dsq status feature-search --json`
 for an existing decision and assignments. The Advisor can [resume an
 ordinary decision by ID](cli.md#record-decisions-and-dispatch-work) using
 `approvals.pending.id`. If a `--start` request expired before work began,
