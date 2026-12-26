@@ -28,14 +28,17 @@ export function nextAction(progress: Progress) {
     case 'trust': return 'Human: check the folder trust prompt in ' + worker + ' · ' + reference + '. Keep the original task.';
     case 'receipt': return 'Advisor: ' + worker + ' ended. Verify the original receipt for ' + reference + '. Do not resend.';
     case 'resolve': return 'Advisor: resolve ' + worker + ' ' + ((active?.signal ?? serial) === 'error' ? 'CLI error' : 'blocker')
-      + ' · ' + reference + followUp;
+      + ' · ' + reference + followUp
+      + (active?.state === 'blocked' && active.role === 'builder' && !staleRequest
+        ? '. Inspect changes. If the contract conflicts, propose a revised plan before releasing this Builder.' : '');
     case 'wait': return 'Automatic execution · ' + (worker || 'coordinating checks and review') + '. Wait for the original result.';
     case 'inspect': return 'Advisor: verify original execution and ownership' + (active ? ' · ' + active.id : '')
       + '. Do not resend or restart.' + followUp;
     case 'collect': return 'Advisor: collect ' + reference + followUp;
     case 'replace': return 'Advisor: replace the stale request. ' + replace;
-    case 'restart': return 'Advisor: ' + (progress.expiredStart ? 'automatic start expired' : 'plan approved but not started')
-      + '. Request a fresh start decision in the writable view. Keep the agreed scope.';
+    case 'restart': return progress.expiredStart
+      ? 'Human: automatic start expired. Ask the Advisor to reopen ' + approvals.pending!.id + ' for a fresh start decision.'
+      : 'Advisor: plan approved but not started. Verify no work began before requesting a fresh start decision.';
     case 'decide': return 'Human: inspect request ' + approvals.pending!.id + ' for ' + approvals.pending!.gate;
     case 'plan': return 'Advisor: request ' + renew + (priorLightweight ? ' or renew lightweight approval' : '');
     case 'problem': return 'Advisor: inspect verification failure: ' + problem;

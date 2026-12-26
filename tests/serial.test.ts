@@ -66,8 +66,12 @@ require('node:readline').createInterface({input: process.stdin, terminal: false}
   const {role, slot, assignment_id, report, candidateId, lens, round, handoff} = JSON.parse(text);
   const body = fs.readFileSync(path.join(dir, handoff), 'utf8');
   if (role === 'builder') {
+    if (fs.existsSync(path.join(dir, 'block'))) {
+      console.log('DSQ_RESULT ' + JSON.stringify({role, slot, assignment_id, status:'blocked', summary:'Contract conflict'}));
+      return;
+    }
     const finding = fs.existsSync(path.join(dir, 'finding'));
-    const ok = finding || body.includes('Remove deliberate failure');
+    const ok = finding || body.includes('Remove deliberate failure') || fs.readFileSync(path.join(dir,'02-design.md'),'utf8').includes('Resolve the contract conflict');
     fs.writeFileSync(path.join(process.env.DELTASQUAD_PROJECT_DIR, 'sample.test.cjs'), "require('node:test')('example', () => {" + (ok ? '' : "throw Error('fixture')") + "})" + (body.includes('Address issue') ? '; // fixed' : ''));
   } else {
     const findings = fs.existsSync(path.join(dir, 'finding')) ? [{id:'QA-1',category:'test',severity:'Major',
@@ -100,7 +104,7 @@ else setInterval(() => {}, 1000);`, { mode: 0o700 });
     const { view, consent, channel, owns, lease } = await open(git);
     const request = requestApproval(s, 'lightweight', undefined, Date.now() + 30000, key.publicKey);
     const grant = request.automaticLocal ? consent.preview(s, plan, request.id) : undefined;
-    const start = await view.prepare(request.id);
+    const { start } = await view.prepare(request.id);
     confirmApproval(s, request.id);
     grant?.accept();
     const checks: string[] = [];
@@ -118,7 +122,7 @@ else setInterval(() => {}, 1000);`, { mode: 0o700 });
       await done;
       return result as { status: string; repairToken: string; deliveryMarker?: string };
     };
-    return { view, start, key, owns, signal: controller.signal, request, checks, drive, lease, hc };
+    return { view, start, key, owns, consent, signal: controller.signal, request, checks, drive, lease, hc };
   };
   return { s, key, write, plan, env, project, executable, launch, open };
 }
@@ -161,6 +165,8 @@ test('a repeated request during a visible decision joins the same card without a
   assert.equal(pendingApproval(s)?.id, first.id);
   assert.equal(pendingApproval(s)?.until, undefined);
   await poll(async () => assert.fail('reopened a dismissed prompt'));
+  assert.throws(() => requestGate(s, 1, until), /wait for the user/i);
+  assert.equal(resumeGate(s, first.id, until)?.id, first.id);
 });
 
 test('#24: reconnect explicitly reopens only the original, still-valid ordinary decision', async t => {
@@ -189,6 +195,17 @@ test('joining a Gate wait respects the original deadline and leaves the start ke
   assert.equal(pendingApproval(s)?.start, key.publicKey);
 });
 
+test('joining a serial wait never renews its deadline while validating inputs', t => {
+  const { s, key } = fixture(t);
+  const until = Date.now() + 1000;
+  const original = requestGate(s, 'lightweight', until, key.publicKey);
+  const clock = t.mock.method(Date, 'now', () => until);
+  clock.mock.mockImplementationOnce(() => until - 1);
+  assert.equal(resumeGate(s, original.id, until + 30_000)?.id, original.id);
+  assert.equal(pendingApproval(s)?.until, until);
+  assert.equal(pendingApproval(s)?.start, key.publicKey);
+});
+
 test('expired and dismissed starts require a fresh decision without repeating Gate 1', async t => {
   const { s, key, write } = fixture(t);
   write('runtime.json', JSON.stringify(newRuntime(s, { id: 'core', pid: process.pid })));
@@ -200,7 +217,8 @@ test('expired and dismissed starts require a fresh decision without repeating Ga
   const result = await waitOnDecision(s, expired, until, 'dsq');
   assert.equal(result.status, 'timeout');
   assert.equal(result.fallback, undefined);
-  assert.match(result.next!, /fresh start/);
+  assert.match(result.next!, /wait for the user/i);
+  assert.match(localStatus(s).next, /Human: .*fresh start/);
   assert.equal(localStatus(s).expiredStart, true);
   assert.equal(pendingApproval(s)?.id, expired.id);
   assert.equal(localStatus(s).approvals.gate2, false);
@@ -210,7 +228,15 @@ test('expired and dismissed starts require a fresh decision without repeating Ga
   assert.throws(() => resumeGate(s, expired.id, until), /expired/);
   assert.throws(() => requestGate(s, 2, until), /expired/);
 
-  const fresh = requestGate(s, 2, until, repairKey(s).publicKey);
+  for (let i = 0; i < 4; i++) {
+    assert.throws(() => requestGate(s, 2, until, repairKey(s).publicKey), /wait for the user/i);
+    assert.equal(pendingApproval(s)?.id, expired.id);
+  }
+  const nextKey = repairKey(s).publicKey;
+  assert.throws(() => resumeGate(s, randomUUID(), until, nextKey), /expired request ID/);
+  const fresh = resumeGate(s, expired.id, until, nextKey)!;
+  assert.throws(() => resumeGate(s, expired.id, until, nextKey), /expired request ID/);
+  assert.throws(() => resumeGate(s, fresh.id, until, nextKey), /expired request ID/);
   assert.notEqual(fresh.id, expired.id);
   assert.equal(resumeGate(s, fresh.id, until + 30000)?.id, fresh.id);
   assert.equal(pendingApproval(s)?.until, until);
@@ -223,6 +249,19 @@ test('expired and dismissed starts require a fresh decision without repeating Ga
   assert.equal(localStatus(s).approvals.decisions?.gate1, first.id);
   assert.deepEqual(readAssignments(s), []);
   assert.equal(existsSync(join(s.dir, 'control/serial.json')), false);
+});
+
+test('an expired start cannot renew edited inputs or an ordinary decision', t => {
+  const { s, key, write } = fixture(t);
+  const until = Date.now() + 30_000;
+  const ordinary = requestGate(s, 1, Date.now() - 1);
+  assert.throws(() => resumeGate(s, ordinary.id, until, key.publicKey), /expired request ID/);
+  confirmApproval(s, ordinary.id);
+  const expired = requestGate(s, 2, Date.now() - 1, key.publicKey);
+  write('02-design.md', 'A different contract');
+  assert.throws(() => resumeGate(s, expired.id, until, key.publicKey), /changed|stale/i);
+  assert.equal(pendingApproval(s)?.id, expired.id);
+  assert.notEqual(requestGate(s, 2, until, key.publicKey).id, expired.id);
 });
 
 test('a resumed serial decision can request one fresh start only before any execution', t => {
@@ -280,23 +319,106 @@ function available(t: TestContext) {
   t.skip('hc binary absent');
 }
 
+// Simulate only the test terminal. Exercise the actual listener and consent checks.
+function interactiveTerminal(t: TestContext) {
+  delete process.env.DELTASQUAD_ROLE;
+  delete process.env.DELTASQUAD_SESSION_DIR;
+  for (const io of [process.stdin, process.stdout]) {
+    const prior = Object.getOwnPropertyDescriptor(io, 'isTTY');
+    Object.defineProperty(io, 'isTTY', { value: true, configurable: true });
+    t.after(() => { if (prior) Object.defineProperty(io, 'isTTY', prior); else Reflect.deleteProperty(io, 'isTTY'); });
+  }
+}
+
+async function blockedRun(t: TestContext) {
+  const { s, write, launch } = fixture(t);
+  write('block', 'blocked');
+  const { start, key, request, drive, view, owns, consent, hc } = await launch();
+  start();
+  assert.equal((await drive(waitForSerial(s, request.id, key))).status, 'paused');
+  const [blocked] = readAssignments(s);
+  assert.equal(blocked.state, 'blocked');
+  write('02-design.md', 'Resolve the contract conflict.');
+  rmSync(join(s.dir, 'block'));
+  interactiveTerminal(t);
+  const gate = approvalListener(s, owns, view.prepare, consent);
+  return { s, write, key, blocked, drive, gate, owns, hc };
+}
+
+test('real Core: a rejected completion drained during stop prevents replacement', live, async t => {
+  if (!available(t)) return;
+  const { s, write, key, blocked, drive, gate, hc } = await blockedRun(t);
+  const kill = hc.killAndRemove.bind(hc);
+  hc.killAndRemove = async address => {
+    await kill(address);
+    if (address !== blocked.provider!.address) return;
+    await delay(350); // The Advisor must stay joined during a slow worker stop.
+    write('handoffs/dispatch-' + blocked.id + '.md', 'changed input');
+    write('handoffs/result-' + blocked.id + '.json', JSON.stringify({
+      assignment_id: blocked.id, role: 'builder', slot: 1, status: 'completed',
+    }));
+  };
+  const next = requestGate(s, 'lightweight', Date.now() + 30_000, key.publicKey);
+  await gate(async () => 'accept');
+  const result = await drive(waitForSerial(s, next.id, key));
+  assert.equal(result.status, 'paused');
+  assert.match(JSON.stringify(result), /result changed during release/);
+  assert.deepEqual(readAssignments(s).map(task => [task.state, task.inputsRejected]), [['interrupted', true]]);
+});
+
+test('real Core: replace only a blocked Builder after accepting the revised serial plan', live, async t => {
+  if (!available(t)) return;
+  const { s, write, key, blocked, drive, gate, owns } = await blockedRun(t);
+  const runtime = () => JSON.parse(readFileSync(join(s.dir, 'runtime.json'), 'utf8'));
+  const advisor = () => runtime().providers['advisor/1'].instance;
+  const original = advisor();
+  for (const choice of ['revise', 'takeover', 'accept'] as const) {
+    if (choice === 'accept') {
+      // A separate terminal can approve the plan, but cannot start or release a worker.
+      const offline = requestGate(s, 'lightweight', Date.now() - 1, key.publicKey);
+      confirmApproval(s, offline.id);
+      assert.deepEqual(readAssignments(s), [blocked]);
+    }
+    const next = requestGate(s, 'lightweight', Date.now() + 30_000, key.publicKey);
+    let shown = '';
+    await gate(async panel => {
+      shown = panel.summary;
+      if (choice !== 'takeover') return choice;
+      const inputs = { [blocked.provider!.instance]: { view: randomUUID(), assignment: blocked.id, pid: process.pid } };
+      write('runtime.json', JSON.stringify({ ...runtime(), workerInputs: inputs }));
+      return 'accept';
+    });
+    assert.ok(shown.includes(blocked.id), shown);
+    if (choice !== 'accept') {
+      assert.equal((await waitOnDecision(s, next, undefined, 'dsq')).status, choice === 'revise' ? 'revise' : 'unavailable');
+      if (choice === 'takeover') write('runtime.json', JSON.stringify({ ...runtime(), workerInputs: {} }));
+      assert.equal(pendingApproval(s), undefined);
+      assert.deepEqual(readAssignments(s), [blocked]);
+      continue;
+    }
+    const result = await drive(waitForSerial(s, next.id, key));
+    assert.equal(result.status, 'ready', JSON.stringify(result));
+  }
+  const [old, builder, reviewer] = readAssignments(s);
+  assert.equal(old.state, 'interrupted');
+  assert.notEqual(old.provider!.instance, builder.provider!.instance);
+  assert.equal(builder.state, 'completed');
+  assert.equal(reviewer.state, 'completed');
+  assert.equal(advisor(), original);
+  assert.equal(owns(), true);
+  assert.equal(localStatus(s).approvals.gate3, false);
+});
+
 for (const cli of ['agy', 'claude', 'copilot']) {
   test(`real Core: ${cli} file Advisor starts, diagnoses and repairs in the approving view`, live, async t => {
     if (!available(t)) return;
-    const { s, plan, write, open, env } = fixture(t, cli);
-    delete env.DELTASQUAD_ROLE;
-    delete env.DELTASQUAD_SESSION_DIR;
+    const { s, plan, write, open } = fixture(t, cli);
     plan.localApproval = 'gate';
     write('plan.json', JSON.stringify(plan));
     const finding = cli === 'agy';
     if (finding) write('finding', 'major');
     const { view, channel, actions, makeView, consent, owns, signal } = await open();
-    // Only the terminal is simulated. Exercise the same listener and consent as the interactive view.
-    for (const io of [process.stdin, process.stdout]) {
-      const prior = Object.getOwnPropertyDescriptor(io, 'isTTY');
-      Object.defineProperty(io, 'isTTY', { value: true, configurable: true });
-      t.after(() => { if (prior) Object.defineProperty(io, 'isTTY', prior); else Reflect.deleteProperty(io, 'isTTY'); });
-    }
+    interactiveTerminal(t);
     const gate = approvalListener(s, owns, view.prepare, consent);
     const prompts: string[] = [];
     async function send(input: Record<string, unknown>, choice: 'accept' | 'revise' = 'accept') {
@@ -337,7 +459,10 @@ for (const cli of ['agy', 'claude', 'copilot']) {
       assert.deepEqual(readAssignments(s), []);
       prompts.length = 0;
     }
-    const first = await send(start);
+    const prior = requestGate(s, start.gate === 2 ? 2 : 'lightweight', Date.now() - 1, view.files.start);
+    await assert.rejects(actions()(start), /wait for the user/i);
+    const first = await send({ action: 'gate', request: prior.id, start: true });
+    assert.notEqual(first.id, prior.id);
     assert.equal(first.approved, true, JSON.stringify(first));
     assert.equal(first.execution?.status, 'diagnose', JSON.stringify(first));
     assert.equal(first.execution?.repairId, first.id);

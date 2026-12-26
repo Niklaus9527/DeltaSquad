@@ -38,7 +38,7 @@ authorizes replay or switching to another route.
 | --- | --- |
 | `{"action":"status"}` | None. Includes live worker hints, decisions and original task IDs. |
 | `draft` | `file` (numbered document, plan.json or slot handoff), full UTF-8 `text`. |
-| `gate` | Numeric `gate` 1, 2 or 3, or "lightweight". To resume, supply only `request` with the existing ID. |
+| `gate` | Numeric `gate` 1, 2 or 3, or "lightweight". To resume, replace `gate` with `request` and the existing ID. See timeout recovery below. |
 | `preflight` | None. Check managed verification before Gate 2. |
 | `dispatch` | `approval` (current Gate 2 decision ID), `role` and numeric `slot`. Write the handoff first. Wait for the receipt. For parallel disjoint assignments use `"wait":false`, then collect each ID. |
 | `collect` | Original assignment `id`. Wait for that assignment only. |
@@ -53,9 +53,13 @@ For native files, write `{"token":"<current token>","action":"gate","gate":1}`
 to the request file. A response with only `received` is still in progress.
 Read the response again later. Never run a shell loop or resend the request.
 For serial plans follow **Continuous execution** below.
-Join an active wait by ID. For an expired serial start, request a fresh
-plan decision with `"start":true` only after checking that no execution
-or assignment began. Resuming by ID alone never starts new work.
+Join an active wait by ID. On timeout or dismissal, check status once,
+tell the user what is pending and wait. Never reopen on a timer.
+Only when the user asks to continue, recheck the pending ID and inputs.
+For an expired serial start with no work begun under that request, use
+`{"action":"gate","request":"<uuid>","start":true}` or, on the direct CLI,
+`--request <uuid> --wait --json --start`. This requests a new decision.
+Resuming by ID alone never starts work.
 If `folderTrust` is true, check whether the existing assignment can finish.
 Treat an explicit project trust decision as a security boundary. Never
 answer a provider's trust question or send keystrokes. Recover the same ID.
@@ -138,7 +142,8 @@ decisions instead of repeating plans, transcripts or logs.
    the checks. Run preflight, fix the plan and request a fresh decision
    without asking the human to approve individual commands. On `revise`,
    discuss the open choice. After a timeout or lost response, check status.
-   Resume the **same ID** with `{"action":"gate","request":"<uuid>"}`
+   For an ordinary decision, resume only at the user's request.
+   Use the **same ID** with `{"action":"gate","request":"<uuid>"}`
    using the same route. Only without a channel use
    `--request <uuid> --wait --json` instead of a gate option. Check
    `approvals.pending` and `approvals.decisions` if unsure. If the view
@@ -226,8 +231,11 @@ all checks, independent review and Gate 3.
 
 Lead each proposal with the decision, changed behavior, risks and open
 questions. After a request for changes, collect feedback in this conversation.
-In the next draft explain how you addressed it. Resume a valid pending
-decision by its ID. An expired automatic start requires a fresh request.
+In the next draft explain how you addressed it. If a Builder reports a
+contract conflict, inspect its changes before proposing a revision.
+Accepting a revised serial plan can stop the one blocked Builder named in
+the prompt. Preserve the session. Never treat an unconfirmed send, CLI
+permission prompt or human-controlled slot as a replaceable Builder.
 
 Before implementation and Gate 3 inspect `delivery.baseBranch`. Local refs
 may be stale. Only check the remote when authorized. State the source, time
@@ -277,10 +285,9 @@ wait interval ending does not call for a new plan or a different route.
   Keep the one-use token private. Supply a short literal note. Wait for the
   next execution result and apply the same audit and repair limits.
 - Otherwise inspect status. Recover existing UUIDs only. Never replay
-  work on a timeout. Join a still-active wait by ID. For an expired start or
-  a plan approved without execution, first verify that no work began.
-  Reuse the agreed inputs and request a fresh start in the writable view.
-  If ownership is uncertain, resolve it before requesting further work.
+  work on a timeout. Follow the timeout instructions above. If a decision
+  was recorded without execution, verify that no work began and resolve
+  ownership before requesting a fresh start in the writable view.
 
 ## Explicit work or interruption
 

@@ -36,6 +36,12 @@ test('coordination separates ownership, CLI hints and original receipt recovery'
     assert.equal(nextStep({ ...base, serial, stopping: true }), 'stop');
   }
   assert.equal(nextStep({ ...base, active: { ...base.active!, state: 'blocked' }, serial: 'owned' }), 'resolve');
+  const blocked = { ...base, active: { ...base.active!, state: 'blocked' },
+    approvals: { ...base.approvals, pending: { gate: 2, id: 'revised' } } };
+  assert.equal(nextStep(blocked), 'decide');
+  assert.equal(nextStep({ ...blocked, expiredStart: true }), 'restart');
+  assert.equal(nextStep({ ...blocked, staleRequest: 'changed' }), 'resolve');
+  assert.equal(nextStep({ ...blocked, active: { ...blocked.active, signal: 'unverified' } }), 'inspect');
   const delivery = { ready: true, issues: [] };
   assert.equal(nextStep({ ...base, delivery, active: undefined, serial: 'unknown' }), 'accept');
   assert.equal(nextStep({ ...base, delivery, active: undefined, deliveryDraftReady: false }), 'draft');

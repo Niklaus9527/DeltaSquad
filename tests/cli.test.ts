@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { ContinuityMenu, DecisionMenu, MenuInput } from '../src/control/interaction.js';
 import { approvedPlan, confirmApproval, planTemplate, previewApproval, type Context, type Gate, type Plan } from '../src/control/approvals.js';
 import { nextAction } from '../src/control/status.js';
-import { approvalListener, requestGate } from '../src/control/commands.js';
+import { approvalListener, requestGate, resumeGate } from '../src/control/commands.js';
 import { renderContinuityPanel } from '../src/cli/status.js';
 import { captureCandidate, ensureBaseline, recordChecks, sealReport } from '../src/control/evidence.js';
 import { hasPendingVerification } from '../src/control/verification.js';
@@ -890,8 +890,9 @@ for (const match of [true, false]) {
     const previous = process.env;
     process.env = f.env;
     t.after(() => { process.env = previous; });
+    const request = requestGate(session, 3, Date.now() + 30_000);
     const preview = async () => {
-      requestGate(session, 3, Date.now() + 30_000);
+      assert.equal(resumeGate(session, request.id, Date.now() + 30_000)?.id, request.id);
       let text = '';
       await approvalListener(session, () => true)(async panel => { text = panel.summary; return 'cancel'; });
       assert.doesNotMatch(text, /model-original|model-new|private-command/);

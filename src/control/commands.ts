@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { localStatus, resumableDecision, type Status } from './status.js';
 import { loadSession, appendEvent, withCurrentSession } from '../session/store.js';
 import type { Session } from '../session/types.js';
-import { serialStarted } from '../serial.js';
+import { serialStarted, type serialView } from '../serial.js';
 import { remainingFindingSources } from '../core/progress.js';
 import { isModelFingerprint, modelFingerprint } from '../shared/hash.js';
 import { escapeTerminalText as clean, isUuid } from '../shared/validation.js';
@@ -200,7 +200,7 @@ async function prepareChecks(s: Session, preview: ReturnType<typeof previewAppro
   else if (plan.checks.some(c => c.action)) await preflight(plan, s.dir);
 }
 
-export function approvalListener(session: Session, ownsInput: () => boolean, prepare?: (id: string) => Promise<() => void>, consent?: BatchConsent) {
+export function approvalListener(session: Session, ownsInput: () => boolean, prepare?: ReturnType<typeof serialView>['prepare'], consent?: BatchConsent) {
   const opts = { session: session.sessionId, dir: session.workspace };
   let shown: string | undefined;
   return async (ask: Ask) => {
@@ -222,27 +222,28 @@ export function approvalListener(session: Session, ownsInput: () => boolean, pre
     try {
       const { preview, summary, details } = await locked(opts, s => decisionPreview(s, ref.id));
       if (preview.approved || !valid()) return;
-      let batch, start;
+      let batch, launch;
       try {
         batch = await prepareChecks(session, preview, consent);
         if (!valid()) return;
-        start = ref.start ? await prepare?.(ref.id) : undefined;
-        if (ref.start && !start) throw new Error('Serial execution unavailable in this view');
+        launch = ref.start ? await prepare?.(ref.id) : undefined;
+        if (ref.start && !launch) throw new Error('Serial execution unavailable in this view');
       } catch (error) { return await locked(opts, s => unavailable(s, error)); }
+      const release = launch?.replaces ? 'Accept to stop blocked Builder ' + launch.replaces + ' and start the replacement plan.\n' : '';
       const tools = batch ? '\n' + batch.details : '';
-      const choice = await ask({ summary: summary + tools + (start ? '\nAccept to start now in this view.' : ''),
-        details: details + tools, accept: batch ? 'Approve plan and automatic local runs' : undefined }, valid);
+      const choice = await ask({ summary: release + summary + tools + (launch && !release ? '\nAccept to start now in this view.' : ''),
+        details: release + details + tools, accept: batch ? 'Approve plan and automatic local runs' : undefined }, valid);
       await locked(opts, s => {
         if (!valid()) return;
         if (choice === 'cancel') setApprovalWait(s, ref.id);
         else {
-          if (choice === 'accept' && batch) {
-            try { batch.validate(); } catch (error) { return unavailable(s, error); }
+          if (choice === 'accept') {
+            try { batch?.validate(); launch?.validate(); } catch (error) { return unavailable(s, error); }
           }
           decide(s, preview, choice === 'revise', valid);
-          if (choice === 'accept' && (batch || start) && approvedPlan(s).id === ref.id) {
+          if (choice === 'accept' && (batch || launch) && approvedPlan(s).id === ref.id) {
             batch?.accept();
-            start?.();
+            launch?.start();
           }
         }
       });
@@ -280,12 +281,24 @@ export function decisionTimeout(start: boolean) {
   return start ? 900_000 : 300_000;
 }
 
-export function resumeGate(s: Session, id: string, until?: number) {
+const waitForUser = 'Wait for the user to return before reopening this request by ID. Do not retry automatically.';
+
+export function resumeGate(s: Session, id: string, until?: number, start?: string, inView = false) {
   const prior = pendingApproval(s);
-  if (prior?.id === id && expiredStart(s, prior)) {
-    throw new Error('Automatic start expired. Check status before requesting a fresh --start decision.');
+  if (start) {
+    // A retry of the original gate action must never replace a timed-out menu.
+    // Only a named, unchanged expired start can request a new human decision.
+    if (prior?.id !== id || !expiredStart(s, prior)) throw new Error('A fresh serial decision requires the current expired request ID');
+    previewApproval(s, id);
+    return freshGate(s, prior.gate, until, start, inView);
   }
-  if (prior?.id === id) previewApproval(s, id, prior.gate === 3 ? delivery(s) : undefined);
+  if (prior?.id === id) {
+    // Joining is read-only even if validating the evidence crosses the deadline.
+    const joining = prior.until && prior.until > Date.now();
+    if (!joining && expiredStart(s, prior)) throw new Error('Automatic start expired. ' + waitForUser);
+    previewApproval(s, id, prior.gate === 3 ? delivery(s) : undefined);
+    if (joining) return prior;
+  }
   return setApprovalWait(s, id, until);
 }
 
@@ -304,10 +317,9 @@ export function requestGate(s: Session, gate: Gate, until: number | undefined, p
   const { approvals, staleRequest } = localStatus(s);
   const prior = approvals.pending;
   if (prior && !staleRequest) {
-    if (prior.gate !== gate || (publicKey && prior.until && prior.until > Date.now())) {
-      throw new Error('Resume the pending request ' + prior.id);
-    }
-    if (!publicKey) return resumeGate(s, prior.id, until)!;
+    if (!prior.until || prior.until <= Date.now()) throw new Error('Approval wait expired. ' + waitForUser);
+    if (prior.gate !== gate || publicKey) throw new Error('Resume the pending request ' + prior.id);
+    return prior;
   }
   const name = gate === 1 ? 'gate1' : gate === 3 ? 'gate3' : 'gate2';
   const existing = approvals.decisions?.[name];
@@ -318,6 +330,10 @@ export function requestGate(s: Session, gate: Gate, until: number | undefined, p
       throw new Error('Plan already approved. Recover the original execution by ID.');
     }
   }
+  return freshGate(s, gate, until, publicKey, inView);
+}
+
+function freshGate(s: Session, gate: Gate, until: number | undefined, publicKey: string | undefined, inView: boolean) {
   // Both Advisor transports run here in the writable view. Resolve tools
   // before publishing a fresh request so an unusable batch goes back to
   // the Advisor, not to the human fallback. Never probe from a CLI sandbox.
@@ -329,7 +345,7 @@ export function requestGate(s: Session, gate: Gate, until: number | undefined, p
 }
 
 async function requestDecision(opts: RequestOptions, invocation: string, waitSerial?: SerialWait) {
-  if (opts.start && (!opts.wait || opts.request || !opts.json || !waitSerial)) throw new Error('--start requires a fresh --wait --json request');
+  if (opts.start && (!opts.wait || !opts.json || !waitSerial)) throw new Error('--start requires a fresh --wait --json request');
   if (opts.timeout !== undefined && !opts.wait) throw new Error('--timeout requires --wait');
   const duration = timeoutMs(opts.timeout) ?? decisionTimeout(!!opts.start);
   const until = process.platform === 'win32' ? undefined : Date.now() + duration;
@@ -339,7 +355,7 @@ async function requestDecision(opts: RequestOptions, invocation: string, waitSer
   let request;
   if (opts.request !== undefined) {
     if (!opts.wait || opts.gate !== undefined || opts.lightweight) throw new Error('Use --request <id> with --wait only');
-    request = await locked(opts, s => resumeGate(s, opts.request!, until));
+    request = await locked(opts, s => resumeGate(s, opts.request!, until, key?.publicKey));
     if (!request) throw new Error('Unknown or superseded approval request');
   } else {
     if (opts.lightweight ? opts.gate !== undefined : !/^[123]$/.test(opts.gate || '')) {
@@ -380,12 +396,16 @@ export async function waitOnDecision(session: Session, request: Pick<ReturnType<
   const status = await withCurrentSession(session, s => approvalOutcome(s, request, () => delivery(s)));
   const approved = status === 'approved';
   const paused = status === 'timeout' || status === 'fallback';
-  const pending = paused && pendingApproval(session);
-  const start = pending && pending.id === id && (pending.start || expiredStart(session, pending));
-  const fallback = paused && !start ? decisionCommand(invocation, session, id) : undefined;
-  if (paused) appendEvent(session, 'approval_fallback', { id, reason: status });
-  return { id, gate: request.gate, status, approved, fallback,
-    next: start ? localStatus(session).next : undefined,
+  let fallback, next;
+  if (paused) {
+    const pending = pendingApproval(session);
+    if (pending?.id === id) {
+      next = pending.until && pending.until > Date.now() ? 'Join the active request by ID.' : waitForUser;
+      if (!pending.start && !expiredStart(session, pending)) fallback = decisionCommand(invocation, session, id);
+    }
+    appendEvent(session, 'approval_fallback', { id, reason: status });
+  }
+  return { id, gate: request.gate, status, approved, fallback, next,
     nextAssignmentId: approved && (request.gate === 2 || request.gate === 'lightweight')
       && !approvedPlan(session).plan.execution ? randomUUID() : undefined };
 }
@@ -397,7 +417,7 @@ export function registerControl(program: Command, invocation: string, waitSerial
     .option('--gate <1|2|3>').option('--lightweight').option('--json')
     .option('--wait', 'Wait for the writable Advisor view or independent approval')
     .option('--start', 'Start an approved serial plan in this writable view')
-    .option('--request <id>', 'Resume a previous wait without replacing its request')
+    .option('--request <id>', 'Resume by ID, or request a fresh decision for that expired ID with --start')
     .option('--timeout <seconds>', 'Wait duration (default 300, 900 with --start)')
     .action((opts: RequestOptions) => requestDecision(opts, invocation, waitSerial));
   command('approve', 'Review and confirm a pending request in a separate terminal')
