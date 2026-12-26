@@ -277,9 +277,15 @@ return the proposal for discussion. The view reconnects and checks that it
 still owns input before recording a decision. The waiting call rechecks that
 the exact ID remains current. A timeout grants no authority. Ordinary
 decisions can [resume by ID](docs/cli.md#review-a-pending-decision).
-An expired or dismissed serial start requires a fresh decision in the
-writable view after checking for existing work. A separate approval
-records a decision only.
+An expired or dismissed start cannot be replayed by gate number. The
+Advisor waits for the user, then names the pending ID to request a fresh
+decision against unchanged inputs. A separate approval records a decision only.
+
+A revised serial plan can replace the sole blocked Builder of a paused
+run in the same worktree. The prompt identifies the assignment. DSQ
+rechecks ownership at acceptance and before stopping that instance,
+then dispatches only after the old reservation is settled. CLI hints,
+uncertain sends and manual control never qualify for this transition.
 
 New supported Advisors get a [request file](src/control/advisor-channel.ts)
 under `requests/<instance>/`. The writable view publishes a single-use token

@@ -102,8 +102,15 @@ After a disconnection, check `dsq status feature-search --json`
 for an existing decision and assignments. The Advisor can [resume an
 ordinary decision by ID](cli.md#record-decisions-and-dispatch-work) using
 `approvals.pending.id`. If a `--start` request expired before work began,
-the Advisor needs a fresh start request and your decision. Recover any
+ask the Advisor to continue. It uses that ID to request a new decision.
+The old approval window stays closed until you return. Recover any
 existing assignment under its original ID.
+
+If a serial Builder reports a conflict with the plan, inspect its changes
+with the Advisor. A revised plan can name that blocked Builder in the
+approval prompt. Accepting ends only that Builder and starts its replacement
+in the same session. Returning to discussion leaves the old task in place.
+Resolve manual control, uncertain sends and other pending work separately.
 
 Only the view with Advisor input can show a decision. On Windows or when a safe
 terminal handoff is unavailable, use the [matching command](cli.md#review-a-pending-decision)

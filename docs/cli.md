@@ -331,17 +331,21 @@ decision only if no run or assignment started for that approval.
 Choose either `--gate` or `--lightweight` for a new request. With `--wait`,
 the writable Advisor view on an interactive POSIX terminal can display
 the decision. The default wait is 300 seconds, or 900 with `--start`.
-Use `--timeout <seconds>` to change it. If a start request expires, first
-check status for an existing decision and any work in progress. Never
-resend work. Starting an unexecuted plan requires a new `--start`
-request and a fresh human decision. With `--wait --json`, inspect `status`.
+Use `--timeout <seconds>` to change it. After timeout or dismissal, the
+Advisor checks status once and waits for you. Repeating the original
+gate action cannot reopen an unchanged expired request. When you return,
+the Advisor resumes an ordinary wait by ID. For an expired serial start,
+the Advisor first checks for work already in progress, then names the
+expired ID in `{"action":"gate","request":"<uuid>","start":true}` or
+`--request <uuid> --wait --json --start`. DSQ rechecks the original inputs
+and asks for a new decision. With `--wait --json`, inspect `status`.
 
 | Status | Meaning |
 | --- | --- |
 | `approved` | The exact decision is still valid. The waiting call succeeds. |
 | `revise` | The user returned to discussion. This ID can no longer be approved. |
 | `unavailable` | The view could not prepare the planned tools. The Advisor runs preflight, resolves the blocker and requests a fresh decision. No approval was granted. |
-| `timeout` or `fallback` | No approval. For ordinary decisions resume by ID or use the supplied approval command. |
+| `timeout` or `fallback` | No approval. Wait for the user before reopening a decision. |
 | `stale` | Check the current inputs and decisions before requesting another approval. |
 
 Without `--wait`, the command prints the executable and project path for

@@ -76,6 +76,9 @@ export function nextStep({ stopping, invalidRuntime, active, approvals, staleReq
     if (active.signal === 'unverified') return 'inspect';
     if (active.signal === 'trust') return 'trust';
     if (active.signal === 'finished') return 'receipt';
+    if (active.state === 'blocked' && active.role === 'builder' && approvals.pending && !staleRequest) {
+      return expiredStart ? 'restart' : 'decide';
+    }
     // A responsive CLI clears only a transient prompt, never a blocked assignment.
     if (blocked(active) || (!active.signal && (serial === 'blocked' || serial === 'error'))) return 'resolve';
     if (serial === 'owned') return 'wait';

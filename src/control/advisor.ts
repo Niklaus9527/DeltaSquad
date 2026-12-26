@@ -3,14 +3,12 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { atomicWriteText } from '../shared/files.js';
 import { isWorkerRole } from '../core/ports/agent.js';
 import { observeRoles } from '../session/observations.js';
-import { pending } from '../scope.js';
 import { getAdapter } from '../adapters/agent/index.js';
 import { pinSessionTools, queueRepair, type serialView } from '../serial.js';
-import { dispatchAssignment, recoverAssignment, stopManagedRoles, withCurrentSession,
+import { dispatchAssignment, recoverAssignment, releaseBlockedBuilder, withCurrentSession,
   type AttachOptions, type AgentHost, type BlockNotice, type Session } from '../session.js';
 import { readRuntime, writerIdentity } from '../session/binding.js';
 import { loadSession, managedWorkers } from '../session/store.js';
-import { workerInputActive } from '../session/runtime.js';
 import { advisorDrafts } from '../shared/assignment-paths.js';
 import { isSlotNumber, isUuid } from '../shared/validation.js';
 import { approvedPlan, pendingApproval } from './approvals.js';
@@ -66,18 +64,21 @@ export function advisorActions(s: Session, options: AttachOptions, hc: AgentHost
       case 'gate': {
         fields(input, 'gate', 'request', native ? 'start' : 'publicKey');
         const { gate, request, start, publicKey } = input;
-        if (start !== undefined && (start !== true || request !== undefined
-          || (gate !== 2 && gate !== 'lightweight'))) throw new Error('Expected a fresh serial plan gate');
+        if (start !== undefined && start !== true) throw new Error('Expected a fresh serial plan gate');
+        if (publicKey !== undefined && (typeof publicKey !== 'string' || !/^[\w-]{59}$/.test(publicKey))) throw new Error('Invalid start key');
         const serial = start ? fileChannel() : undefined;
-        const until = Date.now() + decisionTimeout(!!serial || !!publicKey);
+        const key = serial?.start ?? publicKey;
+        if (key && (request !== undefined ? gate !== undefined : gate !== 2 && gate !== 'lightweight')) {
+          throw new Error('Expected a fresh serial plan gate or an expired request ID');
+        }
+        const until = Date.now() + decisionTimeout(!!key);
         const ref = await locked(current => {
           if (request !== undefined) {
-            if (!isUuid(request) || gate !== undefined || publicKey !== undefined) throw new Error('Resume only by request ID');
-            return resumeGate(current, request, until);
+            if (!isUuid(request) || gate !== undefined) throw new Error('Resume only by request ID');
+            return resumeGate(current, request, until, key, true);
           }
           if (gate !== 1 && gate !== 2 && gate !== 3 && gate !== 'lightweight') throw new Error('Invalid gate');
-          if (publicKey !== undefined && (typeof publicKey !== 'string' || !/^[\w-]{59}$/.test(publicKey))) throw new Error('Invalid start key');
-          return requestGate(current, gate, until, serial?.start ?? publicKey, true);
+          return requestGate(current, gate, until, key, true);
         });
         if (!ref) throw new Error('Unknown or superseded request');
         const decision = await waitOnDecision(s, ref, until, options.dsqCommand, signal);
@@ -129,23 +130,9 @@ export function advisorActions(s: Session, options: AttachOptions, hc: AgentHost
       case 'release': {
         fields(input, 'id');
         if (!isUuid(input.id)) throw new Error('Expected blocked assignment ID');
-        const task = await recoverAssignment(s, input.id, hc);
-        if (task.state !== 'blocked' || task.role !== 'builder' || task.inputsRejected || !task.provider) throw new Error('No releasable blocked Builder');
-        // A superseding human decision can authorize a replacement. Never
-        // interrupt an uncertain send, a human-controlled slot or another run.
-        const count = await stopManagedRoles(s, hc, false, { role: task.role, slot: task.slot, guard: runtime => {
-          guard();
-          const plan = approvedPlan(s);
-          const provider = runtime.providers['builder/' + task.slot];
-          if (!task.approvalId || plan.id === task.approvalId || plan.accepted || pendingApproval(s)
-            || task.workspace !== plan.plan.workspace || runtime.assignments[task.id]?.state !== 'blocked'
-            || !provider || provider.phase !== 'running' || provider.instance !== task.provider!.instance
-            || workerInputActive(runtime, provider.instance) || Object.values(runtime.assignments).some(other =>
-              other.id !== task.id && pending(other) && other.provider?.instance === provider.instance)) {
-            throw new Error('Only the superseded blocked Builder can be released');
-          }
-        } });
-        return { released: count };
+        const task = readRuntime(s)?.assignments[input.id];
+        if (!task || task.id !== input.id) throw new Error('Unknown assignment ID');
+        return { released: await releaseBlockedBuilder(s, hc, task, guard) };
       }
       case 'candidate':
         fields(input);

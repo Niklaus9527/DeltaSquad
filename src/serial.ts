@@ -6,25 +6,32 @@ import { workerRoleIds } from './core/ports/agent.js';
 import { remainingFindingSources } from './core/progress.js';
 import { getAdapter } from './adapters/agent/index.js';
 import { approvedPlan, draftPlan, pendingApproval, type Plan } from './control/approvals.js';
-import { captureCandidate, deliveryStatus, readAssignments } from './control/evidence.js';
+import { captureCandidate, deliveryStatus, readAssignments, readProgress } from './control/evidence.js';
 import { inputs, outside } from './control/executor.js';
 import { repairKey, signRepair, signedRepair } from './control/repair-key.js';
 import { checkEnvironment, hasPendingVerification, waitForVerification } from './control/verification.js';
 import { resolveCommand } from './shared/process.js';
 import { redactDiagnosticsText } from './adapters/host/index.js';
 import { pending } from './scope.js';
-import { dispatchAssignment, recoverAssignment, withCurrentSession, type AttachOptions, type BlockNotice, type DispatchResult, type AgentHost, type Runtime, type Session } from './session.js';
+import { dispatchAssignment, recoverAssignment, releasableBuilder, releaseBlockedBuilder, withCurrentSession, type Assignment, type AttachOptions, type BlockNotice, type DispatchResult, type AgentHost, type Runtime, type Session } from './session.js';
 import { advisorInput, readRuntime, writerIdentity } from './session/binding.js';
 import { isSingleLineText, isUuid } from './shared/validation.js';
 import { canStartSerial, serialFile as file, readSerial as read, type Run, type Repair } from './control/serial-state.js';
 
 export function serialStarted(s: Session, approval: string) {
-  return !canStartSerial(approval, read(s), readAssignments(s));
+  const progress = readProgress(s);
+  if (progress.assignments.some(task => task.approvalId === approval)) return true;
+  const predecessor = blockedPredecessor(s, s.workspace, progress);
+  return !canStartSerial(approval, read(s), progress.assignments.filter(task => task !== predecessor));
 }
 
-function writer(s: Session) {
+// A scoped Builder stop holds the session stop guard. The same Advisor
+// can still observe and publish its result, but cannot launch work.
+function writer(s: Session, mode: 'execute' | 'observe' = 'execute') {
   const runtime = readRuntime(s);
-  if (!runtime || runtime.stopping || advisorInput(runtime.writer) !== 'writable') throw new Error('Serial execution needs a writable Advisor view');
+  if (!runtime || (runtime.stopping && mode === 'execute') || advisorInput(runtime.writer) !== 'writable') {
+    throw new Error('Serial execution needs a writable Advisor view');
+  }
   return writerIdentity(runtime);
 }
 
@@ -45,7 +52,7 @@ export async function waitForSerial(s: Session, id: string, key: ReturnType<type
         if (slot.publicKey !== key?.publicKey || deliveryStatus(s, approvedPlan(s)).digest !== repairDigest) break;
         return key ? { ...result, repairToken: key.token } : { ...result, repairId: id };
       }
-      if (slot.writer !== writer(s) || (slot.status === 'waiting' && (slot.repair?.until ?? 0) < Date.now())) break;
+      if (slot.writer !== writer(s, 'observe') || (slot.status === 'waiting' && (slot.repair?.until ?? 0) < Date.now())) break;
     } else if (Date.now() - start > 2000) break;
     await delay(250);
   }
@@ -148,7 +155,7 @@ export function pinSessionTools(s: Session, plan: Plan, roles: readonly (keyof S
   };
 }
 
-type Diagnosis = Pick<Repair, 'digest' | 'note'>;
+type Continuation = { repair?: Pick<Repair, 'digest' | 'note'>; replacement?: Assignment };
 type Launch = NonNullable<ReturnType<typeof serialTools>>;
 type Delivery = ReturnType<typeof deliveryStatus>;
 
@@ -181,6 +188,21 @@ function summary(state: Delivery) {
     repairDigest: repair && !repair.prior ? state.digest : undefined };
 }
 
+// A revised plan may supersede only the one Builder that paused the
+// previous serial run. Explicit assignments use the separate release action.
+function blockedPredecessor(s: Session, workspace: string, { runtime, assignments } = readProgress(s)) {
+  const outstanding = assignments.filter(pending);
+  if (!outstanding.length) return;
+  const [task] = outstanding;
+  const previous = read(s);
+  if (outstanding.length !== 1 || !runtime || task.slot !== 1 || !releasableBuilder(runtime, task, workspace)
+    || previous?.status !== 'finished' || previous.approval !== task.approvalId
+    || previous.result?.status !== 'paused' || previous.result.assignment !== task.id) {
+    throw new Error('Resolve outstanding work first');
+  }
+  return task;
+}
+
 export function serialView(s: Session, options: AttachOptions, hc: AgentHost, signal: AbortSignal, owns: () => boolean,
   notifyTrust?: (role: 'builder' | 'reviewer', workspace: string) => void, notifyBlocked?: BlockNotice) {
   let active = false;
@@ -191,11 +213,12 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
   const fileStart = 'view:' + randomUUID();
   const valid = () => !signal.aborted && owns();
   async function prepare(id: string) {
-    if (active || !valid() || hasPendingVerification(s) || readAssignments(s).some(pending)) throw new Error('Resolve outstanding work first');
+    if (active || !valid() || hasPendingVerification(s)) throw new Error('Resolve outstanding work first');
     const request = pendingApproval(s);
     if (request?.id !== id || !request.start || !request.until || request.until <= Date.now()
       || (request.gate !== 2 && request.gate !== 'lightweight')) throw new Error('Missing fresh serial start request');
     const plan = draftPlan(s, request);
+    const replacement = blockedPredecessor(s, plan.workspace);
     const pin = serialTools(s, plan, options.env);
     if (!pin) throw new Error('Missing serial plan');
     const local = request.start.startsWith('view:');
@@ -204,11 +227,19 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
     const owner = writer(s);
     await checkEnvironment(s, plan);
     let consumed = false;
-    return () => {
+    const validate = () => {
+      const now = blockedPredecessor(s, plan.workspace);
+      if (now?.id !== replacement?.id || now?.provider?.instance !== replacement?.provider?.instance
+        || now?.digest !== replacement?.digest || hasPendingVerification(s)) {
+        throw new Error('Outstanding work changed during approval. Inspect the original assignment.');
+      }
+    };
+    const start = () => {
       if (consumed) throw new Error('Serial start already consumed');
       consumed = true;
-      begin({ id, approval: id, writer: owner }, pin, publicKey);
+      begin({ id, approval: id, writer: owner }, pin, publicKey, { replacement });
     };
+    return { replaces: replacement?.id, validate, start };
   }
 
   // If the response file is temporarily unavailable, retry only publication
@@ -219,16 +250,16 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
     active = false;
   }
 
-  function begin(run: Run, pin: Launch, publicKey?: string, repair?: Diagnosis) {
+  function begin(run: Run, pin: Launch, publicKey: string | undefined, continuation: Continuation) {
     if (active || !valid() || writer(s) !== run.writer) throw new Error('Serial writer changed');
     atomicWriteJson(file(s), { ...run, status: 'running' });
     active = true;
     followup = undefined;
     // The view must continue servicing approvals and verification during this wait.
-    void execute(run, pin, repair).catch(error => ({ status: 'paused', error: redactDiagnosticsText(String(error)) }))
+    void execute(run, pin, continuation).catch(error => ({ status: 'paused', error: redactDiagnosticsText(String(error)) }))
       .then(result => {
         publish = () => {
-          if (!valid() || read(s)?.id !== run.id || writer(s) !== run.writer) return;
+          if (!valid() || read(s)?.id !== run.id || writer(s, 'observe') !== run.writer) return;
           if ('repairDigest' in result && result.repairDigest) {
             followup = { ...run, digest: result.repairDigest, pin, publicKey };
           }
@@ -250,7 +281,7 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
         || run.approval !== expected.approval || run.writer !== expected.writer || repair.digest !== expected.digest) {
         throw new Error('Stale repair evidence');
       }
-      begin(run, expected.pin, undefined, repair);
+      begin(run, expected.pin, undefined, { repair });
       return run.id;
     });
     return wait(id);
@@ -269,11 +300,11 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
       if (digest !== expected.digest || !Number.isSafeInteger(until) || until <= Date.now() || until > Date.now() + 15_000) return;
       validateRepair(digest, note);
       if (!slot.nextKey || !slot.signature || !signedRepair(publicKey, message(slot, slot.repair, slot.nextKey), slot.signature)) return;
-      begin({ id: slot.id, approval: expected.approval, writer: expected.writer }, expected.pin, slot.nextKey, { digest, note });
+      begin({ id: slot.id, approval: expected.approval, writer: expected.writer }, expected.pin, slot.nextKey, { repair: { digest, note } });
     });
   }
 
-  async function execute(run: Run, pin: Launch, repair?: Diagnosis) {
+  async function execute(run: Run, pin: Launch, { repair, replacement }: Continuation) {
     const current = () => {
       const approval = approvedPlan(s);
       if (!valid() || writer(s) !== run.writer || approval.id !== run.approval || approval.accepted || pendingApproval(s)
@@ -282,6 +313,14 @@ export function serialView(s: Session, options: AttachOptions, hc: AgentHost, si
     };
     const { plan } = current();
     inputs(plan.workspace, plan.files);
+    if (replacement) {
+      await releaseBlockedBuilder(s, hc, replacement, () => {
+        current();
+        if (hasPendingVerification(s) || readAssignments(s).some(t => t.id !== replacement.id && pending(t))) {
+          throw new Error('Resolve outstanding work first');
+        }
+      });
+    }
     async function dispatch(role: 'builder' | 'reviewer', body: string, digest?: string) {
       const id = randomUUID();
       const guard = (checkEvidence = false) => {

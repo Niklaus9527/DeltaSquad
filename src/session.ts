@@ -6,7 +6,7 @@ import type { Terminal } from './core/ports/host.js';
 import { observeBlock, type BlockWait } from './core/progress.js';
 import { collectReceipt } from './receipts.js';
 import { createHost, HostError, isTerminalNotFound } from './adapters/host/index.js';
-import { approvedPlan, type Plan } from './control/approvals.js';
+import { approvedPlan, pendingApproval, type Plan } from './control/approvals.js';
 import { assertCanBuild, captureCandidate, ensureBaseline } from './control/evidence.js';
 import { dispatchScope, generatedHandoff, prepareDispatch, readHandoff } from './dispatch.js';
 import { handoffPath } from './shared/assignment-paths.js';
@@ -16,9 +16,9 @@ import { overlaps, pending, reserveWorkspace } from './scope.js';
 import { isLive, recordDiagnostic } from './session/store.js';
 import { readRuntime, writerIdentity } from './session/binding.js';
 import { providerKey, prepareTransition, runtimePath, updateRuntime, verifyProvider, workerInputActive } from './session/runtime.js';
-import { collectTaskReceipt, reconcileRole, resolveRole, type ReceiptClock, type ReceiptRead } from './session/providers.js';
+import { collectTaskReceipt, reconcileRole, resolveRole, stopManagedRoles, type ReceiptClock, type ReceiptRead } from './session/providers.js';
 import { syncSessionViews } from './session/views.js';
-import type { AttachOptions, DispatchResult, Runtime, AgentHost, Session, WorkerOptions } from './session/types.js';
+import type { Assignment, AttachOptions, DispatchResult, Runtime, AgentHost, Session, WorkerOptions } from './session/types.js';
 
 export type * from './session/types.js';
 export * from './session/store.js';
@@ -350,6 +350,39 @@ export async function recoverAssignment(session: Session, id: string, hc: AgentH
     }
     interval = Math.min(5000, interval * 2);
   }
+}
+
+// A CLI prompt or a rejected receipt is not a Builder reporting a blocker.
+export function releasableBuilder(runtime: Runtime, task: Assignment, workspace: string) {
+  const provider = runtime.providers[providerKey('builder', task.slot)];
+  return !runtime.stopping && task.role === 'builder' && task.state === 'blocked' && !task.inputsRejected
+    && !!task.approvalId && task.workspace === workspace && provider?.phase === 'running'
+    && !!task.provider?.instance && task.provider.instance === provider.instance && task.provider.address === provider.address
+    && !workerInputActive(runtime, provider.instance) && !Object.values(runtime.assignments).some(other =>
+      other.id !== task.id && pending(other) && other.provider?.instance === provider.instance);
+}
+
+// Re-read the receipt, then check the same reservation under the stop lock.
+export async function releaseBlockedBuilder(s: Session, hc: AgentHost, expected: Assignment, guard: () => void) {
+  const task = await recoverAssignment(s, expected.id, hc);
+  if (task.state !== 'blocked' || task.role !== 'builder' || task.inputsRejected) throw new Error('No releasable blocked Builder');
+  const released = await stopManagedRoles(s, hc, false, { role: 'builder', slot: expected.slot, guard: runtime => {
+    guard();
+    const plan = approvedPlan(s);
+    const current = runtime.assignments[expected.id];
+    if (plan.accepted || pendingApproval(s) || !current || current.approvalId === plan.id
+      || current.approvalId !== expected.approvalId || current.digest !== expected.digest || current.slot !== expected.slot
+      || current.provider?.instance !== expected.provider?.instance || !releasableBuilder(runtime, current, plan.plan.workspace)) {
+      throw new Error('Only the superseded blocked Builder can be released');
+    }
+  } });
+  // Shutdown drains receipts once more. An interrupted record can still
+  // carry a rejected late completion and requires inspection in that case.
+  const final = readRuntime(s)?.assignments[expected.id];
+  if (final?.state !== 'interrupted' || final.inputsRejected) {
+    throw new Error('Builder result changed during release. Inspect the original assignment.');
+  }
+  return released;
 }
 
 async function readAssignment(session: Session, id: string, hc: AgentHost, read: ReceiptRead, clock: ReceiptClock) {
